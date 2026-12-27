@@ -22,8 +22,8 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     mailbox::{
-        Mailbox, NodeStatus, RuntimeInfo, TaskResources, TaskResult, TaskSpec, TaskStatus, TerminalStatus,
-        drain_target, effective_node_state, generate_instance_id, join_u32, now_utc_rfc3339, should_claim,
+        Mailbox, RuntimeInfo, TaskResources, TaskResult, TaskSpec, TaskStatus, TerminalStatus, WorkerStatus,
+        drain_target, effective_worker_state, generate_instance_id, join_u32, now_utc_rfc3339, should_claim,
     },
     runner::{Podman, statvfs_free_gb},
     scheduler::{Claim, Publication, Registration, Request, State, Verdict},
@@ -34,7 +34,7 @@ pub struct WorkerConfig {
     pub instance_prefix: Option<String>,
     /// Where a registered worker runs. None for a private unsandboxed test.
     pub binding: Option<String>,
-    pub node: String,
+    pub name: String,
     pub mailbox: PathBuf,
     pub scratch: PathBuf,
     pub scratch_gb: Option<u64>,
@@ -62,11 +62,11 @@ impl WorkerConfig {
         format!("cpus={cpus}, ram={ram_gb}G, gpus={}, tags=[{}]", gpu_ids.len(), tags.join(","))
     }
 
-    pub fn with_defaults(node: String, mailbox: PathBuf, scratch: PathBuf) -> Self {
+    pub fn with_defaults(name: String, mailbox: PathBuf, scratch: PathBuf) -> Self {
         Self {
             instance_prefix: None,
             binding: None,
-            node,
+            name,
             mailbox,
             scratch,
             scratch_gb: None,
@@ -105,7 +105,7 @@ pub(crate) fn scratch_available(cap: Option<u64>, live: u64, reserved: u64) -> u
 }
 
 impl WorkerState {
-    fn build_status(&self, state: &str) -> NodeStatus {
+    fn build_status(&self, state: &str) -> WorkerStatus {
         let (mut used_cpus, mut used_ram, mut used_disk) = (0, 0, 0);
         let mut free_gpus: BTreeSet<_> = self.cfg.gpu_ids.iter().copied().collect();
         for (resources, assigned) in self.active.values() {
@@ -117,8 +117,14 @@ impl WorkerState {
             }
         }
         let live_free = statvfs_free_gb(&self.cfg.scratch).unwrap_or(0);
-        NodeStatus {
-            node: self.cfg.node.clone(),
+        let exclusive_task = self.active.iter().find(|(_, (r, _))| r.exclusive).map(|(id, _)| id.clone());
+        if exclusive_task.is_some() || self.data_lost {
+            // Nothing else can start, so what this leaves over is not free.
+            (used_cpus, used_ram) = (self.cfg.cpus, self.cfg.ram_gb);
+            free_gpus.clear();
+        }
+        WorkerStatus {
+            worker: self.cfg.name.clone(),
             instance_id: self.instance_id.clone(),
             state: state.into(),
             heartbeat_seq: self.heartbeat_seq,
@@ -134,7 +140,7 @@ impl WorkerState {
             scratch_total_gb: self.cfg.scratch_gb,
             scratch_free_gb: scratch_available(self.cfg.scratch_gb, live_free, used_disk),
             reclaimable_bytes: self.leftovers.bytes(),
-            exclusive_task: self.active.iter().find(|(_, (r, _))| r.exclusive).map(|(id, _)| id.clone()),
+            exclusive_task,
             shared_data: self.cfg.shared_data.is_some(),
             nested_podman: self.nested.is_some(),
             nested_podman_blocked: self.nested.as_ref().is_some_and(|runtime| runtime.blocked()),
@@ -142,7 +148,7 @@ impl WorkerState {
             data_lost: self.data_lost,
             draining: self.draining && state == "online",
             running_tasks: self.active.keys().cloned().collect(),
-            ..NodeStatus::default()
+            ..WorkerStatus::default()
         }
     }
 
@@ -150,7 +156,7 @@ impl WorkerState {
         self.heartbeat_seq += 1;
         let mut status = self.build_status(state);
         self.usage.sample(&mut status, &self.cfg.gpu_ids, &self.active);
-        mailbox.write_node_status(&status)?;
+        mailbox.write_worker_status(&status)?;
         // Only charts need this.
         let _ = mailbox.write_load(&self.instance_id, self.usage.history());
         Ok(())
@@ -169,7 +175,7 @@ impl WorkerConfig {
         nested: bool,
     ) -> Registration {
         Registration {
-            name: self.node.clone(),
+            name: self.name.clone(),
             execution,
             binding,
             after,
@@ -194,7 +200,7 @@ impl WorkerConfig {
         let Some(binding) = &self.binding else {
             // Private test harness only. Nobody can prove that the last one died.
             mb.ensure_layout()?;
-            let after = mb.last_worker(&self.node)?.map(|w| w.registration.execution);
+            let after = mb.last_worker(&self.name)?.map(|w| w.registration.execution);
             let grant = self.registration(execution.into(), generate_instance_id()?, after, nested);
             ensure!(mb.decide(&Request::Register(grant))? == Verdict::Recorded, "worker name reserved");
             return Ok(true);
@@ -202,7 +208,7 @@ impl WorkerConfig {
         let mut reported = false;
         while !stop.load(Ordering::Acquire) {
             // An earlier try can still win after an error. Then this finds it.
-            let step = mb.last_worker(&self.node).and_then(|last| {
+            let step = mb.last_worker(&self.name).and_then(|last| {
                 if let Some(w) = &last
                     && w.registration.execution == execution
                 {
@@ -217,7 +223,7 @@ impl WorkerConfig {
             });
             match step {
                 Ok(Some(joined)) => {
-                    ensure!(joined, "the name `{}` belongs to another worker", self.node);
+                    ensure!(joined, "the name `{}` belongs to another worker", self.name);
                     return Ok(true);
                 }
                 Ok(None) => continue,
@@ -312,7 +318,7 @@ pub fn run_worker(
     }
     // A pause or lost mount must not transfer authority.
     let mut last_hb = Instant::now();
-    eprintln!("podly worker `{}` online ({})", st.cfg.node, st.cfg.resource_summary());
+    eprintln!("podly worker `{}` online ({})", st.cfg.name, st.cfg.resource_summary());
 
     while !stop_flag.load(Ordering::Relaxed) {
         let mut state_changed = false;
@@ -349,7 +355,7 @@ pub fn run_worker(
         // Somebody declared this worker dead, for example with `podly worker
         // stop --gone`. Its jobs count as crashed, so stop them and leave.
         if mailbox.given_up(&st.instance_id, st.cfg.poll_interval) {
-            eprintln!("podly worker: `{}` was given up as dead, so it stops now", st.cfg.node);
+            eprintln!("podly worker: `{}` was given up as dead, so it stops now", st.cfg.name);
             stop_flag.store(true, Ordering::Release);
             break;
         }
@@ -364,15 +370,15 @@ pub fn run_worker(
         let exclusive = |id: &String| needs.get(id).filter(|s| s.resources.exclusive);
         let mut online =
             if (!st.cfg.gpu_ids.is_empty() && !queue.is_empty()) || queue.iter().any(|id| exclusive(id).is_some()) {
-                mailbox.list_nodes()
+                mailbox.list_workers()
             } else {
                 Vec::new()
             };
-        online.retain(|n| effective_node_state(n) == "online");
+        online.retain(|n| effective_worker_state(n) == "online");
         // Keep this machine free for an exclusive job, but only from jobs behind it.
         let reserved = queue
             .iter()
-            .position(|id| exclusive(id).is_some_and(|s| drain_target(&online, s) == Some(st.cfg.node.as_str())));
+            .position(|id| exclusive(id).is_some_and(|s| drain_target(&online, s) == Some(st.cfg.name.as_str())));
         let was_draining = st.draining;
         st.draining = false;
         let mut cur = st.build_status("online");
@@ -436,7 +442,7 @@ pub fn run_worker(
 
             let status = TaskStatus {
                 task_id: id.clone(),
-                node: st.cfg.node.clone(),
+                worker: st.cfg.name.clone(),
                 instance_id: st.instance_id.clone(),
                 started_utc: claimed_utc,
                 gpus_assigned: gpus,
@@ -505,7 +511,7 @@ pub fn run_worker(
     st.publish(&mailbox, "offline")?;
     // Only a later command on this machine can tell that this process ended.
     let _ = fs::remove_dir(logs);
-    eprintln!("podly worker `{}` offline", st.cfg.node);
+    eprintln!("podly worker `{}` offline", st.cfg.name);
     Ok(())
 }
 
@@ -620,7 +626,7 @@ impl TaskRun {
             &work_dir.join("runtime.json"),
             &RuntimeInfo {
                 task_id: status.task_id.clone(),
-                node: cfg.node.clone(),
+                worker: cfg.name.clone(),
                 cpus: spec.resources.cpus,
                 ram_gb: spec.resources.ram_gb,
                 gpus: status.gpus_assigned.clone(),
@@ -628,6 +634,7 @@ impl TaskRun {
                 started_utc: status.started_utc.clone(),
             },
         )?;
+        crate::mailbox::after::stage(&self.mailbox, spec, work_dir, check)?;
         if !spec.shared_data.is_empty() {
             let Some(ref sd_root) = cfg.shared_data else {
                 bail!("job requested shared_data, but worker has no --shared-data directory configured");
@@ -840,7 +847,7 @@ impl TaskRun {
             thread::sleep(self.cfg.poll_interval);
         }
         let id = self.status.task_id.clone();
-        let mut result = TaskResult::new(id, self.spec.name.clone(), self.cfg.node.clone(), TerminalStatus::Failed);
+        let mut result = TaskResult::new(id, self.spec.name.clone(), self.cfg.name.clone(), TerminalStatus::Failed);
         // IDs are unique only within a mailbox. Never clear another run's scratch.
         let created = fs::create_dir(&self.work_dir)
             .with_context(|| format!("cannot create job workspace {}", self.work_dir.display()));

@@ -1,5 +1,7 @@
 #![cfg(target_os = "linux")]
 
+#[path = "support/program.rs"]
+mod program;
 mod support;
 use std::{
     fs,
@@ -12,10 +14,11 @@ use std::{
 use clap::{CommandFactory, Parser};
 use podly::{
     cli::Cli,
-    mailbox::{Mailbox, NodeStatus, TaskResult, TaskSpec, TerminalStatus},
+    mailbox::{Mailbox, TaskResult, TaskSpec, TerminalStatus, WorkerStatus},
 };
+use program::write_program;
 use serde_json::Value;
-use support::{Fixture, cli, cluster_cmd, json, node_status, task_status, temp_mailbox};
+use support::{Fixture, cli, cluster_cmd, json, task_status, temp_mailbox, worker_status};
 
 fn host_cli(root: &Path) -> Command {
     let mut cmd = cli();
@@ -28,9 +31,9 @@ fn forced_submit(root: &Path, args: &[&str], extra: &[&str]) -> Output {
 }
 
 /// What `podly worker start` records after its last worker died.
-fn crash(mb: &Mailbox, node: &str) {
+fn crash(mb: &Mailbox, worker: &str) {
     use podly::scheduler::{Request, Retirement};
-    let r = support::state(mb).unwrap().snapshot().unwrap().1.last(node).unwrap().registration.clone();
+    let r = support::state(mb).unwrap().snapshot().unwrap().1.last(worker).unwrap().registration.clone();
     let retire = Request::Retire(Retirement { execution: r.execution, binding: r.binding });
     assert!(support::issue(mb, retire).unwrap());
 }
@@ -64,11 +67,36 @@ fn discover_commands_without_a_home_or_podman() {
     assert!(out.status.success());
     assert!(out.stderr.is_empty());
     let index: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
-    let flags = |command: &str| index.iter().find(|e| e["command"] == command).unwrap()["flags"].as_array().unwrap();
-    assert!(flags("podly db resolve").contains(&Value::from("--retry")));
-    assert!(flags("podly worker stop").contains(&Value::from("--gone")));
-    assert!(!flags("podly worker start").contains(&Value::from("--force")));
+    let command = |name: &str| index.iter().find(|e| e["command"] == name).unwrap();
+    let option = |name: &str, option: &str| {
+        command(name)["options"].as_array().unwrap().iter().find(|o| o["name"] == option).cloned().unwrap_or_default()
+    };
+    assert!(option("podly db resolve", "--retry").is_object() && option("podly worker stop", "--gone").is_object());
+    assert!(option("podly worker start", "--force").is_null() && option("podly worker start", "--help").is_null());
     assert!(!index.iter().any(|e| e["command"] == "podly worker run"));
+
+    let submit = "podly cluster submit";
+    let input = option(submit, "--input");
+    assert_eq!((&input["value"], &input["repeatable"]), (&"PATH".into(), &true.into()));
+    let quiet = option(submit, "--quiet");
+    assert!(quiet["short"] == "-q" && quiet.get("value").is_none() && quiet.get("required").is_none());
+    // Conflicts count for both, though only one of them declares it.
+    assert!(quiet["conflicts_with"].as_array().unwrap().contains(&"--json".into()));
+    assert_eq!(option(submit, "--json")["conflicts_with"], Value::Array(vec!["--quiet".into()]));
+    assert_eq!(command(submit)["one_of"][0], Value::Array(vec!["--cmd".into(), "SCRIPT".into()]));
+    assert_eq!(option("podly cluster dashboard", "--interval")["default"], "2");
+    let id = &command("podly cluster wait")["arguments"][0];
+    assert_eq!((&id["name"], &id["required"], &id["repeatable"]), (&"ID".into(), &true.into(), &true.into()));
+    for entry in &index {
+        for item in ["arguments", "options"].iter().filter_map(|kind| entry[kind].as_array()).flatten() {
+            assert!(item["name"] != "" && item["help"] != "", "{} {item}", entry["command"]);
+        }
+    }
+    let some = |args: &[&str]| cli().args(args).output().unwrap();
+    let one: Vec<Value> = serde_json::from_slice(&some(&["commands", "cluster", "submit", "--json"]).stdout).unwrap();
+    assert_eq!(&one[..], &[command(submit).clone()][..]);
+    assert!(String::from_utf8(some(&["commands", "worker"]).stdout).unwrap().contains("podly worker start"));
+    assert!(!some(&["commands", "clust"]).status.success());
     for entry in index {
         let path = entry["command"].as_str().unwrap();
         assert!(entry["usage"].as_str().unwrap().contains(path));
@@ -99,8 +127,10 @@ fn machine_readable_host_commands() {
     }
 
     let podman = root.join("podman");
-    fs::write(&podman, "#!/bin/sh\ncase $1 in\nps) echo podly-demo;;\ncontainer) printf 'sandbox\\tpodly-demo\\t2026-01-31 12:00:00.5 -0700 MST\\t/project dir\\n';;\nesac\n").unwrap();
-    fs::set_permissions(&podman, fs::Permissions::from_mode(0o755)).unwrap();
+    write_program(
+        &podman,
+        "#!/bin/sh\ncase $1 in\nps) echo podly-demo;;\ncontainer) printf 'sandbox\\tpodly-demo\\t2026-01-31 12:00:00.5 -0700 MST\\t/project dir\\n';;\nesac\n",
+    );
     let boxes = run(&["ls", "--json"], 0);
     assert_eq!(boxes[0]["folder"], "/project dir");
     assert_eq!(boxes[0]["started"], "2026-01-31T19:00:00.5Z");
@@ -111,7 +141,7 @@ fn image_builds_explain_reuse_and_changes() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let podman = root.join("podman");
-    fs::write(
+    write_program(
         &podman,
         r#"#!/bin/sh
 case "$1 $2" in
@@ -131,9 +161,7 @@ case "$1 $2" in
   *) exit 1 ;;
 esac
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(podman, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let project = root.join(".podly");
     fs::create_dir(&project).unwrap();
     let recipe = "ARG BASE\nFROM $BASE\nCOPY setup /setup\n";
@@ -219,7 +247,7 @@ fn submit_validates_arguments_and_inputs_before_enqueue() {
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("--input"));
     }
-    assert!(!root.join("schedule-v1").exists());
+    assert!(!root.join("schedule-v2").exists());
 }
 
 #[test]
@@ -256,8 +284,12 @@ fn submit_catches_scripts_that_bash_would_run_by_mistake() {
 fn submit_wait_timeout_identifies_the_queued_task() {
     let (tmp, mb) = temp_mailbox("mb");
     mb.ensure_layout().unwrap();
-    let reply = json(forced_submit(tmp.path(), &["--cmd", "true"], &["--wait", "--timeout", "0", "--json"]), 124);
+    let out = forced_submit(tmp.path(), &["--cmd", "true"], &["--wait", "--timeout", "0", "--json"]);
+    let told = String::from_utf8(out.stderr.clone()).unwrap();
+    let reply = json(out, 124);
     let id = reply["task_id"].as_str().unwrap();
+    // Known at once, while stdout has nothing but the result.
+    assert_eq!(told.lines().next(), Some(format!("submitted {id}").as_str()));
     assert!(mb.is_queued(id).unwrap());
     assert_eq!(mb.read_task_spec(id).unwrap().unwrap().name, "true");
 }
@@ -297,7 +329,7 @@ fn submission_merges_fields_before_applying_flags() {
     fs::create_dir(root.join(".podly")).unwrap();
     fs::write(
         root.join(".podly/cluster_config.toml"),
-        "default_cpus = 1\ndefault_ram_gb = 8\ndefault_time_limit_sec = 90\ndefault_node = 'oak'\n",
+        "default_cpus = 1\ndefault_ram_gb = 8\ndefault_time_limit_sec = 90\ndefault_worker = 'oak'\n",
     )
     .unwrap();
     fs::write(root.join("train.v2.sh"), "true").unwrap();
@@ -308,19 +340,19 @@ fn submission_merges_fields_before_applying_flags() {
     };
     let spec = preview(r#"{"resources":{"cpus":2}}"#, &[]);
     assert_eq!(spec["name"], "train.v2");
-    assert_eq!(spec["target_node"], "oak");
+    assert_eq!(spec["target_worker"], "oak");
     assert_eq!(spec["resources"]["cpus"], 2);
     assert_eq!(spec["resources"]["ram_gb"], 8);
     assert_eq!(spec["time_limit_sec"], 90);
 
     let json = r#"{
-        "name":"from-spec","target_node":null,
+        "name":"from-spec","target_worker":null,
         "resources":{"cpus":2,"nested_podman":true,"require_tags":["old"]},
         "time_limit_sec":42,"env":{"A":"old","B":"kept"}
     }"#;
     let spec = preview(json, &[]);
     assert_eq!(spec["name"], "from-spec");
-    assert!(spec["target_node"].is_null());
+    assert!(spec["target_worker"].is_null());
     assert_eq!(spec["time_limit_sec"], 42);
     let spec = preview(json, &["--name", "cli", "--cpus", "3", "--tag", "new", "--time-limit", "20", "-e", "A=flag"]);
     assert_eq!(spec["name"], "cli");
@@ -367,7 +399,7 @@ fn submit_rejects_reused_ids_before_and_after_claim() {
 fn logs_preserve_raw_bytes_and_tail_the_selected_stream() {
     let (tmp, mb) = temp_mailbox("");
     let id = enqueue(&mb);
-    mb.write_task_result(&TaskResult::new(id.clone(), "test".into(), "node".into(), TerminalStatus::Succeeded))
+    mb.write_task_result(&TaskResult::new(id.clone(), "test".into(), "worker".into(), TerminalStatus::Succeeded))
         .unwrap();
     let dir = mb.delivery_dir(&id).unwrap().unwrap();
     fs::write(mb.live(&id).unwrap().join("stdout.log"), "stale").unwrap();
@@ -443,22 +475,22 @@ fn wait_counts_distinct_ids_and_rejects_paths() {
 fn status_wait_and_logs_identify_an_unresolved_execution_without_finishing_it() {
     let (_tmp, mb) = temp_mailbox("");
     let id = enqueue(&mb);
-    assert!(mb.try_claim(&id, "node", "reg:old").unwrap());
+    assert!(mb.try_claim(&id, "worker", "reg:old").unwrap());
 
     let detail = json(cluster(&mb, &["status", &id, "--json"]), 0);
-    assert_eq!(detail["queued"], false);
+    assert_ne!(detail["state"], "queued");
     assert_eq!(detail["claim"]["instance_id"], "reg:old");
     assert!(String::from_utf8_lossy(&cluster(&mb, &["status", &id]).stdout).contains("run `podly worker start` there"));
-    mb.write_task_status(&task_status(&id, "node", "reg:old", "running")).unwrap();
-    mb.write_node_status(&node_status("node", "reg:old", "offline")).unwrap();
+    mb.write_task_status(&task_status(&id, "worker", "reg:old", "running")).unwrap();
+    mb.write_worker_status(&worker_status("worker", "reg:old", "offline")).unwrap();
     let wait = cluster(&mb, &["wait", &id, "--json", "--timeout", "1"]);
     assert_eq!(wait.status.code(), Some(2));
     let reply: Value = serde_json::from_slice(&wait.stdout).unwrap();
     assert_eq!(reply["error"], "worker_lost");
-    assert!(reply["reasons"][&id].as_str().unwrap().contains("podly worker stop --gone --name node"));
+    assert!(reply["reasons"][&id].as_str().unwrap().contains("podly worker stop --gone --name worker"));
     let logs = cluster(&mb, &["logs", &id, "-f"]);
     assert!(!logs.status.success());
-    assert!(String::from_utf8_lossy(&logs.stderr).contains("worker node went offline"));
+    assert!(String::from_utf8_lossy(&logs.stderr).contains("worker worker went offline"));
     assert!(mb.read_task_result(&id).unwrap().is_none());
     assert!(!mb.is_canceled(&id));
 }
@@ -574,6 +606,7 @@ fn cleanup_by_age_asks_first_and_touches_only_old_finished_tasks() {
     let queued = enqueue(&mb);
     let input = |id: &str| mb.bundle_dir(id).unwrap().join("input");
     fs::write(input(&old).join("data"), vec![0; 2_500_000]).unwrap();
+    fs::write(input(&damaged).join("data"), "x").unwrap();
     let cleanup = |args: &[&str]| cluster_cmd(tmp.path(), mb.root()).args(["cleanup"]).args(args).output().unwrap();
 
     for bad in ["30", "d", "-1d", "1y"] {
@@ -642,7 +675,7 @@ fn status_and_wait_show_recoverable_output_alongside_the_primary_error() {
         let out = cluster(&mb, &[command, &id]);
         assert_eq!(out.status.code(), Some(code));
         let text = String::from_utf8(out.stdout).unwrap();
-        for expected in ["script failed", "copy interrupted", "/scratch/work/run on oak", "submit --node oak"] {
+        for expected in ["script failed", "copy interrupted", "/scratch/work/run on oak", "submit --worker oak"] {
             assert!(text.contains(expected), "{text}");
         }
     }
@@ -653,11 +686,11 @@ fn show_pin_mismatch_stale_owner_and_pending_cancel_without_deciding_outcome() {
     let (_tmp, mb) = temp_mailbox("");
     mb.ensure_layout().unwrap();
     let run = |args: &[&str]| cluster(&mb, args);
-    let preview = run(&["submit", "--node", "oak", "--cmd", "true", "--dry-run", "--json"]);
+    let preview = run(&["submit", "--worker", "oak", "--cmd", "true", "--dry-run", "--json"]);
     let preview = json(preview, 1);
     assert_eq!(preview["error"], "no_matching_worker");
     assert_eq!(preview["scheduling"]["mismatches"]["oak"], "no heartbeat found");
-    let queued = run(&["submit", "--node", "oak", "--cmd", "true", "--force", "--quiet"]);
+    let queued = run(&["submit", "--worker", "oak", "--cmd", "true", "--force", "--quiet"]);
     let id = String::from_utf8(queued.stdout).unwrap();
     let id = id.trim();
     assert!(String::from_utf8_lossy(&run(&["status", id]).stdout).contains("no match on oak"));
@@ -667,8 +700,9 @@ fn show_pin_mismatch_stale_owner_and_pending_cancel_without_deciding_outcome() {
     let detail = json(run(&["status", id, "--json"]), 0);
     assert_eq!((&detail["state"], &detail["owner_state"]), (&"lost".into(), &"never reported".into()));
     fs::rename(task.with_extension("hidden"), &task).unwrap();
-    let stale = NodeStatus { heartbeat_utc: "2022-01-01T00:00:00Z".into(), ..node_status("oak", "first", "online") };
-    mb.write_node_status(&stale).unwrap();
+    let stale =
+        WorkerStatus { heartbeat_utc: "2022-01-01T00:00:00Z".into(), ..worker_status("oak", "first", "online") };
+    mb.write_worker_status(&stale).unwrap();
     mb.write_task_status(&task_status(id, "oak", "first", "running")).unwrap();
     mb.cancel_task(id).unwrap();
     let detail = json(run(&["status", id, "--json"]), 0);
@@ -677,6 +711,9 @@ fn show_pin_mismatch_stale_owner_and_pending_cancel_without_deciding_outcome() {
     assert_eq!(detail["cancel_requested"], true);
     let rows = run(&["status"]);
     assert!(String::from_utf8_lossy(&rows.stdout).contains("worker oak is silent, last seen"));
+    // Too short to be sure, but it says what `status` says.
+    let waited = json(run(&["wait", id, "--timeout", "0", "--json"]), 124);
+    assert_eq!(waited["unfinished"][id]["state"], "lost");
     assert!(mb.read_task_result(id).unwrap().is_none());
 }
 
@@ -685,7 +722,7 @@ fn a_failed_scan_does_not_look_like_an_empty_cluster() {
     let (tmp, mb) = temp_mailbox("");
     assert!(mb.root().exists());
     fs::write(tmp.path().join("notes.txt"), "someone else's files").unwrap();
-    for cmd in ["nodes", "status"] {
+    for cmd in ["workers", "status"] {
         let output = cluster(&mb, &[cmd, "--json"]);
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
@@ -733,7 +770,7 @@ fn dry_run_and_submission_reject_unschedulable_identifiers_before_creation() {
     let mb = tmp.path().join("mb");
     for dry in [false, true] {
         let mut command = cluster_cmd(tmp.path(), &mb);
-        command.args(["submit", "--force", "--node", &"x".repeat(4097), "--cmd", "true"]);
+        command.args(["submit", "--force", "--worker", &"x".repeat(4097), "--cmd", "true"]);
         if dry {
             command.arg("--dry-run");
         }
@@ -764,7 +801,7 @@ fn waiting_retries_an_invisible_schedule_without_reinitializing() {
     let (tmp, mb) = temp_mailbox("mb");
     let root = mb.root();
     let id = enqueue(&mb);
-    let db = root.join("schedule-v1");
+    let db = root.join("schedule-v2");
     let hidden = tmp.path().join("hidden");
     fs::rename(&db, &hidden).unwrap();
     let probe = root.join(".podly-doctor-abcdef");
@@ -786,7 +823,8 @@ fn waiting_retries_an_invisible_schedule_without_reinitializing() {
     let out = wait();
     // An unreadable mailbox says nothing about the job.
     assert_eq!(out.status.code(), Some(124), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot read the mailbox"));
+    let warning = format!("cannot check {id}, trying again: cannot read {}", db.display());
+    assert!(String::from_utf8_lossy(&out.stderr).contains(&warning), "{out:?}");
     fs::rename(hidden, identity).unwrap();
 }
 
@@ -847,7 +885,7 @@ fn explicit_mailboxes_are_independent_of_unused_saved_settings() {
     let mb = tmp.path().join("mb");
     let run = || {
         let mut command = cli();
-        command.env("HOME", tmp.path()).env("PODLY_CONFIG_DIR", tmp.path()).args(["cluster", "nodes", "--json"]);
+        command.env("HOME", tmp.path()).env("PODLY_CONFIG_DIR", tmp.path()).args(["cluster", "workers", "--json"]);
         command
     };
     assert!(!run().output().unwrap().status.success());
@@ -856,7 +894,7 @@ fn explicit_mailboxes_are_independent_of_unused_saved_settings() {
     assert!(!mb.exists());
     fs::create_dir(&mb).unwrap();
     for args in [vec!["--json"], vec![]] {
-        let out = cli().env_clear().args(["cluster", "nodes", "--mailbox"]).arg(&mb).args(args).output().unwrap();
+        let out = cli().env_clear().args(["cluster", "workers", "--mailbox"]).arg(&mb).args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(1));
         assert!(out.stdout.is_empty());
         assert!(String::from_utf8(out.stderr).unwrap().contains("podly worker start"));
@@ -872,7 +910,7 @@ fn explicit_mailboxes_are_independent_of_unused_saved_settings() {
         assert!(out.status.success(), "{out:?}");
         assert_eq!(serde_json::from_slice::<Vec<Value>>(&out.stdout).unwrap().len(), 0);
     }
-    let human = cli().env_clear().args(["cluster", "nodes", "--mailbox"]).arg(&mb).output().unwrap();
+    let human = cli().env_clear().args(["cluster", "workers", "--mailbox"]).arg(&mb).output().unwrap();
     assert!(human.status.success());
     assert!(String::from_utf8(human.stdout).unwrap().contains("no worker heartbeats visible"));
 }
@@ -925,9 +963,12 @@ fn a_crashed_task_shows_its_log_and_can_be_submitted_again() {
     assert!(String::from_utf8_lossy(&logs.stderr).contains("may be incomplete"));
 
     let copy = json(cluster(&mb, &["resubmit", &id, "--json"]), 0);
-    assert_eq!(copy["copy_of"], *id);
+    assert_eq!((&copy["replaces"], &copy["now_waiting"]), (&id.clone().into(), &Value::Array(Vec::new())));
     let new = copy["task_id"].as_str().unwrap();
     assert!(mb.is_queued(new).unwrap() && new != id);
+    // Following the same advice again would only fail.
+    let status = String::from_utf8(cluster(&mb, &["status", &id]).stdout).unwrap();
+    assert!(status.contains(new) && !status.contains("Submit it again"), "{status}");
     let copied = mb.read_task_spec(new).unwrap().unwrap();
     assert_eq!((copied.name.as_str(), copied.resources.cpus), ("train", 3));
     let bundle = mb.bundle_dir(new).unwrap();
@@ -935,8 +976,16 @@ fn a_crashed_task_shows_its_log_and_can_be_submitted_again() {
     assert_eq!(fs::read(bundle.join("input/set/file")).unwrap(), b"contents");
     assert_eq!(mb.read_task_result(&id).unwrap().unwrap().status, TerminalStatus::Crashed);
     assert!(cluster(&mb, &["cleanup", &id]).status.success());
+    // One new attempt is enough, and the next one replaces that.
     let refused = cluster(&mb, &["resubmit", &id]);
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("inputs were deleted"));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains(&format!("latest replacement is `{new}`")),
+        "{refused:?}"
+    );
+    mb.cancel_task(new).unwrap();
+    assert!(cluster(&mb, &["cleanup", new]).status.success());
+    let refused = cluster(&mb, &["resubmit", new]);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("files were deleted by cleanup"), "{refused:?}");
 }
 
 #[test]
@@ -953,11 +1002,11 @@ fn one_damaged_file_hides_neither_other_tasks_nor_other_workers() {
     assert_eq!((state(&good), state(&bad), state(&open)), ("succeeded".into(), "unreadable".into(), "queued".into()));
 
     assert!(mb.try_claim(&open, "elm", "e1").unwrap());
-    mb.write_node_status(&node_status("oak", "test", "online")).unwrap();
-    mb.write_node_status(&node_status("elm", "e1", "online")).unwrap();
-    fs::write(mb.root().join("live/e1/node.json"), "{").unwrap();
-    let nodes = json(cluster(&mb, &["nodes", "--json"]), 0);
-    let states: Vec<_> = nodes.as_array().unwrap().iter().map(|n| (&n["node"], &n["effective_state"])).collect();
+    mb.write_worker_status(&worker_status("oak", "test", "online")).unwrap();
+    mb.write_worker_status(&worker_status("elm", "e1", "online")).unwrap();
+    fs::write(mb.root().join("live/e1/worker.json"), "{").unwrap();
+    let workers = json(cluster(&mb, &["workers", "--json"]), 0);
+    let states: Vec<_> = workers.as_array().unwrap().iter().map(|n| (&n["worker"], &n["effective_state"])).collect();
     assert_eq!(states, [(&"elm".into(), &"unreadable".into()), (&"oak".into(), &"online".into())]);
 }
 
@@ -981,4 +1030,447 @@ fn identical_cancels_at_the_same_moment_all_succeed() {
             assert!(out.status.success(), "{out:?}");
         }
     }
+}
+
+#[test]
+fn json_names_the_command_the_inputs_and_the_output_folder() {
+    let (tmp, mb) = temp_mailbox("mb");
+    let work = tmp.path().join("work");
+    fs::create_dir_all(work.join("src/empty")).unwrap();
+    fs::write(work.join("src/main.rs"), "fn main() {}").unwrap();
+    fs::write(work.join("data"), "abc").unwrap();
+    let run = |args: &[&str]| cluster_cmd(&work, mb.root()).args(args).output().unwrap();
+    let submit = ["submit", "--force", "--json", "--cmd", "make\ntest", "--input", "src", "--input", "data"];
+    mb.ensure_layout().unwrap();
+    let preview = json(run(&[&submit[..], &["--dry-run"]].concat()), 0);
+    let id = json(run(&submit), 0)["task_id"].as_str().unwrap().to_owned();
+    let detail = json(run(&["status", &id, "--json"]), 0);
+    for reply in [&preview, &detail] {
+        assert_eq!(reply["command"], "make\ntest");
+        let inputs = reply["inputs"].as_array().unwrap();
+        let sizes: Vec<_> = inputs.iter().map(|i| (&i["name"], i["files"].as_u64(), i["bytes"].as_u64())).collect();
+        assert_eq!(sizes, [(&"src".into(), Some(1), Some(12)), (&"data".into(), Some(1), Some(3))]);
+    }
+    assert!(preview["inputs"][0].get("sha256").is_none());
+    // The same as sha256sum prints.
+    let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert_eq!(detail["inputs"][1]["sha256"], abc);
+
+    // The digest of a folder depends on its contents alone.
+    let digest = |id: &str| json(run(&["status", id, "--json"]), 0)["inputs"][0]["sha256"].clone();
+    let again = || json(run(&submit), 0)["task_id"].as_str().unwrap().to_owned();
+    assert_eq!(digest(&again()), digest(&id));
+    fs::rename(work.join("src/empty"), work.join("src/other")).unwrap();
+    let renamed = digest(&again());
+    assert!(renamed != digest(&id) && renamed.as_str().unwrap().len() == 64);
+
+    fs::write(work.join("run.sh"), "true").unwrap();
+    let script = json(run(&["submit", "--force", "--json", "run.sh"]), 0);
+    let script = json(run(&["status", script["task_id"].as_str().unwrap(), "--json"]), 0);
+    assert!(script["command"].is_null() && script["inputs"] == Value::Array(Vec::new()));
+    assert_eq!(script["spec"]["script"], "run.sh");
+
+    // The preview refuses what a submission would refuse.
+    let own = mb.root().join("live");
+    let own = ["submit", "--force", "--cmd", "true", "--input", own.to_str().unwrap()];
+    for args in [&[&own[..], &["--dry-run"]].concat()[..], &own] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("input includes its own mailbox"), "{out:?}");
+    }
+
+    mb.write_task_result(&TaskResult::new(id.clone(), "test".into(), "oak".into(), TerminalStatus::Succeeded)).unwrap();
+    let output = mb.output_dir(&id).unwrap().unwrap();
+    fs::create_dir_all(&output).unwrap();
+    let wait = || json(run(&["wait", &id, "--json"]), 0);
+    assert_eq!(wait()["output_directory"], output.to_str().unwrap());
+    assert_eq!(wait()["status"], "succeeded");
+    fs::remove_dir_all(&output).unwrap();
+    assert!(wait()["output_directory"].is_null());
+}
+
+#[test]
+fn a_timeout_shows_the_last_known_state_of_each_unfinished_job() {
+    let (_tmp, mb) = temp_mailbox("");
+    let (queued, starting, running, done) = (enqueue(&mb), enqueue(&mb), enqueue(&mb), enqueue(&mb));
+    mb.cancel_task(&done).unwrap();
+    assert!(mb.try_claim(&starting, "oak", "first").unwrap() && mb.try_claim(&running, "oak", "first").unwrap());
+    let busy = WorkerStatus {
+        exclusive_task: Some(running.clone()),
+        cpus_total: 4,
+        ram_gb_total: 8,
+        ..worker_status("oak", "first", "online")
+    };
+    mb.write_worker_status(&busy).unwrap();
+    mb.write_task_status(&task_status(&running, "oak", "first", "running")).unwrap();
+    let ids = [&queued, &starting, &running, &done].map(String::as_str);
+    let wait = |args: &[&str]| cluster(&mb, &[&["wait", "--timeout", "0"], &ids[..], args].concat());
+    let reply = json(wait(&["--json"]), 124);
+    assert_eq!(reply["error"], "wait_timeout");
+    let unfinished = reply["unfinished"].as_object().unwrap();
+    assert_eq!(unfinished.len(), 3);
+    let state = |id: &str| (unfinished[id]["state"].as_str().unwrap(), unfinished[id]["worker"].as_str());
+    assert_eq!(state(&queued), ("queued", None));
+    assert_eq!(unfinished[&queued]["scheduling"]["blocked_workers"]["oak"], "exclusive_job");
+    assert_eq!(state(&starting), ("starting", Some("oak")));
+    assert_eq!(state(&running), ("running", Some("oak")));
+    assert!(unfinished[&running].get("scheduling").is_none());
+    assert_eq!(reply["finished"][&done]["status"], "canceled");
+    assert!(reply["finished"][&done]["output_directory"].is_null());
+
+    let text = String::from_utf8(wait(&[]).stderr).unwrap();
+    assert!(text.contains("(1/4 finished)"), "{text}");
+    assert!(text.contains(&format!("{queued}  queued  oak: exclusive job")), "{text}");
+    assert!(text.contains(&format!("{running}  running  on oak")), "{text}");
+    let unknown = json(cluster(&mb, &["wait", "no-such-job", "--timeout", "0", "--json"]), 124);
+    assert_eq!(unknown["unfinished"]["no-such-job"]["state"], "unknown");
+}
+
+#[test]
+fn an_older_mailbox_is_refused_and_left_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = tmp.path().join("mb");
+    fs::create_dir_all(old.join("schedule-v1")).unwrap();
+    fs::create_dir(old.join("bundles")).unwrap();
+    for args in [&["workers"][..], &["status"], &["submit", "--force", "--cmd", "true"]] {
+        let out = cluster_cmd(tmp.path(), &old).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("a mailbox from podly 0.3. Use a new folder"), "{out:?}");
+    }
+    // At once, because it cannot become usable.
+    let wait = cluster_cmd(tmp.path(), &old).args(["wait", "some-job", "--json"]).output().unwrap();
+    assert_eq!(json(wait, 3)["error"], "mailbox_unreadable");
+    assert!(Mailbox::new(&old).ensure_layout().is_err());
+    assert_eq!(fs::read_dir(&old).unwrap().count(), 2);
+}
+
+#[test]
+fn an_empty_folder_does_not_look_like_a_mailbox_without_jobs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let empty = tmp.path().join("mb");
+    fs::create_dir(&empty).unwrap();
+    for args in [&["status"][..], &["status", "some-job"], &["logs", "some-job"], &["cancel", "some-job"]] {
+        let out = cluster_cmd(tmp.path(), &empty).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Check the shared mount"), "{out:?}");
+    }
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_named_before_and_during_submission() {
+    let (tmp, mb) = temp_mailbox("mb");
+    mb.ensure_layout().unwrap();
+    let secret = tmp.path().join("project/secret");
+    fs::create_dir(secret.parent().unwrap()).unwrap();
+    fs::write(&secret, "x").unwrap();
+    let git = |args: &[&str]| {
+        assert!(Command::new("git").arg("-C").arg(secret.parent().unwrap()).args(args).status().unwrap().success());
+    };
+    git(&["init", "-q"]);
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o0)).unwrap();
+    if fs::File::open(&secret).is_ok() {
+        return; // Root can read everything.
+    }
+    for option in ["--input", "--worktree"] {
+        for more in [&["--dry-run"][..], &[]] {
+            let args = ["submit", "--force", option, "project", "--cmd", "true"];
+            let out = cluster_cmd(tmp.path(), mb.root()).args(args).args(more).output().unwrap();
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("project/secret: Permission denied"), "{out:?}");
+        }
+    }
+}
+
+#[test]
+fn a_script_can_find_the_newest_job_with_a_name() {
+    let (_tmp, mb) = temp_mailbox("");
+    let submit = |name: &str, utc: &str| {
+        let spec = TaskSpec { name: name.into(), submitted_utc: utc.into(), ..Default::default() };
+        mb.submit_task(&spec, b"true", &[]).unwrap()
+    };
+    // The list has finished jobs last, so its order alone does not tell.
+    let old = submit("build", "2026-01-01T00:00:00Z");
+    let newest = submit("build", "2026-01-03T00:00:00Z");
+    let running = submit("build", "2026-01-02T00:00:00Z");
+    let other = submit("other", "2026-01-04T00:00:00Z");
+    mb.cancel_task(&newest).unwrap();
+    assert!(mb.try_claim(&running, "oak", "first").unwrap());
+    let jobs = json(cluster(&mb, &["status", "--all", "--json"]), 0);
+    let jobs = jobs.as_array().unwrap();
+    let builds = jobs.iter().filter(|job| job["name"] == "build");
+    assert_eq!(builds.max_by_key(|job| job["submitted_utc"].as_str().unwrap()).unwrap()["task_id"], newest);
+    assert!([&old, &other].iter().all(|id| jobs.iter().any(|job| job["task_id"] == **id)));
+}
+
+/// Finish a job as if a worker had run it, with one output file.
+fn finish(mb: &Mailbox, id: &str, status: TerminalStatus) {
+    let mut result = TaskResult::new(id.into(), "test".into(), "oak".into(), status);
+    result.output_files = vec!["app".into(), "logs/a".into()];
+    mb.write_task_result(&result).unwrap();
+    let output = mb.output_dir(id).unwrap().unwrap();
+    fs::create_dir_all(output.join("logs")).unwrap();
+    fs::write(output.join("app"), "program").unwrap();
+    fs::write(output.join("logs/a"), "log").unwrap();
+}
+
+fn submit_after(mb: &Mailbox, args: &[&str]) -> String {
+    let base = ["submit", "--force", "--quiet", "--cmd", "true"];
+    let out = cluster(mb, &[&base[..], args].concat());
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().into()
+}
+
+fn job_state(mb: &Mailbox, id: &str) -> String {
+    json(cluster(mb, &["status", id, "--json"]), 0)["state"].as_str().unwrap().into()
+}
+
+#[test]
+fn jobs_wait_for_others_and_follow_a_new_attempt() {
+    let (_tmp, mb) = temp_mailbox("");
+    mb.ensure_layout().unwrap();
+    let build = submit_after(&mb, &["--name", "build"]);
+    let test = submit_after(&mb, &["--after", &format!("{build}/app")]);
+    let last = submit_after(&mb, &["--after", &test]);
+    let other = submit_after(&mb, &["--after", &build]);
+    let states = |ids: &[&str]| ids.iter().map(|id| job_state(&mb, id)).collect::<Vec<_>>();
+    assert_eq!(states(&[&build, &test, &last, &other]), ["queued", "waiting", "waiting", "waiting"]);
+    assert_eq!(mb.list_queued_ids().unwrap(), std::slice::from_ref(&build));
+    let detail = json(cluster(&mb, &["status", &test, "--json"]), 0);
+    assert_eq!(
+        (&detail["needs"][0]["task_id"], &detail["needs"][0]["state"]),
+        (&build.clone().into(), &"queued".into())
+    );
+    assert_eq!(detail["needed_by"], Value::Array(vec![last.clone().into()]));
+    let text = String::from_utf8(cluster(&mb, &["status", &build]).stdout).unwrap();
+    assert!(text.contains("Needed by") && text.contains(&test) && text.contains(&other), "{text}");
+    // There is still hope, so waiting goes on.
+    let reply = json(cluster(&mb, &["wait", &last, "--timeout", "0", "--json"]), 124);
+    assert_eq!(reply["unfinished"][&last]["state"], "waiting");
+
+    finish(&mb, &build, TerminalStatus::Failed);
+    assert_eq!(states(&[&test, &last, &other]), ["blocked", "blocked", "blocked"]);
+    // The answer comes at once, and names the job that failed, not the next one.
+    let start = std::time::Instant::now();
+    let reply = json(cluster(&mb, &["wait", &last, "--json"]), 5);
+    assert!(start.elapsed().as_secs() < 5);
+    assert_eq!(reply["error"], "blocked");
+    assert!(reply["reasons"][&last].as_str().unwrap().contains(&format!("needs {build} (failed)")), "{reply}");
+    let logs = cluster(&mb, &["logs", "-f", &last]);
+    assert!(String::from_utf8_lossy(&logs.stderr).contains(&format!("needs {build} (failed)")), "{logs:?}");
+    let list = String::from_utf8(cluster(&mb, &["status"]).stdout).unwrap();
+    assert!(list.contains(&format!("needs {build}, which did not succeed")), "{list}");
+
+    let out = cluster(&mb, &["resubmit", &build, "--cmd", "fixed"]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let again = text.split_whitespace().nth(1).unwrap().to_owned();
+    assert!(text.contains(&format!("submitted {again} (build), in place of {build}")), "{text}");
+    for id in [&test, &other] {
+        assert!(text.contains(&format!("  {id} now waits for {again}\n")), "{text}");
+    }
+    assert!(!text.contains(&format!("{last} now waits")));
+    assert_eq!(states(&[&again, &test, &last, &other]), ["queued", "waiting", "waiting", "waiting"]);
+    let needs = &json(cluster(&mb, &["status", &test, "--json"]), 0)["needs"][0];
+    assert_eq!((&needs["task_id"], &needs["in_place_of"]), (&again.clone().into(), &build.clone().into()));
+    let text = String::from_utf8(cluster(&mb, &["status", &test]).stdout).unwrap();
+    assert!(text.contains(&format!("{again} (queued, in place of {build})")), "{text}");
+    let old = json(cluster(&mb, &["wait", &build, "--json"]), 1);
+    assert_eq!((&old["status"], &old["resubmitted_as"]), (&"failed".into(), &again.clone().into()));
+
+    finish(&mb, &again, TerminalStatus::Succeeded);
+    assert_eq!(states(&[&test, &last, &other]), ["queued", "waiting", "queued"]);
+    assert_eq!(mb.list_queued_ids().unwrap(), [test.clone(), other.clone()]);
+    let refused = cluster(&mb, &["resubmit", &again]);
+    let why = String::from_utf8(refused.stderr).unwrap();
+    assert!(why.contains("succeeded, so it cannot be resubmitted"), "{why}");
+    // Name the jobs that would otherwise silently use the old output.
+    let users = why.split("with --after and the new ID: ").nth(1).unwrap();
+    assert!(users.contains(&test) && users.contains(&other), "{why}");
+}
+
+#[test]
+fn a_queued_job_can_be_changed_in_place_but_a_started_one_cannot() {
+    let (tmp, mb) = temp_mailbox("mb");
+    mb.ensure_layout().unwrap();
+    fs::write(tmp.path().join("data"), "old").unwrap();
+    fs::write(tmp.path().join("kept"), "kept").unwrap();
+    let run = |args: &[&str]| cluster_cmd(tmp.path(), mb.root()).args(args).output().unwrap();
+    let submit = ["submit", "--force", "--quiet", "--name", "first", "--cpus", "2", "--env", "A=1", "--input", "data"];
+    let out = run(&[&submit[..], &["--input", "kept", "--cmd", "one"]].concat());
+    let first = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    let second = enqueue(&mb);
+    fs::write(tmp.path().join("data"), "new").unwrap();
+    let changed = json(run(&["resubmit", &first, "--json", "--input", "data", "--cpus", "3", "--env", "B=2"]), 0);
+    let changed = changed["task_id"].as_str().unwrap();
+    // The new one has the place of the old one, not the last.
+    assert_eq!(mb.list_queued_ids().unwrap(), [changed, second.as_str()]);
+    let spec = mb.read_task_spec(changed).unwrap().unwrap();
+    assert_eq!((spec.name.as_str(), spec.resources.cpus, spec.env.len()), ("first", 3, 2));
+    let bundle = mb.bundle_dir(changed).unwrap();
+    assert_eq!(fs::read_to_string(bundle.join("input/data")).unwrap(), "new");
+    assert_eq!(fs::read_to_string(bundle.join("input/kept")).unwrap(), "kept");
+    assert!(fs::read_to_string(bundle.join("run.sh")).unwrap().ends_with("one\n"));
+    let old = json(run(&["wait", &first, "--json"]), 2);
+    assert_eq!((&old["status"], &old["resubmitted_as"]), (&"replaced".into(), &changed.into()));
+    let logs = run(&["logs", &first]);
+    assert!(String::from_utf8_lossy(&logs.stderr).contains(&format!("{changed} replaced it")), "{logs:?}");
+    // It must not look as if this had stopped anything.
+    let cancel = run(&["cancel", &first]);
+    assert_eq!(cancel.status.code(), Some(1), "{cancel:?}");
+    let told = format!("{}{}", String::from_utf8_lossy(&cancel.stdout), String::from_utf8_lossy(&cancel.stderr));
+    assert!(told.contains(&format!("`podly cluster cancel {changed}`")), "{told}");
+    assert!(!mb.is_canceled(changed));
+
+    assert!(mb.try_claim(changed, "oak", "first").unwrap());
+    let refused = run(&["resubmit", changed, "--cpus", "1"]);
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("already started, so nothing was changed"),
+        "{refused:?}"
+    );
+    assert_eq!(mb.list_task_ids().unwrap().len(), 3);
+}
+
+#[test]
+fn mistakes_in_after_are_found_before_submitting() {
+    let (tmp, mb) = temp_mailbox("mb");
+    mb.ensure_layout().unwrap();
+    fs::write(tmp.path().join("app"), "x").unwrap();
+    let (done, failed, open) = (enqueue(&mb), enqueue(&mb), enqueue(&mb));
+    finish(&mb, &done, TerminalStatus::Succeeded);
+    finish(&mb, &failed, TerminalStatus::Failed);
+    let submit = |args: &[&str]| {
+        let base = ["submit", "--cmd", "true"];
+        cluster_cmd(tmp.path(), mb.root()).args([&base[..], args].concat()).output().unwrap()
+    };
+    let before = mb.list_task_ids().unwrap();
+    let missing = format!("{done}/ap");
+    let long = format!("{done}/output/app");
+    let colon = format!("{done}:app");
+    let (app, open_app) = (format!("{done}/app"), format!("{open}/bin/app"));
+    for (args, expected) in [
+        (vec!["--after", "nobody"], "no job `nobody`".to_owned()),
+        // The separator is a slash. This also catches what zsh makes of $build:app.
+        (vec!["--after", &colon], format!("mean `--after {done}/app`")),
+        (vec!["--after", "/work/brisk-fern-482pp"], "must be ID, ID/FILE or ID/FILE:NAME".into()),
+        (vec!["--after", &missing], "has no output `ap`, only app, logs/a".into()),
+        (vec!["--after", &long], format!("write `--after {done}/app`")),
+        (vec!["--after", &app, "--after", &open_app], "two files would become input/app".into()),
+        (vec!["--after", &app, "--input", "app"], "two files would become input/app".into()),
+    ] {
+        for mode in [&["--force"][..], &["--force", "--dry-run"]] {
+            let out = submit(&[&args[..], mode].concat());
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains(&expected), "{expected}: {out:?}");
+        }
+    }
+    let blocked = submit(&["--after", &failed]);
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("could not start"), "{blocked:?}");
+    assert_eq!(mb.list_task_ids().unwrap(), before);
+    assert!(submit(&["--force", "--after", &failed]).status.success());
+    let renamed = format!("{open}/bin/app:other");
+    let fine = submit(&["--force", "--quiet", "--after", &app, "--after", &renamed]);
+    let fine = String::from_utf8(fine.stdout).unwrap().trim().to_owned();
+    // A job cannot wait for itself, however long the way around.
+    for after in [&open, &fine] {
+        let out = cluster(&mb, &["resubmit", &open, "--after", after]);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("wait for itself"), "{out:?}");
+    }
+}
+
+#[test]
+fn cleanup_keeps_outputs_that_other_jobs_still_need() {
+    let (_tmp, mb) = temp_mailbox("");
+    mb.ensure_layout().unwrap();
+    let (build, order) = (enqueue(&mb), enqueue(&mb));
+    let user = submit_after(&mb, &["--after", &format!("{build}/app"), "--after", &order]);
+    let last = submit_after(&mb, &["--after", &user]);
+    finish(&mb, &build, TerminalStatus::Succeeded);
+    finish(&mb, &order, TerminalStatus::Succeeded);
+    let output = mb.output_dir(&build).unwrap().unwrap();
+    let refused = cluster(&mb, &["cleanup", &build]);
+    assert_eq!(refused.status.code(), Some(1));
+    let hint = format!(
+        "nothing was deleted, because {user} still needs the output. To delete the output anyway, first run `podly cluster cancel {user}`"
+    );
+    let told = format!("{}{}", String::from_utf8_lossy(&refused.stdout), String::from_utf8_lossy(&refused.stderr));
+    assert!(told.contains(&hint), "{told}");
+    // Only the order matters for the other one, so its files can go.
+    let bulk = cluster(&mb, &["cleanup", "--older-than", "0s", "--yes"]);
+    assert!(bulk.status.success());
+    let told = String::from_utf8_lossy(&bulk.stderr);
+    assert!(told.contains(&format!("keeping 1 job, because downstream jobs still need the output: {build}")), "{told}");
+    assert!(output.join("app").is_file() && !mb.output_dir(&order).unwrap().unwrap().exists());
+
+    let canceled = cluster(&mb, &["cancel", &user]);
+    let told = String::from_utf8_lossy(&canceled.stderr);
+    assert!(told.contains("1 downstream job can no longer start, because an upstream job was canceled"), "{told}");
+    assert!(told.contains(&format!("`podly cluster cancel {last}`")), "{told}");
+    assert_eq!(job_state(&mb, &last), "blocked");
+    assert!(cluster(&mb, &["cleanup", &build]).status.success());
+    assert!(!output.exists());
+}
+
+#[test]
+fn the_list_shows_the_last_error_line_of_a_failed_script() {
+    let (_tmp, mb) = temp_mailbox("");
+    let fail = |stderr: &str, exit_code, output_error: Option<&str>| {
+        let id = enqueue(&mb);
+        let mut result = TaskResult::new(id.clone(), "test".into(), "oak".into(), TerminalStatus::Failed);
+        result.error = Some("the script exited with code 1".into());
+        (result.stderr_tail, result.exit_code) = (stderr.into(), exit_code);
+        result.output_error = output_error.map(Into::into);
+        mb.write_task_result(&result).unwrap();
+        let jobs = json(cluster(&mb, &["status", "--all", "--json"]), 0);
+        jobs.as_array().unwrap().iter().find(|job| job["task_id"] == *id).unwrap()["summary"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        fail("warning: x\nversion.txt must start with a number\n\n", Some(1), None),
+        "version.txt must start with a number"
+    );
+    assert!(!fail("\x1b[31merror\x1b[0m\n", Some(1), None).contains('\x1b'));
+    assert!(fail(&"long ".repeat(100), Some(1), None).chars().count() <= 100);
+    for summary in [fail("\n", Some(1), None), fail("noise", None, None), fail("noise", Some(0), Some("disk full"))] {
+        assert_eq!(summary, "the script exited with code 1");
+    }
+}
+
+#[test]
+fn an_unmounted_mailbox_does_not_look_like_a_failed_job() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wait = |args: &[&str]| {
+        let mut cmd = cli();
+        cmd.current_dir(&tmp).env("HOME", tmp.path()).env("PODLY_MAILBOX", tmp.path().join("missing"));
+        cmd.args([&["cluster", "wait", "some-job"], args].concat()).output().unwrap()
+    };
+    assert_eq!(json(wait(&["--json"]), 3)["error"], "mailbox_unreadable");
+    let out = wait(&[]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Check the path and the mount"), "{out:?}");
+}
+
+#[test]
+fn the_old_option_name_leads_to_the_new_one() {
+    let out = cli().args(["cluster", "submit", "--node", "oak", "--cmd", "true"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Did you mean --worker?"), "{out:?}");
+}
+
+#[test]
+fn a_needed_job_is_shown_as_lost_like_the_job_itself() {
+    let (_tmp, mb) = temp_mailbox("");
+    mb.ensure_layout().unwrap();
+    let build = enqueue(&mb);
+    let test = submit_after(&mb, &["--after", &build]);
+    assert!(mb.try_claim(&build, "oak", "first").unwrap());
+    let stale =
+        WorkerStatus { heartbeat_utc: "2022-01-01T00:00:00Z".into(), ..worker_status("oak", "first", "online") };
+    mb.write_worker_status(&stale).unwrap();
+    assert_eq!(job_state(&mb, &build), "lost");
+    let needs = &json(cluster(&mb, &["status", &test, "--json"]), 0)["needs"][0];
+    assert_eq!(needs["state"], "lost");
+    // No dash in JSON for a job without a worker.
+    let jobs = json(cluster(&mb, &["status", "--json"]), 0);
+    assert!(jobs.as_array().unwrap().iter().any(|job| job["task_id"] == *test && job["worker"].is_null()), "{jobs}");
 }

@@ -41,7 +41,7 @@ fn plan(client: &mut Client, path: &Path, request: Request) -> Result<Pending> {
 fn prepare(root: &Path) -> Result<()> {
     let mb = Mailbox::new(root.join("mailbox"));
     mb.ensure_layout()?;
-    let db = Database::open(mb.root().join("schedule-v1"))?;
+    let db = Database::open(mb.root().join("schedule-v2"))?;
     fs::write(root.join("database"), db.id())?;
     let mut client = Client::new(db);
     for role in ["head", "peer"] {
@@ -157,7 +157,7 @@ fn participant(root: &Path, role: &str, peer: &str) -> Result<()> {
     };
     let mb = Mailbox::new(root.join("mailbox"));
     let identity: DatabaseId = fs::read(root.join("database"))?.try_into().ok().context("invalid database identity")?;
-    let db_path = mb.root().join("schedule-v1");
+    let db_path = mb.root().join("schedule-v2");
     let reopen = || Database::reopen(&db_path, identity);
     // Names must be distinct on both hosts, including when a different host created them.
     let names = if role == "head" { ["MiXeD", "é"] } else { ["mixed", "e\u{301}"] };
@@ -234,7 +234,7 @@ fn participant(root: &Path, role: &str, peer: &str) -> Result<()> {
     }
     barrier("retired")?;
     let result = mb.read_task_result(id)?.context("missing terminal result")?;
-    ensure!(result.node == if claimed { role } else { peer });
+    ensure!(result.worker == if claimed { role } else { peer });
     let published = claimed != won;
     ensure!(result.status == if published { TerminalStatus::Failed } else { TerminalStatus::Crashed });
     ensure!(mb.delivery_dir(id)?.is_some() == published);
@@ -256,7 +256,7 @@ fn participant(root: &Path, role: &str, peer: &str) -> Result<()> {
     ensure!(reopen()?.resolve(&copy)? == retry && reopen()?.resolve(&request)? == receipt);
     let (version, state) = client.snapshot()?;
     ensure!(version.revision() == TASKS as u64 + 6 + u64::from(published));
-    ensure!(state.last(&result.node).is_some_and(|w| w.retired));
+    ensure!(state.last(&result.worker).is_some_and(|w| w.retired));
     ensure!(state.evaluate(&Request::Claim(Claim { nonce: "late".into(), ..claim }))? == Verdict::Excluded);
     barrier("complete")
 }

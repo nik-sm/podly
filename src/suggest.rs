@@ -15,7 +15,7 @@ const OTHER_WORDS: &[(&str, &[&str])] = &[
     ("db remove", &["podly db delete"]),
     ("db rm", &["podly db delete"]),
     ("db ls", &["podly db list"]),
-    ("worker status", &["podly worker doctor", "podly cluster nodes"]),
+    ("worker status", &["podly worker doctor", "podly cluster workers"]),
     ("describe", &["podly info", "podly cluster status ID"]),
     ("inspect", &["podly info", "podly cluster status ID"]),
     ("show", &["podly info", "podly cluster status ID"]),
@@ -29,7 +29,7 @@ const OTHER_WORDS: &[(&str, &[&str])] = &[
     ("jobs", &["podly cluster status"]),
     ("tasks", &["podly cluster status"]),
     ("queue", &["podly cluster status"]),
-    ("workers", &["podly cluster nodes"]),
+    ("nodes", &["podly cluster workers"]),
     ("retry", &["podly cluster resubmit"]),
     ("rerun", &["podly cluster resubmit"]),
     ("kill", &["podly cluster cancel", "podly stop"]),
@@ -114,6 +114,9 @@ pub fn explain(error: &Error, args: impl Iterator<Item = OsString>) -> Option<St
     }
     if !database {
         let word = strings(error, ContextKind::InvalidArg).pop()?;
+        if group == "cluster" && word == "--node" {
+            return Some("there is no option --node. Did you mean --worker?".into());
+        }
         if error.kind() != ErrorKind::UnknownArgument || word.starts_with('-') {
             return None;
         }

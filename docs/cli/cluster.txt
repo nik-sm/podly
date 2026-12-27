@@ -1,9 +1,9 @@
 Examples:
-  podly cluster submit --cmd 'make test' --wait  Run a command and wait for it
+  podly cluster submit --cmd 'echo hi' --wait    Run a command and wait for it
   podly cluster submit --gpus 1 train.py         Queue a script
   podly cluster status ID                        See what happened to a job
   podly cluster logs -f ID                       Follow its output
-  podly cluster nodes                            See which machines have room
+  podly cluster workers                          Show the workers and their free resources
 
 ID is the name that submit prints, such as brisk-fern-482.
 Jobs travel through a shared folder, the mailbox. It comes from --mailbox,

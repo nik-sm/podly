@@ -17,4 +17,5 @@ Database:
   podly db                 Keep keys and values in a shared folder, without a server
 
 Add --help to any command for its options and examples.
-List every command with `podly commands`, or `podly commands --json` for scripts and agents.
+`podly commands` lists every command. For scripts and agents, `podly commands --json`
+describes every option, and `podly commands cluster submit --json` describes one command.

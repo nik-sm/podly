@@ -18,15 +18,15 @@ use std::{
 
 use parking_lot::Mutex;
 use podly::{
-    cluster_cmd::{SubmitArgs, WaitOptions, cluster_submit, cluster_wait},
+    cluster_cmd::{JobArgs, SubmitArgs, WaitOptions, cluster_submit, cluster_wait},
     mailbox::{
-        CancelOutcome, Mailbox, NodeStatus, TaskResources, TaskResult, TaskSpec, TerminalStatus, validate_rel_path,
+        CancelOutcome, Mailbox, TaskResources, TaskResult, TaskSpec, TerminalStatus, WorkerStatus, validate_rel_path,
         validate_task_spec,
     },
     runner::{CmdOutput, Podman},
     worker::{WorkerConfig, run_worker},
 };
-use support::{Fixture, cli, cluster_cmd, node_status, task_status, temp_mailbox};
+use support::{Fixture, cli, cluster_cmd, task_status, temp_mailbox, worker_status};
 use worker::{WorkerProcess, worker};
 
 fn fast_worker_cfg(name: &str, root: &Path) -> WorkerConfig {
@@ -76,10 +76,10 @@ impl WorkerGuard {
 
     fn spawn_online(cfg: WorkerConfig, runner: Option<Arc<dyn Podman>>) -> Self {
         let mb = Mailbox::new(&cfg.mailbox);
-        let node = cfg.node.clone();
+        let worker = cfg.name.clone();
         let guard = Self::spawn(cfg, runner);
-        wait_until(&format!("node {node} online"), || {
-            mb.read_node_status(&node).ok().flatten().is_some_and(|ns| ns.state == "online")
+        wait_until(&format!("worker {worker} online"), || {
+            mb.read_worker_status(&worker).ok().flatten().is_some_and(|ns| ns.state == "online")
         });
         guard
     }
@@ -119,8 +119,8 @@ fn wait_one(mb: &Mailbox, id: &str, timeout_sec: u64) -> i32 {
 }
 
 #[track_caller]
-fn node(mb: &Mailbox, name: &str) -> NodeStatus {
-    mb.read_node_status(name).unwrap().unwrap()
+fn reported(mb: &Mailbox, name: &str) -> WorkerStatus {
+    mb.read_worker_status(name).unwrap().unwrap()
 }
 
 fn wait_for_phase(mb: &Mailbox, id: &str, phase: &str) {
@@ -199,7 +199,7 @@ echo "$PODLY_TASK_ID:$PODLY_CPUS:$PODLY_RAM_GB" > ./output/done.txt"#;
     for id in &ids {
         assert_eq!(fs::read(ledger.join(id)).unwrap(), b"attempt\n");
     }
-    for ns in mb.list_nodes() {
+    for ns in mb.list_workers() {
         assert_eq!(ns.cpus_free, ns.cpus_total);
         assert_eq!(ns.ram_gb_free, ns.ram_gb_total);
         assert!(ns.running_tasks.is_empty());
@@ -245,7 +245,7 @@ fn gpu_disjoint_allocation_zero_gpu_masking_and_cpu_first_spill() {
     assert_eq!(wait_one(&mb, &cid, 10), 0);
     assert_eq!(read_output(&mb, &cid, "ok.txt").trim(), "masked");
 
-    // Add a CPU-only node: untargeted 0-GPU jobs prefer cpu01 first, and spill to gpu01 when cpu01 is full
+    // Add a CPU-only worker: untargeted 0-GPU jobs prefer cpu01 first, and spill to gpu01 when cpu01 is full
     let cpu_cfg = WorkerConfig { cpus: 4, ram_gb: 16, ..fast_worker_cfg("cpu01", tmp.path()) };
     let _cpu = WorkerGuard::spawn_online(cpu_cfg, None);
     let pref_id =
@@ -253,12 +253,13 @@ fn gpu_disjoint_allocation_zero_gpu_masking_and_cpu_first_spill() {
     wait_until("prefer-cpu claimed", || mb.read_task_status(&pref_id).unwrap().is_some());
     let spill_id = submit(&mb, &job_with_resources("spill-gpu", 4, 8), mask_script);
     assert_eq!(cluster_wait(&mb, &[pref_id.clone(), spill_id.clone()], fast_wait_opts(15)).unwrap(), 0);
-    assert_eq!(task_result(&mb, &pref_id).node, "cpu01");
-    assert_eq!(task_result(&mb, &spill_id).node, "gpu01");
+    assert_eq!(task_result(&mb, &pref_id).worker, "cpu01");
+    assert_eq!(task_result(&mb, &spill_id).worker, "gpu01");
 
     // Submission rejects a request beyond the registered capacity.
     let args =
-        SubmitArgs { cmd: Some("echo hi".into()), gpus: Some(3), cpus: Some(1), ram_gb: Some(1), ..Default::default() };
+        JobArgs { cmd: Some("echo hi".into()), gpus: Some(3), cpus: Some(1), ram_gb: Some(1), ..Default::default() };
+    let args = SubmitArgs { job: args, ..Default::default() };
     assert!(cluster_submit(&mb, tmp.path(), args).unwrap_err().to_string().contains("gpus 2 < 3"));
 }
 
@@ -341,9 +342,9 @@ impl Podman for LocalPodman {
     }
 }
 
-fn registered_worker(root: &Path, node: &str, runner: Arc<LocalPodman>) -> WorkerGuard {
-    let mut cfg = fast_worker_cfg(node, root);
-    cfg.instance_prefix = Some(format!("registration-{node}:"));
+fn registered_worker(root: &Path, worker: &str, runner: Arc<LocalPodman>) -> WorkerGuard {
+    let mut cfg = fast_worker_cfg(worker, root);
+    cfg.instance_prefix = Some(format!("registration-{worker}:"));
     WorkerGuard::spawn_online(cfg, Some(runner))
 }
 
@@ -359,8 +360,8 @@ fn two_workers_cannot_offer_the_same_nested_store() {
     let runner = LocalPodman::new();
     let _first = registered_worker(tmp.path(), "oak", runner.clone());
     let _other = registered_worker(tmp.path(), "elm", runner);
-    assert!(node(&mb, "oak").nested_podman);
-    assert!(!node(&mb, "elm").nested_podman);
+    assert!(reported(&mb, "oak").nested_podman);
+    assert!(!reported(&mb, "elm").nested_podman);
 }
 
 #[test]
@@ -376,7 +377,7 @@ fn preexisting_objects_block_only_nested_work_and_are_never_removed() {
     assert_eq!(wait_one(&mb, &plain, 5), 0);
     assert!(mb.read_claim(&id).unwrap().is_none());
     let snapshot = cluster_json(tmp.path(), &mb, &["status", &id]);
-    assert_eq!(snapshot["scheduling"]["blocked_nodes"]["oak"], "nested_podman_blocked");
+    assert_eq!(snapshot["scheduling"]["blocked_workers"]["oak"], "nested_podman_blocked");
     assert!(runner.objects.lock().removals.is_empty());
 }
 
@@ -415,7 +416,7 @@ fn nested_preflight_rechecks_ownership_immediately_before_launch() {
     let _worker = registered_worker(tmp.path(), "oak", runner.clone());
     runner.objects.lock().container = true;
     let id = submit(&mb, &nested_spec(), "exit 10");
-    wait_until("inventory blocked", || node(&mb, "oak").nested_podman_blocked);
+    wait_until("inventory blocked", || reported(&mb, "oak").nested_podman_blocked);
     assert!(mb.is_queued(&id).unwrap());
     assert!(!mb.live(&id).unwrap().join("stdout.log").exists());
     assert!(runner.objects.lock().removals.is_empty());
@@ -470,7 +471,7 @@ fn nested_cleanup_reconciles_stale_monitor_and_checks_final_inventory() {
             let plain = submit(&mb, &job("plain"), "true");
             assert_eq!(wait_one(&mb, &plain, 5), 0);
             assert!(mb.read_claim(&next).unwrap().is_none());
-            assert_eq!(node(&mb, "oak").nested_podman_task, Some(first));
+            assert_eq!(reported(&mb, "oak").nested_podman_task, Some(first));
         } else {
             assert_eq!(wait_one(&mb, &first, 5), 0);
             assert_eq!(read_output(&mb, &first, "result"), "done\n");
@@ -490,7 +491,7 @@ fn nested_slot_is_local_to_one_worker_and_does_not_block_shell_jobs() {
     let cluster = |args: &[&str]| cluster_json(root, &mb, args);
     let running = cluster(&[
         "submit",
-        "--node",
+        "--worker",
         "oak",
         "--nested-podman",
         "--cmd",
@@ -498,32 +499,32 @@ fn nested_slot_is_local_to_one_worker_and_does_not_block_shell_jobs() {
     ]);
     let first = running["task_id"].as_str().unwrap();
     wait_until("oak slot held", || {
-        node(&mb, "oak").nested_podman_task.as_deref() == Some(first)
+        reported(&mb, "oak").nested_podman_task.as_deref() == Some(first)
             && mb.read_task_status(first).unwrap().is_some_and(|s| s.phase == "running")
     });
     let spec = mb.read_task_spec(first).unwrap().unwrap();
     assert!(spec.resources.nested_podman && !spec.resources.exclusive);
 
     fs::write(root.join("nested.json"), r#"{"resources":{"nested_podman":true}}"#).unwrap();
-    let pinned = cluster(&["submit", "--node", "oak", "--spec", "nested.json", "--cmd", "true"]);
-    assert_eq!(pinned["blocked_nodes"]["oak"], "nested_podman_busy");
+    let pinned = cluster(&["submit", "--worker", "oak", "--spec", "nested.json", "--cmd", "true"]);
+    assert_eq!(pinned["blocked_workers"]["oak"], "nested_podman_busy");
     let second = pinned["task_id"].as_str().unwrap();
     let other = cluster(&["submit", "--nested-podman", "--cmd", "true"]);
-    assert_eq!(other["available_nodes"], serde_json::Value::from(vec!["elm"]));
-    assert_eq!(other["matching_nodes"], serde_json::Value::from(vec!["elm", "oak"]));
+    assert_eq!(other["available_workers"], serde_json::Value::from(vec!["elm"]));
+    assert_eq!(other["matching_workers"], serde_json::Value::from(vec!["elm", "oak"]));
     let any = other["task_id"].as_str().unwrap();
     assert_eq!(wait_one(&mb, any, 5), 0);
-    assert_eq!(task_result(&mb, any).node, "elm");
+    assert_eq!(task_result(&mb, any).worker, "elm");
 
-    let shell = cluster(&["submit", "--node", "oak", "--cmd", "true"]);
+    let shell = cluster(&["submit", "--worker", "oak", "--cmd", "true"]);
     let ordinary = shell["task_id"].as_str().unwrap();
     assert_eq!(wait_one(&mb, ordinary, 5), 0);
     assert!(mb.read_claim(second).unwrap().is_none());
-    assert_eq!(cluster(&["status", second])["scheduling"]["blocked_nodes"]["oak"], "nested_podman_busy");
+    assert_eq!(cluster(&["status", second])["scheduling"]["blocked_workers"]["oak"], "nested_podman_busy");
     fs::write(root.join("sc-oak/work").join(first).join("finish"), "").unwrap();
     assert_eq!(wait_one(&mb, first, 5), 0);
     assert_eq!(wait_one(&mb, second, 5), 0);
-    assert_eq!(task_result(&mb, second).node, "oak");
+    assert_eq!(task_result(&mb, second).worker, "oak");
 }
 
 #[test]
@@ -533,41 +534,41 @@ fn pinned_exclusive_waits_while_unpinned_can_use_another_worker() {
     let _a = WorkerGuard::spawn_online(fast_worker_cfg("oak", root), None);
     let _b = WorkerGuard::spawn_online(fast_worker_cfg("elm", root), None);
     let mut busy = job("busy");
-    busy.target_node = Some("oak".into());
+    busy.target_worker = Some("oak".into());
     let first = submit(&mb, &busy, "until test -e finish; do (( SECONDS < 15 )) || exit 1; sleep 0.05; done");
     wait_until("oak busy", || {
-        node(&mb, "oak").running_tasks.contains(&first)
+        reported(&mb, "oak").running_tasks.contains(&first)
             && mb.read_task_status(&first).unwrap().is_some_and(|s| s.phase == "running")
     });
     let cluster = |args: &[&str]| cluster_json(root, &mb, args);
-    let pinned = cluster(&["submit", "--node", "oak", "--exclusive", "--cmd", "true", "--dry-run"]);
-    assert_eq!(pinned["matching_nodes"], serde_json::Value::from(vec!["oak"]));
-    assert_eq!(pinned["available_nodes"], serde_json::Value::Array(Vec::new()));
-    assert_eq!(pinned["blocked_nodes"]["oak"], "other_jobs_running");
+    let pinned = cluster(&["submit", "--worker", "oak", "--exclusive", "--cmd", "true", "--dry-run"]);
+    assert_eq!(pinned["matching_workers"], serde_json::Value::from(vec!["oak"]));
+    assert_eq!(pinned["available_workers"], serde_json::Value::Array(Vec::new()));
+    assert_eq!(pinned["blocked_workers"]["oak"], "other_jobs_running");
     assert_eq!(pinned["drain_target"], "oak");
-    let exclusive = ["submit", "--node", "oak", "--exclusive", "--cmd", "true"];
+    let exclusive = ["submit", "--worker", "oak", "--exclusive", "--cmd", "true"];
     let canceled = cluster(&exclusive);
-    wait_until("oak draining", || node(&mb, "oak").draining);
+    wait_until("oak draining", || reported(&mb, "oak").draining);
     mb.cancel_task(canceled["task_id"].as_str().unwrap()).unwrap();
     let sibling = submit(&mb, &busy, "true");
     assert_eq!(wait_one(&mb, &sibling, 5), 0);
-    assert_eq!(task_result(&mb, &sibling).node, "oak");
+    assert_eq!(task_result(&mb, &sibling).worker, "oak");
     assert!(mb.read_task_result(&first).unwrap().is_none());
 
     let queued = cluster(&exclusive);
     let id = queued["task_id"].as_str().unwrap();
     let detail = cluster(&["status", id]);
-    assert_eq!(detail["queued"], true);
-    assert_eq!(detail["scheduling"]["blocked_nodes"], pinned["blocked_nodes"]);
+    assert_eq!(detail["state"], "queued");
+    assert_eq!(detail["scheduling"]["blocked_workers"], pinned["blocked_workers"]);
     let free = cluster(&["submit", "--exclusive", "--cmd", "true"]);
-    assert_eq!(free["available_nodes"], serde_json::Value::from(vec!["elm"]));
+    assert_eq!(free["available_workers"], serde_json::Value::from(vec!["elm"]));
     let other = free["task_id"].as_str().unwrap();
     assert_eq!(wait_one(&mb, other, 5), 0);
-    assert_eq!(task_result(&mb, other).node, "elm");
+    assert_eq!(task_result(&mb, other).worker, "elm");
     assert!(mb.read_claim(id).unwrap().is_none());
     fs::write(root.join("sc-oak/work").join(&first).join("finish"), "").unwrap();
     assert_eq!(wait_one(&mb, id, 5), 0);
-    assert_eq!(task_result(&mb, id).node, "oak");
+    assert_eq!(task_result(&mb, id).worker, "oak");
 }
 
 #[test]
@@ -583,8 +584,19 @@ fn exclusive_mode_drains_without_starvation_and_runs_alone() {
 
     let mut ex = job_with_resources("exclusive-1", 2, 4);
     ex.resources.exclusive = true;
-    let id_ex = submit(&mb, &ex, &mk_script("ex", "sleep 0.25"));
+    let go = tmp.path().join("go");
+    let id_ex = submit(&mb, &ex, &mk_script("ex", &format!("until [ -e '{}' ]; do sleep 0.05; done", go.display())));
     let id2 = submit(&mb, &job_with_resources("shared-2", 2, 4), &mk_script("s2", ""));
+
+    // It reserves 2 CPUs, but nobody else can have the others.
+    wait_until("the exclusive job", || reported(&mb, "n1").exclusive_task.is_some());
+    let worker = reported(&mb, "n1");
+    assert_eq!((worker.cpus_free, worker.ram_gb_free, worker.cpus_total), (0, 0, 8));
+    let listed = support::json(cluster_cmd(tmp.path(), mb.root()).args(["workers", "--json"]).output().unwrap(), 0);
+    assert_eq!(listed[0]["exclusive_task"], id_ex);
+    assert!(listed[0].get("cpus_used").is_some());
+    assert_eq!(listed[0]["task_usage"][&id_ex]["cpus_reserved"], 2, "{listed}");
+    fs::write(go, "").unwrap();
 
     assert_eq!(cluster_wait(&mb, &[id1, id_ex, id2], fast_wait_opts(15)).unwrap(), 0);
 
@@ -696,7 +708,7 @@ fn timeouts_grandchild_kill_sigterm_escalation_and_cancel() {
     assert_eq!(task_result(&mb, &id_run).status, TerminalStatus::Canceled);
 
     let mut s_q = job_with_resources("cancel-queued", 1, 2);
-    s_q.target_node = Some("nonexistent".into());
+    s_q.target_worker = Some("nonexistent".into());
     let id_q = submit(&mb, &s_q, "echo no");
     assert_eq!(mb.cancel_task(&id_q).unwrap(), CancelOutcome::CanceledQueued);
     assert_eq!(task_result(&mb, &id_q).status, TerminalStatus::Canceled);
@@ -798,11 +810,140 @@ mod supervision {
         // Finish publishing the database identity before polling the worker's heartbeat.
         mb.ensure_layout().unwrap();
         let worker = WorkerProcess::start(tmp.path(), mb.root());
-        wait_until("worker online", || mb.read_node_status("n1").unwrap().is_some());
+        wait_until("worker online", || mb.read_worker_status("n1").unwrap().is_some());
         let (id, lease) = detached_sleeper(&mb, tmp.path(), false);
         drop(worker);
         wait_until("detached process exit", || lease.try_lock().is_ok());
         assert_unresolved(&mb, &id);
+    }
+
+    #[test]
+    fn a_workflow_recovers_after_one_job_is_fixed() {
+        let (tmp, mb, cfg) = worker_fixture();
+        mb.ensure_layout().unwrap();
+        let run = |args: &[&str]| cluster_cmd(tmp.path(), mb.root()).args(args).output().unwrap();
+        let submit = |args: &[&str]| {
+            let out = run(&[&["submit", "--force", "--quiet", "--ram-gb", "1"][..], args].concat());
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        // One job feeds two, and a last one needs both. They write equal names.
+        let build = submit(&["--cmd", "echo broken; exit 1"]);
+        let left =
+            submit(&["--after", &format!("{build}/bin:tools"), "--cmd", "./input/tools/app left > output/report"]);
+        let right = submit(&["--after", &format!("{build}/bin/app"), "--cmd", "./input/app right > output/report"]);
+        let (a, b) = (format!("{left}/report:left"), format!("{right}/report:right"));
+        let both = submit(&["--after", &a, "--after", &b, "--cmd", "cat input/left input/right > output/all"]);
+        // This one needs the whole worker. It must not keep it while it waits.
+        let alone = submit(&["--exclusive", "--after", &both, "--cmd", "true"]);
+        let independent = submit(&["--cmd", "true"]);
+
+        let _worker = WorkerGuard::spawn_online(cfg, None);
+        assert_eq!(wait_one(&mb, &build, 15), 1);
+        assert_eq!(wait_one(&mb, &independent, 15), 0);
+        let start = Instant::now();
+        assert_eq!(support::json(run(&["wait", &alone, "--json"]), 5)["error"], "blocked");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(mb.read_task_result(&left).unwrap().is_none());
+
+        let script =
+            "mkdir output/bin; printf '#!/bin/sh\necho $1 is fine\n' > output/bin/app; chmod +x output/bin/app";
+        let fixed = support::json(run(&["resubmit", &build, "--json", "--cmd", script]), 0);
+        let mut following = [left.as_str(), right.as_str()];
+        following.sort_unstable();
+        assert_eq!(fixed["now_waiting"], serde_json::Value::from(following.to_vec()));
+        assert_eq!(wait_one(&mb, &alone, 30), 0);
+        let all = mb.output_dir(&both).unwrap().unwrap().join("all");
+        assert_eq!(fs::read_to_string(all).unwrap(), "left is fine\nright is fine\n");
+    }
+
+    #[test]
+    fn a_missing_output_fails_the_job_that_asked_for_it() {
+        let (tmp, mb, cfg) = worker_fixture();
+        mb.ensure_layout().unwrap();
+        let run = |args: &[&str]| cluster_cmd(tmp.path(), mb.root()).args(args).output().unwrap();
+        let id = |out: std::process::Output| String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        let base = ["submit", "--force", "--quiet", "--cmd"];
+        let build = id(run(&[&base[..], &["echo x > output/real"]].concat()));
+        let user = id(run(&[&base[..], &["true", "--after", &format!("{build}/app")]].concat()));
+        let _worker = WorkerGuard::spawn_online(cfg, None);
+        let failed = support::json(run(&["wait", &user, "--json"]), 1);
+        let expected = format!("job `{build}` has no output `app`, only real");
+        assert!(failed["error"].as_str().unwrap().contains(&expected), "{failed}");
+    }
+
+    #[test]
+    fn a_job_builds_the_worktree_it_was_submitted_from() {
+        let (tmp, mb, cfg) = worker_fixture();
+        mb.ensure_layout().unwrap();
+        let project = tmp.path().join("project");
+        fs::create_dir_all(project.join("ignored")).unwrap();
+        for (name, text) in [("a", "old"), ("gone", "x"), (".gitignore", "ignored/"), ("ignored/big", "x")] {
+            fs::write(project.join(name), text).unwrap();
+        }
+        for args in [&["init", "-q"][..], &["add", "-A"]] {
+            assert!(Command::new("git").arg("-C").arg(&project).args(args).status().unwrap().success());
+        }
+        fs::write(project.join("a"), "edited").unwrap();
+        fs::write(project.join("b"), "new").unwrap();
+        fs::remove_file(project.join("gone")).unwrap();
+        fs::write(tmp.path().join("extra"), "extra").unwrap();
+
+        let run = |args: &[&str]| cluster_cmd(&project, mb.root()).args(args).output().unwrap();
+        let build = "export LC_ALL=C; ls -A worktree > output/list && cat worktree/a worktree/b input/extra > output/app && ls > output/here";
+        let submit = ["submit", "--force", "--json", "--worktree", ".", "--input", "../extra", "--cmd", build];
+        let preview = support::json(run(&[&submit[..], &["--dry-run"]].concat()), 0);
+        assert_eq!((&preview["worktree"]["files"], &preview["worktree"]["bytes"]), (&3.into(), &17.into()));
+        assert_eq!(preview["inputs"][0]["name"], "extra");
+        let text = run(&["submit", "--force", "--dry-run", "--worktree", ".", "--cmd", "true"]).stdout;
+        assert!(String::from_utf8_lossy(&text).contains("worktree: 3 files, 17 B"));
+
+        let worker = WorkerGuard::spawn_online(cfg, None);
+        let first = support::json(run(&[&submit[..], &["--wait"]].concat()), 0);
+        let id = first["task_id"].as_str().unwrap();
+        let output = |result: &serde_json::Value, name: &str| {
+            fs::read_to_string(Path::new(result["output_directory"].as_str().unwrap()).join(name)).unwrap()
+        };
+        assert_eq!(output(&first, "app"), "editednewextra");
+        assert_eq!(output(&first, "list"), ".gitignore\na\nb\n");
+        assert_eq!(output(&first, "here"), "data\ninput\noutput\nrun.sh\nruntime.json\ntask.json\ntmp\nworktree\n");
+        let detail = |id: &str| support::json(run(&["status", id, "--json"]), 0);
+        assert_eq!(detail(id)["worktree"]["files"], 3);
+        assert_eq!(detail(id)["worktree"]["sha256"].as_str().unwrap().len(), 64);
+        assert!(String::from_utf8_lossy(&run(&["status", id]).stdout).contains("3 files, 17 B"));
+
+        // A new attempt gets the same files, whatever happened to the project since.
+        let failing = support::json(run(&["submit", "--json", "--worktree", ".", "--cmd", "exit 3"]), 0);
+        let failing = failing["task_id"].as_str().unwrap().to_owned();
+        support::json(run(&["wait", &failing, "--json"]), 1);
+        fs::remove_dir_all(&project).unwrap();
+        fs::create_dir(&project).unwrap();
+        let build = "cat worktree/a worktree/b > output/app";
+        let again = support::json(run(&["resubmit", &failing, "--json", "--cmd", build]), 0);
+        let again = again["task_id"].as_str().unwrap().to_owned();
+        assert_eq!(output(&support::json(run(&["wait", &again, "--json"]), 0), "app"), "editednew");
+        assert_eq!(detail(&again)["worktree"], detail(id)["worktree"]);
+
+        // A damaged archive must not run as if nothing had happened.
+        let archive = |id: &str| mb.bundle_dir(id).unwrap().join("worktree.tar.gz");
+        drop(worker);
+        let queued = support::json(run(&["submit", "--force", "--json", "--cmd", build]), 0);
+        let queued = queued["task_id"].as_str().unwrap().to_owned();
+        let bundle = mb.bundle_dir(&queued).unwrap();
+        let manifest = fs::read_to_string(mb.bundle_dir(id).unwrap().join("inputs.json")).unwrap();
+        let (_, packed) = manifest.split_once("\"worktree\":").unwrap();
+        let own = fs::read_to_string(bundle.join("inputs.json")).unwrap();
+        fs::write(bundle.join("inputs.json"), format!("{}{packed}", own.strip_suffix("null}").unwrap())).unwrap();
+        let mut bytes = fs::read(archive(id)).unwrap();
+        bytes[20] ^= 1;
+        fs::write(archive(&queued), bytes).unwrap();
+        let _worker = WorkerGuard::spawn_online(fast_worker_cfg("n2", tmp.path()), None);
+        let failed = support::json(run(&["wait", &queued, "--json"]), 1);
+        assert!(failed["error"].as_str().unwrap().contains("worktree.tar.gz"), "{failed}");
+        assert!(failed["output_files"].as_array().unwrap().is_empty());
+
+        assert!(String::from_utf8_lossy(&run(&["cleanup", id]).stdout).contains("worktree"));
+        assert!(!archive(id).exists());
     }
 
     #[test]
@@ -831,7 +972,7 @@ mod supervision {
         drop(worker);
         assert_unresolved(&mb, &id);
         assert!(work.join(&id).is_dir());
-        assert_eq!(node(&mb, "n1").cpus_free, 0);
+        assert_eq!(reported(&mb, "n1").cpus_free, 0);
     }
 
     #[test]
@@ -985,11 +1126,10 @@ fn heartbeats_attribute_load_to_each_job() {
     let memory = "exec python3 -c 'import time; keep = bytearray(300 << 20); time.sleep(60)'";
     let idle = submit(&mb, &job("idle"), memory);
     wait_until("usage of both jobs", || {
-        let usage = node(&mb, "n1").task_usage;
-        let of = |id: &String| usage.get(id).map_or((None, None), |u| (u.cpu_percent, u.ram_percent));
-        // Each job reserved one CPU and 1 GB.
+        let usage = reported(&mb, "n1").task_usage;
+        let of = |id: &String| usage.get(id).map_or((None, None), |u| (u.cpus_used, u.ram_gb_used));
         let (busy, idle) = (of(&busy), of(&idle));
-        busy.0 > Some(20) && busy.1 < Some(10) && idle.0 < Some(20) && (Some(25)..Some(45)).contains(&idle.1)
+        busy.0 > Some(0.2) && busy.1 < Some(0.1) && idle.0 < Some(0.2) && (Some(0.25)..Some(0.45)).contains(&idle.1)
     });
     mb.cancel_task(&busy).unwrap();
     mb.cancel_task(&idle).unwrap();
@@ -1022,9 +1162,9 @@ fn a_worker_without_its_data_folder_waits_and_leaves_no_files() {
     fs::rename(&data, &away).unwrap();
     let id = submit(&mb, &job("waits"), "true");
     let revision =
-        || podly_db::Database::open(mb.root().join("schedule-v1")).unwrap().snapshot().unwrap().version().revision();
+        || podly_db::Database::open(mb.root().join("schedule-v2")).unwrap().snapshot().unwrap().version().revision();
     let before = revision();
-    wait_until("the worker to notice", || node(&mb, "n1").data_lost);
+    wait_until("the worker to notice", || reported(&mb, "n1").data_lost);
     thread::sleep(Duration::from_millis(200));
     assert_eq!(revision(), before);
     fs::rename(&away, &data).unwrap();
@@ -1058,14 +1198,14 @@ fn worker_retries_output_and_result_writes_before_cleaning_up() {
     let delivery = fs::read_dir(mb.root().join("delivery")).unwrap().next().unwrap().unwrap().path();
     fs::write(delivery.join("output"), "blocked").unwrap();
     // Readable, but no decision can be recorded.
-    let database = mb.root().join("schedule-v1");
+    let database = mb.root().join("schedule-v2");
     fs::set_permissions(&database, fs::Permissions::from_mode(0o500)).unwrap();
     fs::write(work.join("go"), "").unwrap();
     wait_for_phase(&mb, &id, "finishing");
     fs::remove_file(delivery.join("output")).unwrap();
     wait_until("output copy", || delivery.join("output/file").is_file());
     assert!(work.join("output/file").is_file());
-    let snapshot = mb.read_node_status("n1");
+    let snapshot = mb.read_worker_status("n1");
     fs::set_permissions(&database, fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(snapshot.unwrap().unwrap().nested_podman_task.as_ref(), Some(&id));
     assert_eq!(wait_one(&mb, &id, 5), 0);
@@ -1076,14 +1216,14 @@ fn worker_retries_output_and_result_writes_before_cleaning_up() {
 #[test]
 fn wait_uses_heartbeat_progress_despite_clock_skew() {
     let (_tmp, mb) = temp_mailbox("mb");
-    let heartbeat = |node, instance, seq| NodeStatus {
+    let heartbeat = |worker, instance, seq| WorkerStatus {
         heartbeat_seq: seq,
         heartbeat_utc: "2020-01-01T00:00:00Z".into(),
-        ..node_status(node, instance, "online")
+        ..worker_status(worker, instance, "online")
     };
     let dead_id = submit(&mb, &job_with_resources("dead-worker-job", 1, 2), "sleep 1");
     assert!(mb.try_claim(&dead_id, "ghost", "g1").unwrap());
-    mb.write_node_status(&heartbeat("ghost", "g1", 42)).unwrap();
+    mb.write_worker_status(&heartbeat("ghost", "g1", 42)).unwrap();
     mb.write_task_status(&task_status(&dead_id, "ghost", "g1", "running")).unwrap();
     let wait_dead = |id: &String, poll_ms: u64, dead_ms: u64| {
         cluster_wait(
@@ -1107,7 +1247,7 @@ fn wait_uses_heartbeat_progress_despite_clock_skew() {
         scope.spawn(|| {
             // Beat for longer than the limit below, with room for a busy machine.
             for seq in 1..=8u64 {
-                mb.write_node_status(&heartbeat("skewed", "sk1", seq)).unwrap();
+                mb.write_worker_status(&heartbeat("skewed", "sk1", seq)).unwrap();
                 thread::sleep(Duration::from_millis(100));
             }
             let r = TaskResult {
@@ -1134,7 +1274,7 @@ fn cli_stages_inputs_and_delivers_output_with_a_real_worker() {
             .spawn()
             .unwrap(),
     );
-    wait_until("local1 online", || mb.read_node_status("local1").ok().flatten().is_some_and(|s| s.state == "online"));
+    wait_until("local1 online", || mb.read_worker_status("local1").ok().flatten().is_some_and(|s| s.state == "online"));
     let cmd = r#"cat input/msg data/suffix > "$TMPDIR/reply"
         mv "$TMPDIR/reply" output/
         echo ran:$PODLY_TASK_ID:$PODLY_CPUS"#;
@@ -1212,7 +1352,7 @@ fn concurrent_starts_allow_only_one_owner_until_shutdown() {
     stop.store(true, Ordering::Relaxed);
     assert_ne!(a.join().unwrap().is_ok(), b.join().unwrap().is_ok());
     assert_eq!(task_result(&mb, &id).status, TerminalStatus::Canceled);
-    assert_eq!(node(&mb, "same").state, "offline");
+    assert_eq!(reported(&mb, "same").state, "offline");
 }
 
 #[test]
@@ -1348,12 +1488,12 @@ fn worker_rejoins_after_mailbox_outage_and_runs_another_task() {
     switch_mount(mb.root());
     let _worker = WorkerProcess::start(root, &mount);
     let mut spec = job("rejoin");
-    spec.target_node = Some("n1".into());
+    spec.target_worker = Some("n1".into());
     let first = submit(&mb, &spec, "touch up; until test -e finish; do (( SECONDS < 10 )) || exit 1; sleep 0.05; done");
     wait_for_phase(&mb, &first, "running");
     // The phase is published just before the script starts.
     wait_until("the script", || root.join("scratch/work").join(&first).join("up").exists());
-    let owner = node(&mb, "n1");
+    let owner = reported(&mb, "n1");
 
     let log = root.join("worker.log");
     switch_mount(&log);
@@ -1369,7 +1509,7 @@ fn worker_rejoins_after_mailbox_outage_and_runs_another_task() {
     assert_eq!(read_output(&mb, &next, "message"), "rejoined\n");
     assert_eq!(mb.read_claim(&next).unwrap().unwrap().instance_id, owner.instance_id);
     wait_until("same worker reporting free capacity", || {
-        mb.read_node_status("n1").unwrap().is_some_and(|s| {
+        mb.read_worker_status("n1").unwrap().is_some_and(|s| {
             s.instance_id == owner.instance_id && s.heartbeat_seq > owner.heartbeat_seq && s.cpus_free == 1
         })
     });
@@ -1422,7 +1562,7 @@ fn a_draining_worker_finishes_its_task_takes_no_other_and_stops() {
     let mut worker = WorkerGuard::spawn_online(cfg, None);
     wait_until("the script", || work.join("up").exists());
     drain.store(true, Ordering::Relaxed);
-    wait_until("draining", || node(&mb, "n1").state == "draining");
+    wait_until("draining", || reported(&mb, "n1").state == "draining");
     let second = submit(&mb, &job("second"), "true");
     // Long enough for many polls. The first task runs undisturbed.
     thread::sleep(Duration::from_millis(300));
@@ -1431,7 +1571,7 @@ fn a_draining_worker_finishes_its_task_takes_no_other_and_stops() {
     worker.handle.take().unwrap().join().unwrap();
     assert_eq!(wait_one(&mb, &first, 5), 0);
     assert_eq!(read_output(&mb, &first, "x"), "done\n");
-    assert_eq!(node(&mb, "n1").state, "offline");
+    assert_eq!(reported(&mb, "n1").state, "offline");
     assert!(mb.is_queued(&second).unwrap());
 }
 
@@ -1459,7 +1599,7 @@ fn paused_owner_survives_duplicate_start() {
     let id = submit(&mb, &job("paused"), "until test -e finish; do (( SECONDS < 10 )) || exit 1; sleep 0.05; done");
     let worker = WorkerProcess::start(tmp.path(), mb.root());
     wait_for_phase(&mb, &id, "running");
-    let owner = node(&mb, "n1");
+    let owner = reported(&mb, "n1");
     worker.pause();
 
     // B has separate scratch. Observe rejection or admission before resuming A.
@@ -1468,7 +1608,7 @@ fn paused_owner_survives_duplicate_start() {
     let duplicate = thread::spawn(move || run_worker(cfg, None, other_stop));
     wait_until("duplicate decision", || {
         duplicate.is_finished()
-            || mb.read_node_status("n1").unwrap().is_some_and(|s| s.instance_id != owner.instance_id)
+            || mb.read_worker_status("n1").unwrap().is_some_and(|s| s.instance_id != owner.instance_id)
     });
     stop.store(true, Ordering::Relaxed);
     let decision = duplicate.join().unwrap();
@@ -1479,7 +1619,7 @@ fn paused_owner_survives_duplicate_start() {
     wait_until("original completed", || mb.read_task_result(&id).unwrap().is_some_and(|r| r.status.is_ok()));
     assert!(decision.unwrap_err().to_string().contains("reserved"));
     assert!(premature.is_none(), "duplicate published {premature:?}");
-    assert_eq!(node(&mb, "n1").instance_id, owner.instance_id);
+    assert_eq!(reported(&mb, "n1").instance_id, owner.instance_id);
 }
 
 #[test]
@@ -1525,9 +1665,9 @@ fn concurrent_submissions_keep_one_complete_bundle_and_one_id() {
 #[test]
 fn interrupted_claim_recovers_only_the_exact_retired_execution() {
     let (tmp, mb, cfg) = worker_fixture();
-    let claim = |node, instance| {
+    let claim = |worker, instance| {
         let id = submit(&mb, &job("interrupted"), "exit 1");
-        assert!(mb.try_claim(&id, node, instance).unwrap());
+        assert!(mb.try_claim(&id, worker, instance).unwrap());
         assert!(mb.read_task_status(&id).unwrap().is_none());
         id
     };
@@ -1536,7 +1676,7 @@ fn interrupted_claim_recovers_only_the_exact_retired_execution() {
     let elsewhere = claim("n2", "reg:C");
     // Even a conflicting status must not override the immutable claim.
     mb.write_task_status(&task_status(&other, "n1", "reg:A", "running")).unwrap();
-    mb.write_node_status(&node_status("n1", "reg:A", "offline")).unwrap();
+    mb.write_worker_status(&worker_status("n1", "reg:A", "offline")).unwrap();
     // A matching offline record alone does not prove the claim can be finished.
     let helper = WorkerGuard::spawn_online(fast_worker_cfg("helper", tmp.path()), None);
     let next = submit(&mb, &job("other work"), "true");
@@ -1589,7 +1729,7 @@ fn stopping_heartbeats_through_publication_without_another_claim() {
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut beats = BTreeSet::new();
     while beats.len() < 2 && Instant::now() < deadline {
-        if let Ok(Some(ns)) = mb.read_node_status("n1")
+        if let Ok(Some(ns)) = mb.read_worker_status("n1")
             && ns.state == "stopping"
         {
             beats.insert(ns.heartbeat_seq);
@@ -1691,14 +1831,14 @@ fn cleanup_from_anywhere_reaches_workers_even_later() {
     mb.cancel_task(&first).unwrap();
     wait_one(&mb, &first, 10);
     assert!(kept(&first).exists());
-    wait_until("size", || node(&mb, "oak").reclaimable_bytes > 0);
+    wait_until("size", || reported(&mb, "oak").reclaimable_bytes > 0);
 
     let (_, text) = cleanup(&[&first, "--dry-run"]);
     assert!(text.contains("would ask oak to delete the files left there"), "{text}");
     let (code, text) = cleanup(&["--older-than", "0s", "--yes"]);
     assert!(code == 0 && text.contains("oak deletes the files left there within a minute"), "{text}");
     wait_until("deletion", || !kept(&first).exists());
-    wait_until("size", || node(&mb, "oak").reclaimable_bytes == 0);
+    wait_until("size", || reported(&mb, "oak").reclaimable_bytes == 0);
     assert!(task_result(&mb, &first).local_artifacts_dir.is_none());
     assert!(cleanup(&[&first]).1.contains("nothing left to remove"));
 
@@ -1731,11 +1871,10 @@ fn a_worker_that_was_given_up_stops_itself_and_its_jobs() {
     let script = format!("echo 5 > output/step; until test -e {}; do sleep 0.05; done", go.display());
     let id = submit(&mb, &job_with_resources("given up", 8, 1), &script);
     wait_for_phase(&mb, &id, "running");
-    let name = mb.read_claim(&id).unwrap().unwrap().node;
+    let name = mb.read_claim(&id).unwrap().unwrap().worker;
     let scratch = tmp.path().join(format!("sc-{name}"));
     wait_until("output", || scratch.join("work").join(&id).join("output/step").exists());
-    let out = cluster_cmd(tmp.path(), mb.root()).args(["resubmit", &id, "--quiet"]).output().unwrap();
-    let copy = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+    let copy = submit(&mb, &job_with_resources("copy", 8, 1), &script);
     wait_for_phase(&mb, &copy, "running");
 
     // What `podly worker stop --gone` records, although the worker is alive.
@@ -1748,8 +1887,8 @@ fn a_worker_that_was_given_up_stops_itself_and_its_jobs() {
     let worker = workers.remove(name.as_str()).unwrap();
     wait_until("the worker to stop itself", || worker.handle.as_ref().is_some_and(|h| h.is_finished()));
     // Like `podly worker stop`: the script is stopped and its folder kept.
-    let last: NodeStatus =
-        podly::mailbox::read_json(&mb.root().join("live").join(execution).join("node.json")).unwrap();
+    let last: WorkerStatus =
+        podly::mailbox::read_json(&mb.root().join("live").join(execution).join("worker.json")).unwrap();
     assert_eq!((last.state.as_str(), last.running_tasks.len()), ("offline", 0));
     assert_eq!(fs::read_to_string(scratch.join("lost-and-found").join(&id).join("output/step")).unwrap(), "5\n");
     assert!(!scratch.join("work").join(&id).exists());

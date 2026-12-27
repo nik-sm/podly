@@ -473,3 +473,46 @@ fn broken_reply_reports_generated_name_without_echoing_inputs() {
     assert!(diagnostic.contains(name));
     assert_eq!(result(root, &["resolve", ".", name], 0)["outcome"], "committed");
 }
+
+/// An NFS server leases a file to the client that wrote it. Programs on the
+/// server must wait until it is returned, not fail with EAGAIN.
+#[cfg(target_os = "linux")]
+#[expect(unsafe_code, reason = "std cannot take a lease")]
+#[test]
+fn reads_wait_for_a_lease_on_a_record() {
+    use std::{
+        os::fd::AsRawFd,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("db");
+    let mut writer = Database::create(&path).unwrap();
+    let put = writer.snapshot().unwrap().prepare([Change::Put(b"k".to_vec(), b"v".to_vec())]).unwrap();
+    assert_eq!(writer.commit(&put).unwrap(), Outcome::Committed);
+
+    let record = fs::File::options().write(true).open(path.join("1")).unwrap();
+    // SAFETY: these commands take and return integers only.
+    let lease = |command, argument: i32| unsafe { libc::fcntl(record.as_raw_fd(), command, argument) };
+    let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{what}: {}", std::io::Error::last_os_error());
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    // The kernel announces a waiting reader with SIGIO, which would end this process.
+    // SAFETY: no handler is installed, and no other test here uses SIGIO.
+    unsafe { libc::signal(libc::SIGIO, libc::SIG_IGN) };
+    // Processes started by other tests can hold a copy of the closed file until they exec.
+    wait_until("take the lease", &|| lease(libc::F_SETLEASE, libc::F_WRLCK) == 0);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            wait_until("reader", &|| lease(libc::F_GETLEASE, 0) != libc::F_WRLCK);
+            assert_eq!(lease(libc::F_SETLEASE, libc::F_UNLCK), 0);
+        });
+        let view = Database::open(&path).unwrap().snapshot().unwrap();
+        assert_eq!(view.get(b"k"), Some(&b"v"[..]));
+    });
+}

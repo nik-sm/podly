@@ -12,7 +12,7 @@ use crate::{
     scheduler::{Client, Plan, Request, State, Task, Verdict, Worker, bookmark},
 };
 
-const DB: &str = "schedule-v1";
+const DB: &str = "schedule-v2";
 const DIRS: [&str; 4] = ["bundles", "live", "delivery", "bookmark"];
 // Reading this many records takes well under a second on ordinary NFS.
 const BOOKMARK_EVERY: u64 = 1000;
@@ -78,7 +78,11 @@ fn open_existing(path: &Path) -> Result<Database> {
         }
         thread::sleep(Duration::from_millis(10));
     }
-    Ok(Database::open(path)?)
+    Database::open(path).with_context(|| unreadable(path))
+}
+
+fn unreadable(db: &Path) -> String {
+    format!("cannot read {}", db.display())
 }
 
 impl Mailbox {
@@ -116,8 +120,9 @@ impl Mailbox {
                     })
                 })
             {
-                return Err(io::Error::new(io::ErrorKind::NotFound, "schedule-v1 not visible in this mailbox").into());
+                return Err(io::Error::new(io::ErrorKind::NotFound, "schedule-v2 not visible in this mailbox").into());
             }
+            self.refuse_old()?;
             bail!("{} is not a mailbox and is not empty. Use a new, dedicated directory", self.root.display());
         }
         if !create {
@@ -128,6 +133,16 @@ impl Mailbox {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => open_existing(&path).map(Some),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Waiting does not help here, unlike with a share that is slow or away.
+    pub(crate) fn refuse_old(&self) -> Result<()> {
+        ensure!(
+            self.root.join(DB).try_exists()? || !self.root.join("schedule-v1").try_exists()?,
+            "{} is a mailbox from podly 0.3. Use a new folder",
+            self.root.display()
+        );
+        Ok(())
     }
 
     fn connect<T>(&self, create: bool, f: impl FnOnce(Option<&mut (String, Client)>) -> Result<T>) -> Result<T> {
@@ -157,7 +172,7 @@ impl Mailbox {
 
     pub fn ensure_layout(&self) -> Result<()> {
         self.connect(true, |slot| {
-            slot.context("missing database")?.1.snapshot()?;
+            slot.context("missing database")?.1.snapshot().with_context(|| unreadable(&self.root.join(DB)))?;
             Ok(())
         })?;
         for name in DIRS {
@@ -180,7 +195,7 @@ impl Mailbox {
     pub(crate) fn view<T>(&self, f: impl FnOnce(&State) -> T) -> Result<T> {
         self.connect(false, |slot| match slot {
             None => Ok(f(&State::default())),
-            Some((_, client)) => Ok(f(client.snapshot()?.1)),
+            Some((_, client)) => Ok(f(client.snapshot().with_context(|| unreadable(&self.root.join(DB)))?.1)),
         })
     }
     /// Like [Self::view], but at most `age` old and shared by all callers.
@@ -208,11 +223,12 @@ impl Mailbox {
     pub fn list_task_ids(&self) -> Result<Vec<String>> {
         self.view(|s| s.tasks().keys().cloned().collect())
     }
-    /// Queued tasks in the order they were submitted, whatever their IDs.
+    /// Jobs that can start, in the order of the queue. Jobs that wait for others
+    /// are left out, so that they never keep a worker free for themselves.
     pub fn list_queued_ids(&self) -> Result<Vec<String>> {
         let queued = |s: &State| {
-            let mut tasks: Vec<_> = s.tasks().values().filter(|t| t.is_queued()).collect();
-            tasks.sort_by_key(|t| t.submitted_revision);
+            let mut tasks: Vec<_> = s.tasks().values().filter(|t| t.is_queued() && s.ready(&t.submission)).collect();
+            tasks.sort_by_key(|t| t.place);
             tasks.into_iter().map(|t| t.submission.id.task.clone()).collect()
         };
         self.view(queued)

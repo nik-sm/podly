@@ -153,6 +153,25 @@ fn cancel_or_stop_races_claim_and_permit() {
 }
 
 #[test]
+fn a_job_is_either_started_or_replaced() {
+    for order in [Order::First, Order::Second, Order::Concurrent] {
+        let (dir, id, mut c) = database();
+        let mut peer = reopen(dir.path(), id);
+        let waiting = Submission { after: [("x".into(), true)].into(), ..job("y") };
+        seed(&mut c, [Register(worker("a")), Submit(job("x")), Submit(waiting)]);
+        let new = Submission { replaces: Some(job("x").id), ..job("x2") };
+        let (claimed, verdict) = contend(&mut c, &mut peer, Claim(path("x", "a")), Submit(new), order);
+        assert_eq!(verdict, Excluded);
+        let state = c.snapshot().unwrap().1;
+        assert_eq!(state.tasks().contains_key("x2"), !claimed);
+        assert_eq!(state.tasks()["x"].claim.is_some(), claimed);
+        let newest = if claimed { "x" } else { "x2" };
+        assert_eq!(state.standing(&state.tasks()["y"]), Standing::Waiting(vec![newest.into()]));
+        assert_eq!(state.waiting_for(newest), ["y"]);
+    }
+}
+
+#[test]
 fn retirement_serializes_with_claim_and_frozen_publication() {
     for order in [Order::First, Order::Second, Order::Concurrent] {
         for publishing in [false, true] {

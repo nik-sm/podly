@@ -149,7 +149,7 @@ fn registered_task_cannot_write_scheduler_or_result_files() -> Result<()> {
     let root = dir.path();
     let scratch = root.join("scratch");
     fs::create_dir_all(scratch.join("tmp"))?;
-    let files = ["mailbox/schedule-v1/1", "mailbox/delivery/job/result.json"];
+    let files = ["mailbox/schedule-v2/1", "mailbox/delivery/job/result.json"];
     for name in files {
         let path = root.join(name);
         fs::create_dir_all(path.parent().context("no parent")?)?;
@@ -159,7 +159,7 @@ fn registered_task_cannot_write_scheduler_or_result_files() -> Result<()> {
     fs::write(
         scratch.join("before-script"),
         r#"
-        for path in /mailbox/schedule-v1/1 alias/delivery/job/result.json; do
+        for path in /mailbox/schedule-v2/1 alias/delivery/job/result.json; do
             if test -e "$path" || echo bad > "$path"; then exit 14; fi
         done
         if [[ -e /proc/self/fd/9 ]]; then exit 15; fi

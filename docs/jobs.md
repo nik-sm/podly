@@ -27,7 +27,7 @@ A job is a script or command that runs on one of your [worker machines](workers.
 
 ```sh
 export PODLY_MAILBOX=/mnt/cluster/mailbox
-podly cluster nodes
+podly cluster workers
 ```
 
 ## 2. Submit
@@ -35,11 +35,11 @@ podly cluster nodes
 `submit` copies the script and inputs to the mailbox, queues the job and prints its ID.
 
 ```sh
-podly cluster submit --cmd 'make test'         # submitted brisk-fern-482
+podly cluster submit --cmd 'echo hello'        # submitted brisk-fern-482
 podly cluster submit --input data.csv ./run.sh
 ```
 
-A script needs a shebang line unless it is a Bash script. It runs in the worker's project image, in a new folder on the worker's local disk.
+A script needs a shebang line unless it is a Bash script. It runs in the worker's project image, in a new folder on the worker's local disk, without your project's files.
 
 ```sh
 #!/usr/bin/env bash
@@ -50,6 +50,36 @@ my-tool --threads "$PODLY_CPUS" --in input/data.csv --out output/result.json
 - `input/` contains copies of the files passed with `--input`.
 - Files written to `output/` are copied back. Links are copied as links, so write the files themselves there.
 - `/tmp` is private to the job.
+
+**Send your project.** `--worktree DIR` copies a folder of a git repository, as it is on disk, to `./worktree/` in the job's folder. The script starts in the job's folder, not in `worktree/`.
+
+```sh
+podly cluster submit --worktree . --wait \
+  --cmd 'cd worktree && ./build.sh && cp app ../output/'
+```
+
+- **Included:** all tracked files and all new files that git does not ignore, with uncommitted changes. Submodules are included if they are checked out.
+- **Not included:** deleted files, ignored files, `.git`, and other git repositories inside the folder. `submit` lists the skipped repositories.
+- To send an ignored file, such as a dataset, use `--input`.
+- `submit` does not stage or change anything in your repository.
+- Check that new files contain no secrets. `--dry-run` shows the number of files and their total size.
+- The worker's image must contain your build tools. Add them in [`.podly/Containerfile`](sandbox.md#6-settings-for-a-project) of the worker's project.
+
+**Run a job after other jobs.** `--after ID` starts the new job only after job `ID` has succeeded. `--after ID/FILE` also copies the file or folder `FILE` from the `output/` of job `ID` to the `input/` of the new job. Job `ID` is upstream of the new job, and the new job is downstream of job `ID`.
+
+```sh
+build=$(podly cluster submit -q --worktree . --cmd 'cd worktree && ./build.sh && cp app ../output/')
+podly cluster submit --after $build/app --cmd './input/app --selftest'
+podly cluster submit --after $build ./notify.sh               # copies no file
+```
+
+- Repeat `--after` to wait for several upstream jobs. Several downstream jobs can wait for the same upstream job.
+- `submit` refuses two files with the same name in `input/`. To rename a file, use `--after ID/FILE:NAME`. For example, `--after $build/app:app-arm` copies `app` to `input/app-arm`.
+- The state of a job is `waiting` until all upstream jobs have succeeded, and then `queued`. A waiting job reserves no resources and keeps its place in the queue.
+- If an upstream job does not succeed, the downstream job is `blocked` until you [resubmit the upstream job](#retry-or-change-a-job) or cancel the downstream job.
+
+**Environment.** The worker sets the variables from its `env.txt` for every job. The worker reads `.podly/env.txt` of the [worker's project](workers.md#2-start). If that file does not exist, the worker reads `~/.config/podly/env.txt` on its own machine. `submit` does not send your `env.txt`.
+Set variables for a single job with `--env NAME=value`. To run a program without these variables, use `env -i PATH="$PATH" PROGRAM`.
 
 **Resources.** The defaults are 1 CPU, 4 GB RAM, no GPU and a time limit of 4 hours. The time limit includes copying inputs and outputs.
 
@@ -77,10 +107,18 @@ podly cluster logs -f brisk-fern-482           # follow its output
 podly cluster dashboard                        # live view of machines and jobs
 ```
 
+**Forgot the ID?** This command prints the ID of the newest job named `build`:
+
+```sh
+podly cluster status --all --json | jq -r 'map(select(.name == "build")) | max_by(.submitted_utc).task_id'
+```
+
+Without `--name`, a job is named after its script or its command. `podly cluster status` shows the names.
+
 **In scripts,** wait for the job and check the exit code. 0 means that the job succeeded. The other codes are listed in the [reference](task-spec.md#quick-start).
 
 ```sh
-podly cluster submit --cmd 'make test' --wait
+podly cluster submit --cmd 'echo hello' --wait
 podly cluster wait brisk-fern-482
 ```
 
@@ -106,11 +144,37 @@ podly cluster logs brisk-fern-482 --stderr
 - **Logs** are always copied back. The log of a crashed job can be incomplete.
 - **Background processes** that are still running 30 seconds after the script exits are stopped. The result then has a warning, because files they were writing may be incomplete.
 - **Exit code 137** or signal 9 often means that the job ran out of memory. Reserve more with `--ram-gb`.
-- **Results are final.** A job never runs twice. To run it again, submit a copy:
+- **Results are final.** A job never runs twice, and podly never resubmits a job automatically.
+
+### Retry or change a job
+
+A job runs at most once. To retry or change a job, replace it with a new job. `resubmit ID` submits a new job that replaces job `ID`, if job `ID` has not started or did not succeed. The new job has its own ID, and has the script, settings and files of the old job, except for the options you give.
 
 ```sh
-podly cluster resubmit brisk-fern-482
+podly cluster resubmit brisk-fern-482                 # unchanged
+podly cluster resubmit brisk-fern-482 --worktree .    # with fixed code
+podly cluster resubmit brisk-fern-482 --cpus 8        # with more CPUs
 ```
+
+- Downstream jobs of the old job then wait for the new job and keep their places in the queue. `resubmit` lists these jobs.
+- If the old job was still queued, the new job takes the place of the old job in the queue, and the old job never starts. If a worker starts the old job at the same moment, `resubmit` changes nothing and exits with an error.
+- `resubmit` refuses running and successful jobs. To replace a running job, cancel the job first.
+- `--input` and `--env` replace the old input or variable with the same name and keep all others. `--after` and `--tag` replace all old values.
+
+**If a job succeeded but its output is wrong,** `resubmit` refuses the job, because success is final. Replace the output in two steps:
+
+1. Submit a new upstream job with the fix.
+2. Resubmit every downstream job, with `--after` and the ID of the new upstream job. Downstream jobs that you do not resubmit still use the output of the old job.
+
+For example, `$test` needs `app` from `$build`, and `$package` needs both `$test` and `app` from `$build`. `$build` succeeds, but `app` has a bug, so `$test` fails and `$package` is blocked. This replaces all three jobs:
+
+```sh
+build2=$(podly cluster submit -q --worktree . --cmd 'cd worktree && ./build.sh && cp app ../output/')
+test2=$(podly cluster resubmit -q $test --after $build2/app)
+podly cluster resubmit $package --after $test2 --after $build2/app
+```
+
+`podly cluster status $build` lists the downstream jobs that have not started under "Needed by".
 
 ## 5. Stop a job
 
@@ -138,13 +202,13 @@ The effect depends on the job's state. The time limit and `podly worker stop` wo
 
 ```text
   Not copied       /podly-scratch/lost-and-found/brisk-fern-482 on oak
-  Get outputs      `podly cluster submit --node oak --cmd 'cp -r /podly-scratch/lost-and-found/brisk-fern-482/output/. output/' --wait`
+  Get outputs      `podly cluster submit --worker oak --cmd 'cp -r /podly-scratch/lost-and-found/brisk-fern-482/output/. output/' --wait`
 ```
 
 This command is an ordinary job. You can list the folder the same way.
 
 ```sh
-podly cluster submit --node oak --wait --cmd 'ls -lR /podly-scratch/lost-and-found/brisk-fern-482'
+podly cluster submit --worker oak --wait --cmd 'ls -lR /podly-scratch/lost-and-found/brisk-fern-482'
 ```
 
 The folder contains all of the job's files, including copies of its inputs. After a crash, it appears there once you start a worker on that machine again.
@@ -154,7 +218,7 @@ The folder contains all of the job's files, including copies of its inputs. Afte
 Podly never deletes job files automatically. `cleanup` deletes them in the mailbox and on all workers.
 
 ```sh
-podly cluster nodes                            # RECLAIMABLE: space each worker could free
+podly cluster workers                          # RECLAIMABLE: space each worker could free
 podly cluster cleanup --older-than 30d --dry-run
 podly cluster cleanup --older-than 30d         # inputs and outputs
 podly cluster cleanup --older-than 30d --logs  # logs too
@@ -172,12 +236,14 @@ podly cluster cleanup brisk-fern-482           # a single job
 
 `podly cluster dashboard` shows all machines and jobs. The bottom line lists the keys. The terminal must be at least 100x30 characters.
 
-- A machine shows its load, its jobs and what it offers.
+- The job list contains all running and queued jobs and the latest 50 finished jobs. Press ↓ on the last job to load 50 more finished jobs. A long queue takes a moment to load.
+- Space shows or hides the charts of the selected worker. `e` shows or hides the charts of all workers.
+- The page of a worker shows its load, its jobs and its resources.
 - A job shows its settings, load, output and files, and why it is waiting or failed.
 - 100% is what the worker offers or the job reserved. Usage can exceed that.
-- Charts cover the last ten minutes. A gap means that nothing was measured. GPU usage includes programs outside podly.
+- Charts cover the last ten minutes. A gap in a chart means that there was no measurement. The CPU and RAM charts count only the worker and its jobs. The GPU charts count all programs on the GPU.
 
-The dashboard is read-only. `podly cluster nodes`, `status` and `logs` print the same information as text. `nodes` and `status` also accept `--json`.
+The dashboard is read-only. `podly cluster workers`, `status` and `logs` print the same information as text. `workers` and `status` also accept `--json`.
 
 ### What jobs share
 
@@ -191,7 +257,7 @@ Use workers for your own jobs or within a group that trusts each other. The cont
 | Other jobs' files in the scratch folder | No |
 | CPU, RAM, disk and GPUs | No. Reservations are not enforced |
 
-- Keep passwords out of images, volumes, `--env` and the mailbox. Workers do not receive your dotfiles or agent logins.
+- Keep passwords out of images, volumes, `--env` and the mailbox. Every job can read the variables in the worker's `env.txt`. Workers do not receive your dotfiles or agent logins.
 - Do not start services or containers that outlive the job. Podly cannot detect or stop them.
 - Never mount the machine's Podman socket into a worker. It gives jobs full control of your user account.
 

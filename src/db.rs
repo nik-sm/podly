@@ -33,6 +33,7 @@ impl DbArgs {
 enum Command {
     /// Create data and attempts under a new or empty directory
     Init {
+        /// New or empty directory for the database
         #[arg(value_name = "DB_DIR")]
         path: PathBuf,
     },

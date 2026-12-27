@@ -13,7 +13,7 @@ cp "$root"/foundations/*.tla "$root"/foundations/cases.sh "$root"/database/*.tla
 cp "$root"/runtime/*.tla "$root"/runtime/runtime.sh "$work"
 cp "$root"/../tests/runtime/trace.jsonl "$work"/runtime.jsonl
 cp "$root"/scheduler/*.tla "$root"/scheduler/scheduler.sh "$work"
-cp "$root"/../tests/scheduler/trace.jsonl "$work"
+cp "$root"/../tests/scheduler/*.jsonl "$work"
 cd "$work"
 
 curl -fsSL -o jre.tar.gz \

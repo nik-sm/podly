@@ -1,5 +1,7 @@
+pub(crate) mod after;
 pub(crate) mod inputs;
 mod names;
+pub(crate) mod worktree;
 
 use std::{
     collections::BTreeMap,
@@ -56,7 +58,9 @@ pub struct TaskSpec {
     pub task_id: String,
     pub name: String,
     pub submitted_utc: String,
-    pub target_node: Option<String>,
+    pub target_worker: Option<String>,
+    /// Jobs that must succeed first, as `ID`, `ID/FILE` or `ID/FILE:NAME`.
+    pub after: Vec<String>,
     pub resources: TaskResources,
     pub time_limit_sec: u64,
     pub shared_data: Vec<String>,
@@ -72,6 +76,7 @@ impl TaskSpec {
     pub(crate) fn prepare_for_submission(&self) -> Result<()> {
         ensure!(!self.task_id.starts_with('-'), "job ID cannot start with '-'");
         ensure!(!self.task_id.contains(char::is_control), "job ID cannot contain control characters");
+        ensure!(!self.task_id.contains(':'), "job ID cannot contain ':'");
         validate_task_spec(self)?;
         let mut submission = self.submission("0".repeat(32));
         if submission.id.task.is_empty() {
@@ -88,7 +93,8 @@ impl Default for TaskSpec {
             task_id: String::new(),
             name: "task".into(),
             submitted_utc: String::new(),
-            target_node: None,
+            target_worker: None,
+            after: Vec::new(),
             resources: TaskResources::default(),
             time_limit_sec: 14_400,
             shared_data: Vec::new(),
@@ -109,8 +115,8 @@ pub struct GpuUsage {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct NodeStatus {
-    pub node: String,
+pub struct WorkerStatus {
+    pub worker: String,
     pub instance_id: String,
     pub state: String,
     pub heartbeat_seq: u64,
@@ -123,11 +129,11 @@ pub struct NodeStatus {
     pub gpus_total: u32,
     pub gpus_free: Vec<u32>,
     pub gpu_model: Option<String>,
-    /// Use by the worker and its tasks, as a percentage of its CPU and RAM budget.
+    /// What the worker and its jobs use right now. This can exceed the total.
     #[serde(default)]
-    pub cpu_percent: Option<u64>,
+    pub cpus_used: Option<f64>,
     #[serde(default)]
-    pub ram_percent: Option<u64>,
+    pub ram_gb_used: Option<f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gpu_usage: BTreeMap<u32, GpuUsage>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -179,18 +185,48 @@ impl LoadHistory {
     }
 }
 
-/// What a running job uses, as a percentage of the CPU and RAM it reserved.
+/// What a running job uses right now, and what it reserved.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TaskUsage {
-    pub cpu_percent: Option<u64>,
-    pub ram_percent: Option<u64>,
+    pub cpus_used: Option<f64>,
+    pub cpus_reserved: u32,
+    pub ram_gb_used: Option<f64>,
+    pub ram_gb_reserved: u64,
     pub gpus: Vec<u32>,
+}
+
+/// For charts, which show use relative to a budget.
+fn percent(used: Option<f64>, budget: f64) -> Option<u64> {
+    let percent = used.filter(|_| budget > 0.0)? * 100.0 / budget;
+    // Saturates, and use is never negative.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Some(percent.round() as u64)
+}
+
+impl WorkerStatus {
+    pub(crate) fn cpu_percent(&self) -> Option<u64> {
+        percent(self.cpus_used, self.cpus_total.into())
+    }
+
+    pub(crate) fn ram_percent(&self) -> Option<u64> {
+        percent(self.ram_gb_used, self.ram_gb_total as f64)
+    }
+}
+
+impl TaskUsage {
+    pub(crate) fn cpu_percent(&self) -> Option<u64> {
+        percent(self.cpus_used, self.cpus_reserved.into())
+    }
+
+    pub(crate) fn ram_percent(&self) -> Option<u64> {
+        percent(self.ram_gb_used, self.ram_gb_reserved as f64)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TaskStatus {
     pub task_id: String,
-    pub node: String,
+    pub worker: String,
     pub instance_id: String,
     pub phase: String,
     pub started_utc: String,
@@ -210,10 +246,13 @@ pub enum TerminalStatus {
     TimedOut,
     Canceled,
     Crashed,
+    /// Another job replaced this one before it started.
+    Replaced,
 }
 
 impl TerminalStatus {
-    pub const ALL: [Self; 5] = [Self::Succeeded, Self::Failed, Self::TimedOut, Self::Canceled, Self::Crashed];
+    pub const ALL: [Self; 6] =
+        [Self::Succeeded, Self::Failed, Self::TimedOut, Self::Canceled, Self::Crashed, Self::Replaced];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -222,6 +261,7 @@ impl TerminalStatus {
             Self::TimedOut => "timed_out",
             Self::Canceled => "canceled",
             Self::Crashed => "crashed",
+            Self::Replaced => "replaced",
         }
     }
 
@@ -230,11 +270,17 @@ impl TerminalStatus {
     }
 }
 
+/// Tables show a dash for a job that no worker had. JSON has null.
+pub(crate) fn worker_or_null<S: serde::Serializer>(worker: &str, to: S) -> Result<S::Ok, S::Error> {
+    Some(worker).filter(|worker| *worker != "-").serialize(to)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskResult {
     pub task_id: String,
     pub name: String,
-    pub node: String,
+    #[serde(serialize_with = "worker_or_null")]
+    pub worker: String,
     pub status: TerminalStatus,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
@@ -260,11 +306,11 @@ pub struct TaskResult {
 }
 
 impl TaskResult {
-    pub fn new(task_id: String, name: String, node: String, status: TerminalStatus) -> Self {
+    pub fn new(task_id: String, name: String, worker: String, status: TerminalStatus) -> Self {
         Self {
             task_id,
             name,
-            node,
+            worker,
             status,
             exit_code: None,
             error: None,
@@ -288,7 +334,7 @@ impl TaskResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeInfo {
     pub task_id: String,
-    pub node: String,
+    pub worker: String,
     pub cpus: u32,
     pub ram_gb: u64,
     pub gpus: Vec<u32>,
@@ -337,6 +383,7 @@ pub fn validate_task_spec(spec: &TaskSpec) -> Result<()> {
             bail!("invalid job environment: expected a non-empty key without `=` and no NUL bytes");
         }
     }
+    spec.needs()?;
     for p in &spec.shared_data {
         validate_rel_path(p).with_context(|| format!("invalid shared_data entry `{p}`"))?;
     }
@@ -365,40 +412,42 @@ pub fn heartbeat_age_sec(heartbeat_utc: &str) -> Option<i64> {
     Some(Timestamp::now().as_second() - dt.as_second())
 }
 
-pub fn effective_node_state(node: &NodeStatus) -> &'static str {
-    if !matches!(node.state.as_str(), "online" | "stopping" | "starting" | "draining") {
-        return if node.state == "unreadable" { "unreadable" } else { "offline" };
+pub fn effective_worker_state(worker: &WorkerStatus) -> &'static str {
+    if !matches!(worker.state.as_str(), "online" | "stopping" | "starting" | "draining") {
+        return if worker.state == "unreadable" { "unreadable" } else { "offline" };
     }
-    match heartbeat_age_sec(&node.heartbeat_utc) {
+    match heartbeat_age_sec(&worker.heartbeat_utc) {
         Some(age) if age > DEFAULT_STALE_SEC => "STALE",
-        _ if node.state == "stopping" => "stopping",
-        _ if node.state == "starting" => "starting",
-        _ if node.state == "draining" => "draining",
+        _ if worker.state == "stopping" => "stopping",
+        _ if worker.state == "starting" => "starting",
+        _ if worker.state == "draining" => "draining",
         _ => "online",
     }
 }
 
-pub(crate) fn should_claim(node: &NodeStatus, online: &[NodeStatus], spec: &TaskSpec) -> bool {
-    node.state == "online" && node_matches_static(node, spec).is_ok() && admission_for_match(node, online, spec).is_ok()
+pub(crate) fn should_claim(worker: &WorkerStatus, online: &[WorkerStatus], spec: &TaskSpec) -> bool {
+    worker.state == "online"
+        && worker_matches_static(worker, spec).is_ok()
+        && admission_for_match(worker, online, spec).is_ok()
 }
 
 /// The worker and CLI use the same rule after checking static requirements.
 pub(crate) fn admission_for_match(
-    node: &NodeStatus,
-    online: &[NodeStatus],
+    worker: &WorkerStatus,
+    online: &[WorkerStatus],
     spec: &TaskSpec,
 ) -> Result<(), ScheduleBlock> {
-    capacity_for(node, &spec.resources)?;
+    capacity_for(worker, &spec.resources)?;
     // Untargeted CPU work spills onto GPUs only when no CPU worker can take it.
-    let prefer_cpu = node.gpus_total > 0 && spec.target_node.is_none() && spec.resources.gpus == 0;
-    if prefer_cpu && online.iter().any(|n| n.gpus_total == 0 && node_can_claim_now(n, spec)) {
+    let prefer_cpu = worker.gpus_total > 0 && spec.target_worker.is_none() && spec.resources.gpus == 0;
+    if prefer_cpu && online.iter().any(|n| n.gpus_total == 0 && worker_can_claim_now(n, spec)) {
         return Err(ScheduleBlock::CpuPreferred);
     }
     Ok(())
 }
 
-// The caller supplies online nodes in name order, which breaks ties.
-pub(crate) fn drain_target<'a>(online: &'a [NodeStatus], spec: &TaskSpec) -> Option<&'a str> {
+// The caller supplies online workers in name order, which breaks ties.
+pub(crate) fn drain_target<'a>(online: &'a [WorkerStatus], spec: &TaskSpec) -> Option<&'a str> {
     online
         .iter()
         .filter(|n| {
@@ -406,54 +455,56 @@ pub(crate) fn drain_target<'a>(online: &'a [NodeStatus], spec: &TaskSpec) -> Opt
                 return false;
             }
             if n.running_tasks.is_empty() {
-                // Draining an idle node cannot free scratch space.
-                node_can_claim_now(n, spec)
+                // Draining an idle worker cannot free scratch space.
+                worker_can_claim_now(n, spec)
             } else {
-                node_matches_static(n, spec).is_ok()
+                worker_matches_static(n, spec).is_ok()
             }
         })
         .min_by_key(|n| (!n.running_tasks.is_empty(), n.scratch_free_gb < spec.resources.disk_gb, n.gpus_total > 0))
-        .map(|n| n.node.as_str())
+        .map(|n| n.worker.as_str())
 }
 
-/// Checks whether a worker node's static capabilities can ever satisfy `spec`.
-pub fn node_matches_static(node: &NodeStatus, spec: &TaskSpec) -> Result<(), String> {
-    if let Some(ref target) = spec.target_node
-        && target != &node.node
+/// Checks whether a worker's static capabilities can ever satisfy `spec`.
+pub fn worker_matches_static(worker: &WorkerStatus, spec: &TaskSpec) -> Result<(), String> {
+    if let Some(ref target) = spec.target_worker
+        && target != &worker.worker
     {
-        return Err(format!("target_node is `{target}`"));
+        return Err(format!("target_worker is `{target}`"));
     }
-    if node.cpus_total < spec.resources.cpus {
-        return Err(format!("cpus {} < {}", node.cpus_total, spec.resources.cpus));
+    if worker.cpus_total < spec.resources.cpus {
+        return Err(format!("cpus {} < {}", worker.cpus_total, spec.resources.cpus));
     }
-    if node.ram_gb_total < spec.resources.ram_gb {
-        return Err(format!("ram {}G < {}G", node.ram_gb_total, spec.resources.ram_gb));
+    if worker.ram_gb_total < spec.resources.ram_gb {
+        return Err(format!("ram {}G < {}G", worker.ram_gb_total, spec.resources.ram_gb));
     }
-    if node.gpus_total < spec.resources.gpus {
-        return Err(format!("gpus {} < {}", node.gpus_total, spec.resources.gpus));
+    if worker.gpus_total < spec.resources.gpus {
+        return Err(format!("gpus {} < {}", worker.gpus_total, spec.resources.gpus));
     }
-    if !spec.shared_data.is_empty() && !node.shared_data {
+    if !spec.shared_data.is_empty() && !worker.shared_data {
         return Err("shared data mount unavailable".into());
     }
-    if spec.resources.nested_podman && !node.nested_podman {
+    if spec.resources.nested_podman && !worker.nested_podman {
         return Err("nested Podman unavailable".into());
     }
-    if let Some(cap) = node.scratch_total_gb
+    if let Some(cap) = worker.scratch_total_gb
         && cap < spec.resources.disk_gb
     {
         return Err(format!("scratch {cap}G < {}G", spec.resources.disk_gb));
     }
     for tag in &spec.resources.require_tags {
-        if !node.tags.contains(tag) {
+        if !worker.tags.contains(tag) {
             return Err(format!("missing tag `{tag}`"));
         }
     }
     Ok(())
 }
 
-/// Checks whether a worker node currently has enough free resources to claim `spec`.
-fn node_can_claim_now(node: &NodeStatus, spec: &TaskSpec) -> bool {
-    node.state == "online" && node_matches_static(node, spec).is_ok() && capacity_for(node, &spec.resources).is_ok()
+/// Checks whether a worker currently has enough free resources to claim `spec`.
+fn worker_can_claim_now(worker: &WorkerStatus, spec: &TaskSpec) -> bool {
+    worker.state == "online"
+        && worker_matches_static(worker, spec).is_ok()
+        && capacity_for(worker, &spec.resources).is_ok()
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -473,35 +524,35 @@ pub(crate) enum ScheduleBlock {
     Scratch,
 }
 
-pub(crate) fn capacity_for(node: &NodeStatus, request: &TaskResources) -> Result<(), ScheduleBlock> {
-    if node.data_lost {
+pub(crate) fn capacity_for(worker: &WorkerStatus, request: &TaskResources) -> Result<(), ScheduleBlock> {
+    if worker.data_lost {
         return Err(ScheduleBlock::DataLost);
     }
-    if request.nested_podman && node.nested_podman_blocked {
+    if request.nested_podman && worker.nested_podman_blocked {
         return Err(ScheduleBlock::NestedPodmanBlocked);
     }
-    if node.exclusive_task.is_some() {
+    if worker.exclusive_task.is_some() {
         return Err(ScheduleBlock::ExclusiveJob);
     }
-    if node.draining && !request.exclusive {
+    if worker.draining && !request.exclusive {
         return Err(ScheduleBlock::Draining);
     }
-    if request.exclusive && !node.running_tasks.is_empty() {
+    if request.exclusive && !worker.running_tasks.is_empty() {
         return Err(ScheduleBlock::OtherJobsRunning);
     }
-    if request.nested_podman && node.nested_podman_task.is_some() {
+    if request.nested_podman && worker.nested_podman_task.is_some() {
         return Err(ScheduleBlock::NestedPodmanBusy);
     }
-    match (node.cpus_free < request.cpus, node.ram_gb_free < request.ram_gb) {
+    match (worker.cpus_free < request.cpus, worker.ram_gb_free < request.ram_gb) {
         (true, true) => return Err(ScheduleBlock::CpuAndRam),
         (true, false) => return Err(ScheduleBlock::Cpu),
         (false, true) => return Err(ScheduleBlock::Ram),
         (false, false) => {}
     }
-    if u32::try_from(node.gpus_free.len()).unwrap_or(u32::MAX) < request.gpus {
+    if u32::try_from(worker.gpus_free.len()).unwrap_or(u32::MAX) < request.gpus {
         return Err(ScheduleBlock::Gpu);
     }
-    if node.scratch_free_gb < request.disk_gb {
+    if worker.scratch_free_gb < request.disk_gb {
         return Err(ScheduleBlock::Scratch);
     }
     Ok(())
@@ -543,7 +594,7 @@ fn read_optional_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskClaim {
-    pub node: String,
+    pub worker: String,
     pub instance_id: String,
     pub claimed_utc: String,
 }
@@ -559,7 +610,7 @@ impl TaskSpec {
     /// What scheduling needs to know, without reading any file of the job.
     pub(crate) fn requirements(s: &Submission) -> Self {
         Self {
-            target_node: s.pin.clone(),
+            target_worker: s.pin.clone(),
             shared_data: s.data.then(String::new).into_iter().collect(),
             resources: TaskResources {
                 cpus: s.cpus,
@@ -579,7 +630,7 @@ impl TaskSpec {
         Submission {
             id: TaskId { task: self.task_id.clone(), submission: token.clone() },
             bundle: token,
-            pin: self.target_node.clone(),
+            pin: self.target_worker.clone(),
             tags: r.require_tags.iter().cloned().collect(),
             data: !self.shared_data.is_empty(),
             nested: r.nested_podman,
@@ -588,6 +639,8 @@ impl TaskSpec {
             ram_gb: r.ram_gb,
             disk_gb: r.disk_gb,
             gpus: r.gpus,
+            after: self.needed_jobs(),
+            replaces: None,
         }
     }
 }
@@ -661,9 +714,9 @@ impl Mailbox {
         self.scoped("live", &token)
     }
 
-    pub fn write_node_status(&self, status: &NodeStatus) -> Result<()> {
+    pub fn write_worker_status(&self, status: &WorkerStatus) -> Result<()> {
         let path = self.scoped("live", &status.instance_id)?;
-        atomic_write_json(&path.join("node.json"), status)
+        atomic_write_json(&path.join("worker.json"), status)
     }
     pub(crate) fn write_load(&self, execution: &str, load: &LoadHistory) -> Result<()> {
         atomic_write_json(&self.scoped("live", execution)?.join("load.json"), load)
@@ -671,12 +724,15 @@ impl Mailbox {
     pub(crate) fn read_load(&self, execution: &str) -> Result<Option<LoadHistory>> {
         read_optional_json(&self.scoped("live", execution)?.join("load.json"))
     }
-    pub fn read_node_status(&self, node: &str) -> Result<Option<NodeStatus>> {
-        validate_id(node)?;
-        let Some(w) = self.last_worker(node)? else { return Ok(None) };
-        let path = self.scoped("live", &w.registration.execution)?.join("node.json");
-        let Some(mut status) = read_optional_json::<NodeStatus>(&path)? else { return Ok(None) };
-        ensure!(status.node == node && status.instance_id == w.registration.execution, "heartbeat identity mismatch");
+    pub fn read_worker_status(&self, worker: &str) -> Result<Option<WorkerStatus>> {
+        validate_id(worker)?;
+        let Some(w) = self.last_worker(worker)? else { return Ok(None) };
+        let path = self.scoped("live", &w.registration.execution)?.join("worker.json");
+        let Some(mut status) = read_optional_json::<WorkerStatus>(&path)? else { return Ok(None) };
+        ensure!(
+            status.worker == worker && status.instance_id == w.registration.execution,
+            "heartbeat identity mismatch"
+        );
         if w.retired {
             status.state = "offline".into();
             status.running_tasks.clear();
@@ -689,18 +745,18 @@ impl Mailbox {
         Ok(Some(status))
     }
     /// The last report of every worker. One damaged file must not hide the rest.
-    pub(crate) fn scan_nodes(&self) -> Result<Vec<NodeStatus>> {
+    pub(crate) fn scan_workers(&self) -> Result<Vec<WorkerStatus>> {
         let names = self.view(|s| {
             s.workers().values().map(|w| w.registration.name.clone()).collect::<std::collections::BTreeSet<_>>()
         })?;
-        let read = |node: String| match self.read_node_status(&node) {
+        let read = |worker: String| match self.read_worker_status(&worker) {
             Ok(found) => found,
-            Err(_) => Some(NodeStatus { node, state: "unreadable".into(), ..NodeStatus::default() }),
+            Err(_) => Some(WorkerStatus { worker, state: "unreadable".into(), ..WorkerStatus::default() }),
         };
         Ok(names.into_iter().filter_map(read).collect())
     }
-    pub fn list_nodes(&self) -> Vec<NodeStatus> {
-        self.scan_nodes().unwrap_or_default()
+    pub fn list_workers(&self) -> Vec<WorkerStatus> {
+        self.scan_workers().unwrap_or_default()
     }
 
     pub(crate) fn check_task_id_available(&self, id: &str) -> Result<()> {
@@ -712,6 +768,18 @@ impl Mailbox {
     }
 
     pub fn submit_task(&self, spec: &TaskSpec, run_sh: &[u8], inputs: &[(PathBuf, PathBuf)]) -> Result<String> {
+        self.submit(spec, run_sh, &inputs::Sources { inputs: inputs.to_vec(), worktree: None }, None)
+    }
+
+    /// With `replaces`, the new job replaces that one, if the rules still allow it.
+    pub(crate) fn submit(
+        &self,
+        spec: &TaskSpec,
+        run_sh: &[u8],
+        sources: &inputs::Sources,
+        replaces: Option<&TaskId>,
+    ) -> Result<String> {
+        spec.check_input_names(sources.inputs.iter().filter_map(|(_, name)| name.to_str()))?;
         let mut spec = spec.clone();
         if spec.submitted_utc.is_empty() {
             spec.submitted_utc = now_utc_rfc3339();
@@ -733,23 +801,71 @@ impl Mailbox {
             let json = serde_json::to_vec_pretty(&spec)?;
             let packed = inputs::seal_bytes(&path.join("task.json"), &json)
                 .and_then(|()| inputs::seal_bytes(&path.join("run.sh"), run_sh))
-                .and_then(|()| inputs::pack(self.root(), &path, inputs, run_sh, &json));
+                .and_then(|()| inputs::pack(self.root(), &path, sources, run_sh, &json));
             if let Err(e) = packed {
                 // Not submitted yet, so nobody can need these files.
                 let _ = fs::remove_dir_all(&path);
                 return Err(e.context("cannot copy this job into the mailbox"));
             }
             let id = &spec.task_id;
-            match self.decide(&Request::Submit(spec.submission(token.clone()))) {
+            let submission = Submission { replaces: replaces.cloned(), ..spec.submission(token.clone()) };
+            let verdict = self.decide(&Request::Submit(submission));
+            if matches!(verdict, Ok(Verdict::Excluded | Verdict::Wait)) {
+                // Not submitted, and this token is never used again.
+                let _ = fs::remove_dir_all(&path);
+            }
+            match verdict {
                 Ok(Verdict::Recorded) => return Ok(spec.task_id),
-                // Somebody else took this name at the same moment.
-                Ok(Verdict::Excluded) if generated => {
-                    let _ = fs::remove_dir_all(&path);
+                Ok(Verdict::Excluded) if self.task(id)?.is_some() => {
+                    // Somebody else took this name at the same moment.
+                    ensure!(generated, "task_already_exists: job `{id}` already exists");
                 }
-                Ok(Verdict::Excluded) => bail!("task_already_exists: job `{id}` already exists"),
+                Ok(Verdict::Excluded) => {
+                    let old = replaces.context("submission refused")?;
+                    self.check_replaceable(&old.task, &spec)?;
+                    bail!("job `{}` just changed. Try again", old.task);
+                }
+                Ok(Verdict::Wait) => bail!("a job in --after is not visible in this mailbox"),
                 other => bail!("submission_unknown: job `{id}` may have been submitted ({token}): {other:?}"),
             }
         }
+    }
+
+    /// Say why a new job with these settings cannot take over from this one.
+    pub(crate) fn check_replaceable(&self, id: &str, spec: &TaskSpec) -> Result<()> {
+        let needs = spec.needed_jobs();
+        self.view(|s| {
+            let task = s.tasks().get(id).with_context(|| format!("job `{id}` not found"))?;
+            if let Some(heir) = &task.heir {
+                let newest = s.latest(heir).map_or(heir, |t| &t.submission.id.task);
+                bail!("job `{id}` was already resubmitted. The latest replacement is `{newest}`");
+            }
+            if task.succeeded() {
+                let waiting = s.waiting_for(id);
+                let then = match waiting.as_slice() {
+                    [] => String::new(),
+                    ids => format!(
+                        ". Then resubmit the downstream jobs that still use `{id}`, with --after and the new ID: {}",
+                        ids.join(", ")
+                    ),
+                };
+                bail!("job `{id}` succeeded, so it cannot be resubmitted. Submit a new job with `podly cluster submit`{then}");
+            }
+            ensure!(
+                task.is_queued() || task.result.is_some(),
+                "job `{id}` has already started, so nothing was changed. Cancel it first, or wait until it ends"
+            );
+            ensure!(
+                !s.upstream(&needs).contains_key(id),
+                "the new job would wait for itself, because --after leads back to `{id}`"
+            );
+            Ok(())
+        })?
+    }
+
+    /// This job, or the latest job that replaced it.
+    pub(crate) fn latest(&self, id: &str) -> Result<Option<String>> {
+        self.view(|s| s.latest(id).map(|t| t.submission.id.task.clone()))
     }
 
     pub fn read_task_spec(&self, id: &str) -> Result<Option<TaskSpec>> {
@@ -764,7 +880,10 @@ impl Mailbox {
         validate_task_spec(&spec)?;
         ensure!(
             bytes == serde_json::to_vec_pretty(&spec)?
-                && spec.submission(t.submission.id.submission.clone()) == t.submission,
+                && Submission {
+                    replaces: t.submission.replaces.clone(),
+                    ..spec.submission(t.submission.id.submission.clone())
+                } == t.submission,
             "task.json disagrees with scheduler submission"
         );
         Ok(Some(spec))
@@ -772,11 +891,11 @@ impl Mailbox {
 
     pub fn read_claim(&self, id: &str) -> Result<Option<TaskClaim>> {
         let Some(claim) = self.task(id)?.and_then(|t| t.claim) else { return Ok(None) };
-        let node = self
+        let worker = self
             .view(|s| s.workers().get(&claim.execution).map(|w| w.registration.name.clone()))?
             .context("missing worker")?;
         let (_, claimed_utc) = claim.nonce.split_once('@').context("invalid claim nonce")?;
-        Ok(Some(TaskClaim { node, instance_id: claim.execution, claimed_utc: claimed_utc.into() }))
+        Ok(Some(TaskClaim { worker, instance_id: claim.execution, claimed_utc: claimed_utc.into() }))
     }
     pub fn write_task_status(&self, status: &TaskStatus) -> Result<()> {
         let dir = self.live_dir(&status.task_id)?;
@@ -831,7 +950,7 @@ impl Mailbox {
         if terminal == Terminal::Crashed {
             let claim = self.read_claim(id)?.context("missing claim")?;
             r.status = TerminalStatus::Crashed;
-            r.node = claim.node;
+            r.worker = claim.worker;
             r.started_utc = claim.claimed_utc;
             r.gpus_assigned = t.devices.into_iter().collect();
             r.error = Some("the worker died. The script may have run partly".into());
@@ -839,6 +958,9 @@ impl Mailbox {
             if t.authorized && !self.cleanup_requested(id) {
                 r.local_artifacts_dir = Some(format!("/podly-scratch/{}/{id}", LEFTOVERS));
             }
+        } else if let Some(heir) = t.heir.filter(|_| terminal == Terminal::Replaced) {
+            r.status = TerminalStatus::Replaced;
+            r.error = Some(format!("replaced by `{heir}` before the job started"));
         } else {
             r.error = Some("canceled while queued".into());
         }
@@ -876,9 +998,9 @@ pub enum CancelOutcome {
 mod tests {
     use super::*;
 
-    fn idle(name: &str) -> NodeStatus {
-        NodeStatus {
-            node: name.into(),
+    fn idle(name: &str) -> WorkerStatus {
+        WorkerStatus {
+            worker: name.into(),
             state: "online".into(),
             cpus_total: 4,
             cpus_free: 2,
@@ -893,45 +1015,45 @@ mod tests {
     #[test]
     fn advisory_spill_drain_and_live_scratch() {
         use crate::worker::scratch_available;
-        let mut nodes = [
-            NodeStatus { nested_podman: true, scratch_total_gb: None, ..idle("elm") },
-            NodeStatus { nested_podman: true, gpus_total: 2, gpus_free: vec![2, 5], ..idle("oak") },
+        let mut workers = [
+            WorkerStatus { nested_podman: true, scratch_total_gb: None, ..idle("elm") },
+            WorkerStatus { nested_podman: true, gpus_total: 2, gpus_free: vec![2, 5], ..idle("oak") },
         ];
         let shared = TaskSpec::default();
         let mut nested = shared.clone();
         nested.resources.nested_podman = true;
-        let candidates = |nodes: &[NodeStatus], spec: &TaskSpec| {
-            nodes.iter().filter(|n| should_claim(n, nodes, spec)).map(|n| n.node.clone()).collect::<Vec<_>>()
+        let candidates = |workers: &[WorkerStatus], spec: &TaskSpec| {
+            workers.iter().filter(|n| should_claim(n, workers, spec)).map(|n| n.worker.clone()).collect::<Vec<_>>()
         };
-        assert_eq!(candidates(&nodes, &shared), ["elm"]);
-        nodes[0].nested_podman_blocked = true;
-        assert_eq!(candidates(&nodes, &nested), ["oak"]);
-        nodes[0].running_tasks.push("big".into());
-        nodes[0].scratch_free_gb = scratch_available(None, 2, 2);
-        assert_eq!(candidates(&nodes, &shared), ["oak"]);
-        nodes[0].scratch_free_gb = scratch_available(None, 5, 2);
-        let mut solo = TaskSpec { target_node: Some("elm".into()), ..Default::default() };
+        assert_eq!(candidates(&workers, &shared), ["elm"]);
+        workers[0].nested_podman_blocked = true;
+        assert_eq!(candidates(&workers, &nested), ["oak"]);
+        workers[0].running_tasks.push("big".into());
+        workers[0].scratch_free_gb = scratch_available(None, 2, 2);
+        assert_eq!(candidates(&workers, &shared), ["oak"]);
+        workers[0].scratch_free_gb = scratch_available(None, 5, 2);
+        let mut solo = TaskSpec { target_worker: Some("elm".into()), ..Default::default() };
         solo.resources.exclusive = true;
-        assert_eq!(drain_target(&nodes, &solo), Some("elm"));
-        nodes[0].draining = true;
-        assert_eq!(candidates(&nodes, &shared), ["oak"]);
-        nodes[0].draining = false;
-        assert_eq!(candidates(&nodes, &shared), ["elm"]);
-        assert_eq!(candidates(&nodes[1..], &shared), ["oak"]);
+        assert_eq!(drain_target(&workers, &solo), Some("elm"));
+        workers[0].draining = true;
+        assert_eq!(candidates(&workers, &shared), ["oak"]);
+        workers[0].draining = false;
+        assert_eq!(candidates(&workers, &shared), ["elm"]);
+        assert_eq!(candidates(&workers[1..], &shared), ["oak"]);
     }
 
     #[test]
     fn data_jobs_require_a_configured_mount_even_when_pinned() {
-        let node = idle("oak");
+        let worker = idle("oak");
         let spec =
-            TaskSpec { target_node: Some("oak".into()), shared_data: vec!["images".into()], ..Default::default() };
-        assert!(!should_claim(&node, &[], &spec));
-        assert!(should_claim(&NodeStatus { shared_data: true, ..node }, &[], &spec));
+            TaskSpec { target_worker: Some("oak".into()), shared_data: vec!["images".into()], ..Default::default() };
+        assert!(!should_claim(&worker, &[], &spec));
+        assert!(should_claim(&WorkerStatus { shared_data: true, ..worker }, &[], &spec));
     }
 
     #[test]
     fn admission_checks_each_remaining_budget() {
-        let node = NodeStatus { gpus_total: 2, gpus_free: vec![1], ..idle("gpu") };
+        let worker = WorkerStatus { gpus_total: 2, gpus_free: vec![1], ..idle("gpu") };
         let exact = TaskResources { cpus: 2, ram_gb: 4, disk_gb: 2, gpus: 1, ..Default::default() };
         for (resources, expected) in [
             (exact.clone(), Ok(())),
@@ -940,25 +1062,25 @@ mod tests {
             (TaskResources { gpus: 2, ..exact.clone() }, Err(ScheduleBlock::Gpu)),
             (TaskResources { disk_gb: 3, ..exact }, Err(ScheduleBlock::Scratch)),
         ] {
-            assert_eq!(capacity_for(&node, &resources), expected);
-            assert_eq!(node_can_claim_now(&node, &TaskSpec { resources, ..Default::default() }), expected.is_ok());
+            assert_eq!(capacity_for(&worker, &resources), expected);
+            assert_eq!(worker_can_claim_now(&worker, &TaskSpec { resources, ..Default::default() }), expected.is_ok());
         }
     }
 
     #[test]
     fn cpu_preference_uses_current_admission() {
-        let gpu = NodeStatus { gpus_total: 1, gpus_free: vec![0], ..idle("gpu") };
+        let gpu = WorkerStatus { gpus_total: 1, gpus_free: vec![0], ..idle("gpu") };
         let spec = TaskSpec::default();
         for (cpu, spill) in [
             (idle("cpu"), false),
-            (NodeStatus { cpus_free: 0, ..idle("cpu") }, true),
-            (NodeStatus { draining: true, ..idle("cpu") }, true),
-            (NodeStatus { state: "stopping".into(), ..idle("cpu") }, true),
-            (NodeStatus { exclusive_task: Some("x".into()), ..idle("cpu") }, true),
+            (WorkerStatus { cpus_free: 0, ..idle("cpu") }, true),
+            (WorkerStatus { draining: true, ..idle("cpu") }, true),
+            (WorkerStatus { state: "stopping".into(), ..idle("cpu") }, true),
+            (WorkerStatus { exclusive_task: Some("x".into()), ..idle("cpu") }, true),
         ] {
             assert_eq!(should_claim(&gpu, &[cpu], &spec), spill);
         }
-        let pinned = TaskSpec { target_node: Some("gpu".into()), ..spec };
+        let pinned = TaskSpec { target_worker: Some("gpu".into()), ..spec };
         assert!(should_claim(&gpu, &[idle("cpu")], &pinned));
     }
 
@@ -966,12 +1088,12 @@ mod tests {
     fn drain_only_a_matching_worker_and_admit_exclusive_work_when_idle() {
         let mut spec = TaskSpec::default();
         spec.resources.exclusive = true;
-        let full = NodeStatus { scratch_free_gb: 0, ..idle("a") };
-        let busy = NodeStatus { running_tasks: vec!["task".into()], ..idle("b") };
-        assert!(!node_can_claim_now(&busy, &spec));
+        let full = WorkerStatus { scratch_free_gb: 0, ..idle("a") };
+        let busy = WorkerStatus { running_tasks: vec!["task".into()], ..idle("b") };
+        assert!(!worker_can_claim_now(&busy, &spec));
         assert_eq!(drain_target(&[full, busy.clone()], &spec), Some("b"));
-        let ready = NodeStatus { draining: true, ..idle("c") };
-        assert!(node_can_claim_now(&ready, &spec));
+        let ready = WorkerStatus { draining: true, ..idle("c") };
+        assert!(worker_can_claim_now(&ready, &spec));
         assert_eq!(drain_target(&[busy, ready], &spec), Some("c"));
     }
 }

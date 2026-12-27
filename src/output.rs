@@ -69,9 +69,11 @@ pub(crate) fn state(stream: impl IsTerminal, state: &str) -> String {
     let color = match state {
         "online" | "succeeded" => AnsiColor::Green,
         "running" | "staging" | "finishing" => AnsiColor::Cyan,
-        "queued" | "starting" | "stopping" | "draining" | "STALE" | "canceled" => AnsiColor::Yellow,
-        "failed" | "timed_out" | "crashed" | "lost" | "unreadable" | "cleanup_unconfirmed" => AnsiColor::Red,
-        "offline" | "stopped" => AnsiColor::BrightBlack,
+        "queued" | "waiting" | "starting" | "stopping" | "draining" | "STALE" | "canceled" => AnsiColor::Yellow,
+        "failed" | "timed_out" | "crashed" | "blocked" | "lost" | "unreadable" | "cleanup_unconfirmed" => {
+            AnsiColor::Red
+        }
+        "offline" | "stopped" | "replaced" => AnsiColor::BrightBlack,
         _ => return state.into(),
     };
     let style = ink(stream, color);

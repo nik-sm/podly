@@ -39,7 +39,7 @@ def check(root):
     # Only a worker creates a mailbox. Let one start and leave before the jobs come.
     first = subprocess.Popen([BIN, "worker", "run", "--unsandboxed-test", "--name", "first", "--scratch", root / "first"],
                              cwd=root, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    while not (mailbox / "schedule-v1").exists() or '"online"' not in cluster("nodes", "--json"):
+    while not (mailbox / "schedule-v2").exists() or '"online"' not in cluster("workers", "--json"):
         if first.poll() is not None:
             raise RuntimeError("initial worker exited before registration")
         time.sleep(0.1)
@@ -89,6 +89,7 @@ def check(root):
         else:
             assert r["status"] == "succeeded" and r["name"] == jobs[task], r
             assert (attempts / task).read_text().splitlines() == [task]
+            assert Path(r.pop("output_directory")) == selected[task].parents[1] / "output"
             assert json.loads(selected[task].read_text()) == r
             assert (selected[task].parents[1] / "output/metric").read_text().strip() == jobs[task]
     print("Verified all 500 records, 450 distinct metrics, 450 single starts and 50 unlaunched cancellations.")

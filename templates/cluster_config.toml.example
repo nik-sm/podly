@@ -3,7 +3,7 @@
 # Priority: CLI arguments > task JSON > this file > built-in defaults.
 # Host paths and device options are rejected here for security.
 
-# default_node = "cpu01"
+# default_worker = "cpu01"
 # default_cpus = 8
 # default_ram_gb = 32
 # default_gpus = 0

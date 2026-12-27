@@ -28,11 +28,13 @@ brew install podman         # macOS, then: podman machine init && podman machine
 
 Run `podly` for an overview and add `--help` to any command.
 
+The examples have comments. If your zsh rejects them, run `setopt interactive_comments` first.
+
 ## Sandbox
 
 ```sh
 cd ~/src/my-app
-podly run                      # start this folder's sandbox, or return to it
+podly run                      # start the sandbox of this folder, or return to it
 podly tmp --offline -- whoami  # run one command in a disposable sandbox
 podly stop
 ```
@@ -69,6 +71,8 @@ Then submit from any machine that has the folder.
 export PODLY_MAILBOX=/mnt/cluster/mailbox
 podly cluster submit --cmd 'echo hello > output/hello.txt' --wait  # block until the job finishes
 podly cluster submit --gpus 1 --input data.csv train.py            # schedule a job and provide data and a launch script
+podly cluster submit --worktree . --cmd 'cd worktree && make'      # send this git folder, including uncommitted changes
+podly cluster submit --after ID/model.pt ./evaluate.py             # start after job ID succeeds, with model.pt from its output
 podly cluster status           # see jobs and outcomes
 podly cluster dashboard        # watch machines and jobs in realtime
 ```
@@ -98,8 +102,9 @@ Use it from the [command line](docs/database.md) or as a [Rust library](crates/p
 
 Add this to your project's `AGENTS.md` or `CLAUDE.md`.
 
-> `podly commands --json` lists all commands and flags. `podly cluster spec` explains job scripts.
-> Check `podly cluster nodes --json` and preview with `podly cluster submit --dry-run --json ./run.sh` before submitting.
+> `podly commands` lists all commands. `podly commands cluster submit --json` describes the options of `podly cluster submit`. `podly cluster spec` explains job scripts.
+> A job cannot access your files. Send the project, including uncommitted changes, with `podly cluster submit --worktree .`. Send other files with `--input`.
+> Check `podly cluster workers --json` and preview with `podly cluster submit --dry-run --json ./run.sh` before submitting.
 
 ## Safety and known limits
 

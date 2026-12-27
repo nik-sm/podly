@@ -1,114 +1,38 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Display,
-    fs::{self, File},
+    fs::File,
     io::{self, IsTerminal, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::Args;
 use serde::Serialize;
 
 use crate::{
-    config::resolve_submit_defaults,
     mailbox::{
-        Mailbox, NodeStatus, ScheduleBlock, TaskClaim, TaskResources, TaskResult, TaskSpec, TaskStatus, TerminalStatus,
-        admission_for_match, drain_target, effective_node_state, heartbeat_age_sec, is_not_found, join_u32,
-        node_matches_static, validate_id,
+        Mailbox, ScheduleBlock, TaskClaim, TaskResources, TaskResult, TaskSpec, TaskStatus, TerminalStatus,
+        WorkerStatus, admission_for_match, drain_target, effective_worker_state, heartbeat_age_sec, inputs,
+        is_not_found, join_u32, validate_id, worker_matches_static, worker_or_null,
     },
     output::{
-        error, format_duration, heading, hint, kv, kv_opt, notice, plain, plain_lines, print_json, print_table,
-        shorten, state,
+        error, format_duration, heading, hint, kv, kv_join, kv_opt, notice, plain, plain_lines, print_json,
+        print_table, shorten, state,
     },
-    scheduler::Terminal,
+    scheduler::{Standing, State, Task, Terminal},
 };
 
 mod actions;
 mod dashboard;
 mod describe;
 mod spec;
-pub use actions::{
-    Age, cluster_cancel, cluster_cleanup, cluster_cleanup_older, cluster_resubmit, parse_age, parse_seconds,
-};
+mod submit;
+pub use actions::{Age, cluster_cancel, cluster_cleanup, cluster_cleanup_older, parse_age, parse_seconds};
 pub use dashboard::cluster_dashboard;
+pub use submit::{JobArgs, ResubmitArgs, SubmitArgs, cluster_resubmit, cluster_submit};
 
 pub const DEFAULT_DEAD_SEC: u64 = 180;
-
-#[derive(Debug, Clone, Default, Args)]
-#[command(group(clap::ArgGroup::new("source").required(true).args(["cmd", "script"])))]
-pub struct SubmitArgs {
-    /// JSON overrides for project defaults (flags take priority)
-    #[arg(long, value_name = "FILE", help_heading = "Job Input")]
-    pub spec: Option<PathBuf>,
-    /// Bash command to run
-    #[arg(long, value_name = "SHELL_CMD", help_heading = "Job Input")]
-    pub cmd: Option<String>,
-    /// Script to run. Its #! line names the program (default: bash)
-    #[arg(value_name = "SCRIPT", help_heading = "Job Input")]
-    pub script: Option<PathBuf>,
-    /// Job name (default: from the script or command)
-    #[arg(long, value_name = "NAME", help_heading = "Job Input")]
-    pub name: Option<String>,
-    /// Copy to ./input/<basename> (repeatable)
-    #[arg(long = "input", value_name = "PATH", help_heading = "Job Input")]
-    pub inputs: Vec<PathBuf>,
-    /// Set an environment variable (repeatable)
-    #[arg(short = 'e', long = "env", value_name = "KEY=VALUE", help_heading = "Job Input")]
-    pub envs: Vec<String>,
-    /// Pin job to a specific worker node
-    #[arg(long, value_name = "NODE", help_heading = "Resources & Placement")]
-    pub node: Option<String>,
-    /// Logical CPUs to reserve on the worker (default: 1)
-    #[arg(long, value_name = "N", help_heading = "Resources & Placement")]
-    pub cpus: Option<u32>,
-    /// RAM in GB to reserve on the worker (default: 4)
-    #[arg(long, value_name = "GB", help_heading = "Resources & Placement")]
-    pub ram_gb: Option<u64>,
-    /// Exclusive GPUs to reserve (default: 0)
-    #[arg(long, value_name = "N", help_heading = "Resources & Placement")]
-    pub gpus: Option<u32>,
-    /// Local scratch space to reserve in GB (default: 1)
-    #[arg(long, value_name = "GB", help_heading = "Resources & Placement")]
-    pub disk_gb: Option<u64>,
-    /// Reserve the worker's single nested Podman slot alongside ordinary jobs
-    #[arg(long, help_heading = "Resources & Placement")]
-    pub nested_podman: bool,
-    /// Run alone on the worker
-    #[arg(long, help_heading = "Resources & Placement")]
-    pub exclusive: bool,
-    /// Required node capability tag (repeatable)
-    #[arg(long = "tag", value_name = "TAG", help_heading = "Resources & Placement")]
-    pub tags: Vec<String>,
-    /// Copy a path under /shared-data (repeatable)
-    #[arg(long, value_name = "REL_PATH", help_heading = "Data & Limits")]
-    pub shared_data: Vec<String>,
-    /// Require a file in ./output/ (repeatable)
-    #[arg(long = "require-output", value_name = "REL_PATH", help_heading = "Data & Limits")]
-    pub required_files: Vec<String>,
-    /// Stop the job after this long, such as 90s, 30m or 4h (default: 4h)
-    #[arg(long, value_name = "TIME", value_parser = parse_seconds, help_heading = "Data & Limits")]
-    pub time_limit: Option<u64>,
-    /// Preview matches, availability and reasons to wait. Check only top-level input paths without enqueuing
-    #[arg(long, conflicts_with = "wait", help_heading = "Execution & Output")]
-    pub dry_run: bool,
-    /// Submit even if no currently online node matches
-    #[arg(long, help_heading = "Execution & Output")]
-    pub force: bool,
-    /// Wait for the job to finish
-    #[arg(long, help_heading = "Execution & Output")]
-    pub wait: bool,
-    /// Give up waiting after this long, such as 10m. The job continues
-    #[arg(long, requires = "wait", value_name = "TIME", value_parser = parse_seconds, help_heading = "Execution & Output")]
-    pub timeout: Option<u64>,
-    /// Print only the job ID
-    #[arg(short = 'q', long, conflicts_with_all = ["wait", "json", "dry_run"], help_heading = "Execution & Output")]
-    pub quiet: bool,
-    /// Emit structured JSON output
-    #[arg(long, help_heading = "Execution & Output")]
-    pub json: bool,
-}
 
 #[derive(Debug, Clone)]
 pub struct WaitOptions {
@@ -157,7 +81,7 @@ fn age_u64(utc: &str) -> u64 {
 const INLINE: &str = "#!/usr/bin/env bash\nset -euo pipefail\n";
 
 fn print_result(result: &TaskResult, output: Option<&Path>) {
-    kv("Node", &result.node);
+    kv("Worker", &result.worker);
     kv("Exit code", fmt_exit_code(result.exit_code));
     kv("Time", fmt_elapsed(result.status.as_str(), result.elapsed_sec));
     kv_opt("GPUs", (!result.gpus_assigned.is_empty()).then(|| join_u32(&result.gpus_assigned)));
@@ -183,12 +107,12 @@ fn print_result(result: &TaskResult, output: Option<&Path>) {
         kv("Warning", plain(warning));
     }
     if let Some(path) = &result.local_artifacts_dir {
-        kv("Not copied", format_args!("{path} on {}", result.node));
+        kv("Not copied", format_args!("{path} on {}", result.worker));
         // Only offer a command that needs no quoting.
         let simple = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b));
-        if simple(path) && simple(&result.node) {
+        if simple(path) && simple(&result.worker) {
             let copy =
-                format!("podly cluster submit --node {} --cmd 'cp -r {path}/output/. output/' --wait", result.node);
+                format!("podly cluster submit --worker {} --cmd 'cp -r {path}/output/. output/' --wait", result.worker);
             kv("Get outputs", hint(copy));
         }
     }
@@ -218,10 +142,10 @@ impl ScheduleBlock {
 
 #[derive(Default, Serialize)]
 struct Scheduling {
-    matching_nodes: Vec<String>,
+    matching_workers: Vec<String>,
     mismatches: BTreeMap<String, String>,
-    available_nodes: Vec<String>,
-    blocked_nodes: BTreeMap<String, ScheduleBlock>,
+    available_workers: Vec<String>,
+    blocked_workers: BTreeMap<String, ScheduleBlock>,
     #[serde(skip_serializing_if = "Option::is_none")]
     drain_target: Option<String>,
 }
@@ -229,37 +153,37 @@ struct Scheduling {
 impl Scheduling {
     // A heartbeat is a snapshot. Only the worker can reserve capacity.
     fn snapshot(mailbox: &Mailbox, spec: &TaskSpec) -> Result<Self> {
-        let mut online = mailbox.scan_nodes()?;
+        let mut online = mailbox.scan_workers()?;
         let mut snapshot = Self::default();
-        if let Some(target) = &spec.target_node
-            && !online.iter().any(|n| n.node == *target)
+        if let Some(target) = &spec.target_worker
+            && !online.iter().any(|n| n.worker == *target)
         {
             snapshot.mismatches.insert(target.clone(), "no heartbeat found".into());
         }
         online.retain(|n| {
-            let state = effective_node_state(n);
-            if state != "online" && spec.target_node.as_ref().is_none_or(|t| *t == n.node) {
-                snapshot.mismatches.insert(n.node.clone(), state.into());
+            let state = effective_worker_state(n);
+            if state != "online" && spec.target_worker.as_ref().is_none_or(|t| *t == n.worker) {
+                snapshot.mismatches.insert(n.worker.clone(), state.into());
             }
             state == "online"
         });
         for n in &online {
-            if spec.target_node.as_ref().is_some_and(|t| *t != n.node) {
+            if spec.target_worker.as_ref().is_some_and(|t| *t != n.worker) {
                 continue;
             }
-            if let Err(reason) = node_matches_static(n, spec) {
-                snapshot.mismatches.insert(n.node.clone(), reason);
+            if let Err(reason) = worker_matches_static(n, spec) {
+                snapshot.mismatches.insert(n.worker.clone(), reason);
                 continue;
             }
-            snapshot.matching_nodes.push(n.node.clone());
+            snapshot.matching_workers.push(n.worker.clone());
             match admission_for_match(n, &online, spec) {
-                Ok(()) => snapshot.available_nodes.push(n.node.clone()),
+                Ok(()) => snapshot.available_workers.push(n.worker.clone()),
                 Err(reason) => {
-                    snapshot.blocked_nodes.insert(n.node.clone(), reason);
+                    snapshot.blocked_workers.insert(n.worker.clone(), reason);
                 }
             }
         }
-        if spec.resources.exclusive && snapshot.available_nodes.is_empty() {
+        if spec.resources.exclusive && snapshot.available_workers.is_empty() {
             snapshot.drain_target = drain_target(&online, spec).map(str::to_owned);
         }
         Ok(snapshot)
@@ -268,11 +192,11 @@ impl Scheduling {
     /// Why a queued job has not started, in one line.
     fn waiting_for(&self) -> String {
         let join = |reasons: Vec<String>| reasons.join(", ");
-        if !self.available_nodes.is_empty() {
-            return format!("about to start on {}", self.available_nodes.join(" or "));
+        if !self.available_workers.is_empty() {
+            return format!("about to start on {}", self.available_workers.join(" or "));
         }
-        if !self.blocked_nodes.is_empty() {
-            return join(self.blocked_nodes.iter().map(|(n, r)| format!("{n}: {}", r.reason())).collect());
+        if !self.blocked_workers.is_empty() {
+            return join(self.blocked_workers.iter().map(|(n, r)| format!("{n}: {}", r.reason())).collect());
         }
         if self.mismatches.is_empty() {
             return "no worker is online".into();
@@ -282,51 +206,38 @@ impl Scheduling {
 
     fn print(&self) {
         let list = |names: &[String]| if names.is_empty() { "none".into() } else { names.join(", ") };
-        println!("  match:  {}", list(&self.matching_nodes));
-        println!("  available now (snapshot): {}", list(&self.available_nodes));
-        if self.matching_nodes.is_empty() {
-            for (node, reason) in &self.mismatches {
-                println!("  no match on {node}: {reason}");
+        println!("  match:  {}", list(&self.matching_workers));
+        println!("  available now (snapshot): {}", list(&self.available_workers));
+        if self.matching_workers.is_empty() {
+            for (worker, reason) in &self.mismatches {
+                println!("  no match on {worker}: {reason}");
             }
         }
-        for (node, reason) in &self.blocked_nodes {
-            println!("  blocked on {node}: {}", reason.reason());
+        for (worker, reason) in &self.blocked_workers {
+            println!("  blocked on {worker}: {}", reason.reason());
         }
-        if let Some(node) = &self.drain_target {
-            println!("  would drain: {node}");
+        if let Some(worker) = &self.drain_target {
+            println!("  would drain: {worker}");
         }
     }
 }
 
-fn print_submit_summary(header_line: &str, spec: &TaskSpec, scheduling: &Scheduling, next: Option<&str>) {
-    let r = &spec.resources;
-    let tags = if r.require_tags.is_empty() { "-".into() } else { r.require_tags.join(",") };
-    println!("{}", heading(header_line));
-    println!("  reqs:   cpus={} ram={}G gpus={} mode={} tags={tags}", r.cpus, r.ram_gb, r.gpus, mode_str(r.exclusive),);
-    if r.nested_podman {
-        println!("  needs:  nested Podman slot");
-    }
-    scheduling.print();
-    if let Some(cmd) = next {
-        println!("  next:   {}", hint(cmd));
-    }
-}
-
-fn nested_slot(node: &NodeStatus, state: &str) -> &'static str {
+fn nested_slot(worker: &WorkerStatus, state: &str) -> &'static str {
     if state != "online" {
         "unknown"
-    } else if !node.nested_podman {
+    } else if !worker.nested_podman {
         "unavailable"
-    } else if node.nested_podman_blocked {
+    } else if worker.nested_podman_blocked {
         "blocked"
-    } else if node.nested_podman_task.is_some() {
+    } else if worker.nested_podman_task.is_some() {
         "busy"
     } else {
         "free"
     }
 }
 
-fn require_mailbox(mailbox: &Mailbox) -> Result<()> {
+/// An unmounted share is an empty folder. That does not mean that its jobs are gone.
+pub fn require_mailbox(mailbox: &Mailbox) -> Result<()> {
     ensure!(
         !mailbox.is_new()?,
         "{} is not a mailbox yet. Check the shared mount. To initialize a new mailbox, run `podly worker start`",
@@ -335,43 +246,53 @@ fn require_mailbox(mailbox: &Mailbox) -> Result<()> {
     Ok(())
 }
 
-pub fn cluster_nodes(mailbox: &Mailbox, as_json: bool) -> Result<()> {
-    require_mailbox(mailbox)?;
-    let nodes = mailbox.scan_nodes()?;
+pub fn cluster_workers(mailbox: &Mailbox, as_json: bool) -> Result<()> {
+    let workers = mailbox.scan_workers()?;
     if as_json {
         #[derive(Serialize)]
-        struct NodeView<'a> {
+        struct WorkerView<'a> {
             #[serde(flatten)]
-            node: &'a NodeStatus,
+            worker: &'a WorkerStatus,
             effective_state: &'static str,
             age_sec: Option<i64>,
         }
-        let views: Vec<NodeView<'_>> = nodes
+        let views: Vec<WorkerView<'_>> = workers
             .iter()
-            .map(|n| NodeView {
-                node: n,
-                effective_state: effective_node_state(n),
+            .map(|n| WorkerView {
+                worker: n,
+                effective_state: effective_worker_state(n),
                 age_sec: heartbeat_age_sec(&n.heartbeat_utc),
             })
             .collect();
         return print_json(&views);
     }
-    if nodes.is_empty() {
+    if workers.is_empty() {
         println!("no worker heartbeats visible in {}", mailbox.root().display());
         println!("Start one on a Linux host with {}", hint("podly worker start"));
         return Ok(());
     }
-    print_table(NODE_COLUMNS, &node_cells(&nodes));
+    print_table(WORKER_COLUMNS, &worker_cells(&workers));
     Ok(())
 }
 
-const NODE_COLUMNS: [&str; 11] =
-    ["NODE", "STATE", "CPUS FREE", "RAM FREE", "GPUS FREE", "PODMAN", "SCRATCH", "RECLAIMABLE", "JOBS", "SEEN", "TAGS"];
+const WORKER_COLUMNS: [&str; 11] = [
+    "WORKER",
+    "STATE",
+    "CPUS FREE",
+    "RAM FREE",
+    "GPUS FREE",
+    "PODMAN",
+    "SCRATCH",
+    "RECLAIMABLE",
+    "JOBS",
+    "SEEN",
+    "TAGS",
+];
 
-fn node_cells(nodes: &[NodeStatus]) -> Vec<[String; 11]> {
+fn worker_cells(workers: &[WorkerStatus]) -> Vec<[String; 11]> {
     let mut rows = Vec::new();
-    for n in nodes {
-        let state = effective_node_state(n);
+    for n in workers {
+        let state = effective_worker_state(n);
         let seen = match heartbeat_age_sec(&n.heartbeat_utc) {
             Some(s) => format!("{}s ago", s.max(0)),
             None => "?".into(),
@@ -390,7 +311,7 @@ fn node_cells(nodes: &[NodeStatus]) -> Vec<[String; 11]> {
         };
         let podman = nested_slot(n, state);
         rows.push([
-            n.node.clone(),
+            n.worker.clone(),
             state.into(),
             format!("{}/{}", n.cpus_free, n.cpus_total),
             format!("{}/{}G", n.ram_gb_free, n.ram_gb_total),
@@ -406,178 +327,66 @@ fn node_cells(nodes: &[NodeStatus]) -> Vec<[String; 11]> {
     rows
 }
 
-/// Catch a script that Bash would run by mistake.
-fn check_script(path: &Path, script: &[u8]) -> Result<()> {
-    let first = script.split(|b| *b == b'\n').next().unwrap_or_default();
-    ensure!(
-        !first.ends_with(b"\r"),
-        "{} has Windows line endings. Convert it, for example with dos2unix",
-        path.display()
-    );
-    let kind = path.extension().and_then(|e| e.to_str()).unwrap_or("sh");
-    if !first.starts_with(b"#!") && !matches!(kind, "sh" | "bash") {
-        let example = if kind == "py" { "#!/usr/bin/env python3" } else { "#!/usr/bin/env PROGRAM" };
-        bail!("{} needs a first line that names its program, such as `{example}`", path.display());
-    }
-    ensure!(
-        !script.contains(&0),
-        "{} is a binary, not a script. Use --input for it and --cmd to run it",
-        path.display()
-    );
-    Ok(())
-}
-
-/// Priority: CLI args > `--spec` JSON > local `.podly/cluster_config.toml` > defaults.
-pub fn cluster_submit(mailbox: &Mailbox, cwd: &Path, args: SubmitArgs) -> Result<i32> {
-    let mut spec = resolve_submit_defaults(cwd)?;
-    spec.name = args.script.as_deref().and_then(Path::file_stem).unwrap_or_default().to_string_lossy().into_owned();
-    if let Some(ref sp) = args.spec {
-        let json = fs::read(sp).with_context(|| format!("read job spec {}", sp.display()))?;
-        spec = spec::apply(spec, &json).with_context(|| format!("invalid job spec {}", sp.display()))?;
-    }
-    let run_sh_bytes = if let Some(ref cmd_str) = args.cmd {
-        ensure!(!cmd_str.trim().is_empty(), "--cmd needs a command");
-        format!("{INLINE}{cmd_str}\n").into_bytes()
-    } else if let Some(ref script_path) = args.script {
-        let script = fs::read(script_path).with_context(|| format!("read script {}", script_path.display()))?;
-        check_script(script_path, &script)?;
-        spec.script = script_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        script
-    } else {
-        bail!("provide a job script (`./run.sh`) or `--cmd '...'`");
-    };
-
-    spec.name = args.name.unwrap_or(spec.name);
-    if spec.name.is_empty() {
-        // Its own first line tells more than a made-up name.
-        spec.name =
-            args.cmd.iter().flat_map(|c| c.lines()).find(|l| !l.trim().is_empty()).unwrap_or("task").trim().into();
-    }
-    spec.target_node = args.node.or(spec.target_node);
-    spec.resources.cpus = args.cpus.unwrap_or(spec.resources.cpus);
-    spec.resources.ram_gb = args.ram_gb.unwrap_or(spec.resources.ram_gb);
-    spec.resources.gpus = args.gpus.unwrap_or(spec.resources.gpus);
-    spec.resources.disk_gb = args.disk_gb.unwrap_or(spec.resources.disk_gb);
-    spec.resources.exclusive |= args.exclusive;
-    spec.resources.nested_podman |= args.nested_podman;
-    if !args.tags.is_empty() {
-        spec.resources.require_tags = args.tags;
-    }
-    spec.time_limit_sec = args.time_limit.unwrap_or(spec.time_limit_sec);
-    spec.shared_data.extend(args.shared_data);
-    spec.outputs.required_files.extend(args.required_files);
-    for pair in args.envs {
-        let Some((k, v)) = pair.split_once('=') else {
-            bail!("--env expects KEY=VALUE, got `{pair}`");
-        };
-        spec.env.insert(k.into(), v.into());
-    }
-    let mut input_pairs = Vec::new();
-    let mut basenames = BTreeSet::new();
-    for src in &args.inputs {
-        // Such as `.`, which has a name of its own only as a full path.
-        let full = src.canonicalize().unwrap_or_default();
-        let fname = src.file_name().or(full.file_name()).map(ToOwned::to_owned);
-        let fname = fname.with_context(|| format!("invalid --input path {}", src.display()))?;
-        ensure!(src.is_file() || src.is_dir(), "--input must name an existing file or directory: {}", src.display());
-        ensure!(basenames.insert(fname.clone()), "duplicate --input basename: {}", fname.to_string_lossy());
-        input_pairs.push((src.clone(), PathBuf::from(fname)));
-    }
-
-    spec.prepare_for_submission()?;
-    require_mailbox(mailbox)?;
-
-    let scheduling = Scheduling::snapshot(mailbox, &spec)?;
-    if !args.force && scheduling.matching_nodes.is_empty() {
-        if args.json {
-            #[derive(Serialize)]
-            struct Rejected<'a> {
-                error: &'static str,
-                scheduling: &'a Scheduling,
-            }
-            print_json(&Rejected { error: "no_matching_worker", scheduling: &scheduling })?;
-        }
-        if scheduling.mismatches.is_empty() {
-            bail!(
-                "no online workers in {}\nStart one with `podly worker start`, or pass --force to queue anyway.",
-                mailbox.root().display()
-            );
-        }
-        let reasons = scheduling.mismatches.iter().map(|(n, r)| format!("  - {n}: {r}")).collect::<Vec<_>>();
-        bail!("no online worker matches `{}` (use --force to queue anyway):\n{}", spec.name, reasons.join("\n"));
-    }
-
-    if args.dry_run {
-        if !spec.task_id.is_empty() {
-            mailbox.check_task_id_available(&spec.task_id)?;
-        }
-        if args.json {
-            #[derive(Serialize)]
-            struct DryRun<'a> {
-                dry_run: bool,
-                spec: &'a TaskSpec,
-                #[serde(flatten)]
-                scheduling: Scheduling,
-            }
-            print_json(&DryRun { dry_run: true, spec: &spec, scheduling })?;
-        } else {
-            print_submit_summary(&format!("dry-run ok ({})", spec.name), &spec, &scheduling, None);
-        }
-        return Ok(0);
-    }
-
-    let task_id = mailbox.submit_task(&spec, &run_sh_bytes, &input_pairs)?;
-    if args.wait {
-        if !args.quiet && !args.json {
-            eprintln!("submitted {task_id} ({}); waiting...", spec.name);
-            if scheduling.available_nodes.is_empty() {
-                eprintln!(
-                    "No worker available at submission. Check `podly cluster status {}`.",
-                    task_argument(&task_id)
-                );
-                for (node, reason) in &scheduling.blocked_nodes {
-                    eprintln!("  blocked on {node}: {}", reason.reason());
-                }
-            }
-        }
-        return cluster_wait(
-            mailbox,
-            std::slice::from_ref(&task_id),
-            WaitOptions { json: args.json, timeout_sec: args.timeout, ..WaitOptions::default() },
-        );
-    }
-
-    if args.json {
-        #[derive(Serialize)]
-        struct Submitted<'a> {
-            task_id: &'a str,
-            name: &'a str,
-            #[serde(flatten)]
-            scheduling: Scheduling,
-        }
-        print_json(&Submitted { task_id: &task_id, name: &spec.name, scheduling })?;
-    } else if args.quiet {
-        println!("{task_id}");
-    } else {
-        print_submit_summary(
-            &format!("submitted {task_id} ({})", spec.name),
-            &spec,
-            &scheduling,
-            Some(&format!("podly cluster wait {}", task_argument(&task_id))),
-        );
-    }
-    Ok(0)
-}
-
 #[derive(Debug, Clone, Serialize)]
 struct TaskRow {
     task_id: String,
     name: String,
     state: String,
-    node: String,
+    #[serde(serialize_with = "worker_or_null")]
+    worker: String,
     elapsed_sec: u64,
     exit_code: Option<i32>,
     summary: String,
+    submitted_utc: String,
+    /// Empty until then.
+    started_utc: String,
+    finished_utc: String,
+}
+
+/// States of a job that no worker has yet.
+const UNSTARTED: [&str; 3] = ["queued", "waiting", "blocked"];
+
+/// Where a job stands in the schedule, before any of its files are read.
+enum Place {
+    /// No worker has it yet. Its state and what it waits for or reserves.
+    Unstarted(&'static str, String),
+    Running,
+    Finished,
+}
+
+impl TaskRow {
+    /// This row for a later look, unless the job has moved on. Neither a
+    /// finished job nor one that has not started changes its own files.
+    fn still(mut self, place: &Place) -> Option<Self> {
+        match place {
+            Place::Unstarted(state, summary) if UNSTARTED.contains(&self.state.as_str()) => {
+                (self.state, self.summary) = ((*state).into(), summary.clone());
+                self.elapsed_sec = age_u64(&self.submitted_utc);
+                Some(self)
+            }
+            Place::Finished => TerminalStatus::ALL.iter().any(|s| s.as_str() == self.state).then_some(self),
+            _ => None,
+        }
+    }
+}
+
+/// The first few of these IDs.
+fn some_ids(ids: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let shown = ids.iter().take(SHOWN).map(String::as_str).collect::<Vec<_>>().join(", ");
+    if ids.len() > SHOWN { format!("{shown} and {} more", ids.len() - SHOWN) } else { shown }
+}
+
+fn unstarted(state: &State, task: &Task) -> Place {
+    let phase = state.phase(task);
+    Place::Unstarted(
+        phase,
+        match state.standing(task) {
+            Standing::Queued => resource_summary(&TaskSpec::requirements(&task.submission).resources),
+            Standing::Waiting(ids) => format!("needs {}", some_ids(&ids)),
+            Standing::Blocked(ids) => format!("needs {}, which did not succeed", some_ids(&ids)),
+        },
+    )
 }
 
 fn count(n: impl Into<u64>, thing: &str) -> String {
@@ -644,12 +453,19 @@ impl Hidden {
     }
 }
 
-const TASK_COLUMNS: [&str; 7] = ["ID", "NAME", "STATE", "NODE", "ELAPSED", "EXIT", "SUMMARY"];
+const TASK_COLUMNS: [&str; 8] = ["ID", "NAME", "STATE", "WORKER", "STARTED UTC", "ELAPSED", "EXIT", "SUMMARY"];
 
-fn task_cells<'a>(tasks: impl IntoIterator<Item = &'a TaskRow>) -> Vec<[String; 7]> {
+/// `12-26 21:38` for a list, where the year is obvious.
+fn short_time(utc: &str) -> String {
+    let time = utc.get(5..16).map(|time| time.replace('T', " "));
+    time.unwrap_or_else(|| "-".into())
+}
+
+fn task_cells<'a>(tasks: impl IntoIterator<Item = &'a TaskRow>) -> Vec<[String; 8]> {
     let cells = |r: &TaskRow| {
         let (elapsed, exit) = (fmt_elapsed(&r.state, r.elapsed_sec), fmt_exit_code(r.exit_code));
-        [r.task_id.clone(), shorten(&r.name, 28), r.state.clone(), r.node.clone(), elapsed, exit, r.summary.clone()]
+        let (id, name, started) = (r.task_id.clone(), shorten(&r.name, 28), short_time(&r.started_utc));
+        [id, name, r.state.clone(), r.worker.clone(), started, elapsed, exit, r.summary.clone()]
     };
     tasks.into_iter().map(cells).collect()
 }
@@ -663,9 +479,9 @@ struct Owner {
 impl Owner {
     fn of(mailbox: &Mailbox, claim: &TaskClaim) -> Self {
         let unknown = |state| Self { state, seen_sec: None };
-        match mailbox.read_node_status(&claim.node) {
+        match mailbox.read_worker_status(&claim.worker) {
             Ok(Some(n)) if n.instance_id == claim.instance_id => {
-                Self { state: effective_node_state(&n), seen_sec: heartbeat_age_sec(&n.heartbeat_utc) }
+                Self { state: effective_worker_state(&n), seen_sec: heartbeat_age_sec(&n.heartbeat_utc) }
             }
             Ok(Some(_)) => unknown("replaced"),
             Ok(None) => unknown("never reported"),
@@ -682,16 +498,16 @@ impl Owner {
         !matches!(state, "online" | "stopping" | "draining")
     }
 
-    fn describe(&self, node: &str) -> String {
+    fn describe(&self, worker: &str) -> String {
         let seen = self.seen_sec.and_then(|s| u64::try_from(s).ok());
         let seen = seen.map(|s| format!(", last seen {} ago", format_duration(s))).unwrap_or_default();
-        format!("worker {node} is {}{seen}", if self.state == "STALE" { "silent" } else { self.state })
+        format!("worker {worker} is {}{seen}", if self.state == "STALE" { "silent" } else { self.state })
     }
 }
 
-fn lost_advice(node: &str) -> String {
+fn lost_advice(worker: &str) -> String {
     format!(
-        "Check that the clocks of {node} and this machine agree. If the worker crashed, run `podly worker start` there. Only if that machine is gone for good, run `podly worker stop --gone --name {node}`"
+        "Check that the clocks of {worker} and this machine agree. If the worker crashed, run `podly worker start` there. Only if that machine is gone for good, run `podly worker stop --gone --name {worker}`"
     )
 }
 
@@ -701,12 +517,12 @@ fn output_directory(mailbox: &Mailbox, id: &str) -> Option<PathBuf> {
 }
 
 /// Jobs that workers have, the first queued ones and the latest finished ones,
-/// up to these two limits. Finished rows that the caller already has are not
-/// read again, because they never change.
+/// up to these two limits. Of rows that the caller already has, only those of
+/// jobs that a worker has are read again.
 fn task_rows(
     mailbox: &Mailbox,
     (queued, finished): (usize, usize),
-    mut known: Vec<TaskRow>,
+    known: Vec<TaskRow>,
 ) -> Result<(Vec<TaskRow>, Hidden)> {
     // Order by ledger revision, independent of worker clocks. Select
     // jobs before opening any of their files on the shared filesystem.
@@ -714,7 +530,7 @@ fn task_rows(
         let (mut open, mut waiting, mut done) = (Vec::new(), Vec::new(), Vec::new());
         for (id, t) in state.tasks() {
             match (t.finished_revision, t.is_queued()) {
-                (0, true) => waiting.push((t.submitted_revision, id)),
+                (0, true) => waiting.push((t.place, id)),
                 (0, false) => open.push((t.submitted_revision, id)),
                 (revision, _) => done.push((revision, id)),
             }
@@ -724,26 +540,28 @@ fn task_rows(
         done.sort_unstable_by(|a, b| b.cmp(a));
         let hidden =
             Hidden { queued: waiting.len().saturating_sub(queued), finished: done.len().saturating_sub(finished) };
-        let open = open.into_iter().chain(waiting.into_iter().take(queued)).map(|(_, id)| (id.clone(), 0));
-        let done = done.into_iter().take(finished).map(|(revision, id)| (id.clone(), revision));
-        (open.chain(done).collect::<Vec<_>>(), hidden)
+        let open = open.into_iter().map(|(_, id)| (id.clone(), Place::Running));
+        let waiting = waiting.into_iter().take(queued);
+        let waiting = waiting.filter_map(|(_, id)| Some((id.clone(), unstarted(state, state.tasks().get(id)?))));
+        let done = done.into_iter().take(finished).map(|(_, id)| (id.clone(), Place::Finished));
+        (open.chain(waiting).chain(done).collect::<Vec<_>>(), hidden)
     })?;
-    known.retain(|row| TerminalStatus::ALL.iter().any(|s| s.as_str() == row.state));
     let mut known: BTreeMap<_, _> = known.into_iter().map(|row| (row.task_id.clone(), row)).collect();
-    let rows = ids.into_iter().map(|(id, revision)| {
-        if revision != 0
-            && let Some(row) = known.remove(&id)
-        {
+    let rows = ids.into_iter().map(|(id, place)| {
+        if let Some(row) = known.remove(&id).and_then(|row| row.still(&place)) {
             return row;
         }
         task_row(mailbox, &id).unwrap_or_else(|e| TaskRow {
             task_id: id,
             name: "-".into(),
             state: "unreadable".into(),
-            node: "-".into(),
+            worker: "-".into(),
             elapsed_sec: 0,
             exit_code: None,
             summary: format!("{e:#}"),
+            submitted_utc: String::new(),
+            started_utc: String::new(),
+            finished_utc: String::new(),
         })
     });
     Ok((rows.collect(), hidden))
@@ -751,8 +569,12 @@ fn task_rows(
 
 fn task_row(mailbox: &Mailbox, id: &str) -> Result<TaskRow> {
     if let Some(res) = mailbox.read_task_result(id)? {
+        let said = res.stderr_tail.lines().rev().map(plain).find(|line| !line.trim().is_empty());
         let summary = if res.status.is_ok() {
             count(res.output_files.len() as u64, "output file")
+        } else if let Some(said) = said.filter(|_| res.exit_code.is_some() && res.output_error.is_none()) {
+            // Usually this names the cause. The exit code has its own column.
+            shorten(said.trim(), 100)
         } else {
             res.error.unwrap_or_else(|| res.status.as_str().into())
         };
@@ -760,10 +582,13 @@ fn task_row(mailbox: &Mailbox, id: &str) -> Result<TaskRow> {
             task_id: id.into(),
             name: res.name,
             state: res.status.as_str().into(),
-            node: res.node,
+            worker: res.worker,
             elapsed_sec: res.elapsed_sec,
             exit_code: res.exit_code,
             summary,
+            submitted_utc: res.submitted_utc,
+            started_utc: res.started_utc,
+            finished_utc: res.finished_utc,
         });
     }
     let spec = mailbox.read_task_spec(id)?.context("task.json is not visible yet")?;
@@ -771,8 +596,15 @@ fn task_row(mailbox: &Mailbox, id: &str) -> Result<TaskRow> {
     if mailbox.is_canceled(id) {
         summary = format!("cancel requested, {summary}");
     }
-    let (state, node, elapsed_sec) = match mailbox.read_claim(id)? {
-        None => ("queued".into(), "-".into(), age_u64(&spec.submitted_utc)),
+    let claim = mailbox.read_claim(id)?;
+    let started_utc = claim.as_ref().map(|claim| claim.claimed_utc.clone()).unwrap_or_default();
+    let (state, worker, elapsed_sec) = match claim {
+        None => {
+            let place = mailbox.view(|s| s.tasks().get(id).map(|task| unstarted(s, task)))?;
+            let Some(Place::Unstarted(state, why)) = place else { bail!("job `{id}` just changed") };
+            summary = why;
+            (state.into(), "-".into(), age_u64(&spec.submitted_utc))
+        }
         Some(claim) => {
             let owner = Owner::of(mailbox, &claim);
             let (phase, elapsed) = match mailbox.read_task_status(id)? {
@@ -780,12 +612,23 @@ fn task_row(mailbox: &Mailbox, id: &str) -> Result<TaskRow> {
                 None => ("starting".into(), age_u64(&claim.claimed_utc)),
             };
             if owner.lost() {
-                summary = owner.describe(&claim.node);
+                summary = owner.describe(&claim.worker);
             }
-            (if owner.lost() { "lost".into() } else { phase }, claim.node, elapsed)
+            (if owner.lost() { "lost".into() } else { phase }, claim.worker, elapsed)
         }
     };
-    Ok(TaskRow { task_id: id.into(), name: spec.name, state, node, elapsed_sec, exit_code: None, summary })
+    Ok(TaskRow {
+        task_id: id.into(),
+        name: spec.name,
+        state,
+        worker,
+        elapsed_sec,
+        exit_code: None,
+        summary,
+        submitted_utc: spec.submitted_utc,
+        started_utc,
+        finished_utc: String::new(),
+    })
 }
 
 // Keep generated IDs easy to read and preserve explicit IDs as one shell word.
@@ -803,7 +646,8 @@ fn show_task_detail(mailbox: &Mailbox, id: &str, as_json: bool) -> Result<()> {
     let status = if result.is_none() { mailbox.read_task_status(id)? } else { None };
     let claim = mailbox.read_claim(id)?;
     let task = mailbox.task(id)?.with_context(|| format!("job `{id}` not found"))?;
-    let queued = task.is_queued();
+    let links = Links::of(mailbox, id)?;
+    let queued = task.is_queued() && links.state == "queued";
     let scheduling = spec.as_ref().filter(|_| queued).map(|s| Scheduling::snapshot(mailbox, s)).transpose()?;
     let owner = claim.as_ref().filter(|_| result.is_none()).map(|c| (c, Owner::of(mailbox, c)));
     let cancel_requested = result.is_none() && task.canceled;
@@ -814,8 +658,8 @@ fn show_task_detail(mailbox: &Mailbox, id: &str, as_json: bool) -> Result<()> {
         "lost"
     } else if let Some(s) = &status {
         &s.phase
-    } else if queued {
-        "queued"
+    } else if task.is_queued() {
+        links.state
     } else if claim.is_some() {
         "starting"
     } else {
@@ -829,21 +673,34 @@ fn show_task_detail(mailbox: &Mailbox, id: &str, as_json: bool) -> Result<()> {
             cancel_requested: bool,
             output_directory: Option<PathBuf>,
             task_id: String,
-            queued: bool,
+            #[serde(flatten)]
+            links: Links,
             #[serde(skip_serializing_if = "Option::is_none")]
             scheduling: Option<Scheduling>,
             claim: Option<TaskClaim>,
+            /// Null for a script, and like the inputs if it cannot be read.
+            command: Option<String>,
+            inputs: Option<Vec<inputs::Input>>,
+            /// Null without --worktree.
+            worktree: Option<inputs::Contents>,
             spec: Option<TaskSpec>,
             status: Option<TaskStatus>,
             result: Option<TaskResult>,
         }
+        let script = describe::submitted(mailbox, id).0;
+        let sent = mailbox.bundle_dir(id).and_then(|bundle| inputs::submitted(&bundle)).ok();
+        let (inputs, worktree) = sent.map_or((None, None), |(inputs, worktree)| (Some(inputs), worktree));
+        let name = spec.as_ref().map_or("", |s| &s.script);
         return print_json(&Detail {
+            command: describe::inline(name, &script).map(Into::into),
+            inputs,
+            worktree,
             state: phase.into(),
             owner_state: owner.as_ref().map(|(_, o)| o.state),
             cancel_requested,
             output_directory,
             task_id: id.into(),
-            queued,
+            links,
             scheduling,
             claim,
             spec,
@@ -859,28 +716,32 @@ fn show_task_detail(mailbox: &Mailbox, id: &str, as_json: bool) -> Result<()> {
             kv(name, value);
         }
     }
+    let row = task_row(mailbox, id)?;
+    for (name, value) in describe::times(&row) {
+        kv(name, value);
+    }
     kv("State", state(io::stdout(), phase));
+    links.print();
     if cancel_requested {
         kv("Cancellation", "requested, awaiting outcome");
     }
     if let Some(ref r) = result {
         print_result(r, output_directory.as_deref());
-        print_next(id, r);
+        print_next(id, r, task.heir.is_some());
     } else if let Some((claim, owner)) = &owner {
-        kv("Node", &claim.node);
+        kv("Worker", &claim.worker);
         if owner.lost() {
-            kv("Lost contact", owner.describe(&claim.node));
-            kv("What to do", lost_advice(&claim.node));
+            kv("Lost contact", owner.describe(&claim.worker));
+            kv("What to do", lost_advice(&claim.worker));
         }
-        kv("Claimed", &claim.claimed_utc);
         if let Some(st) = &status {
             if st.phase == "cleanup_unconfirmed" {
                 kv(
                     "Action",
-                    format_args!("some of its processes may survive. Run `podly worker logs` on {}", claim.node),
+                    format_args!("some of its processes may survive. Run `podly worker logs` on {}", claim.worker),
                 );
             }
-            kv("Last update", &st.updated_utc);
+            kv("Last update", describe::time(&st.updated_utc));
             kv("Elapsed then", format_duration(st.elapsed_sec));
             kv_opt("GPUs", (!st.gpus_assigned.is_empty()).then(|| join_u32(&st.gpus_assigned)));
         }
@@ -890,9 +751,75 @@ fn show_task_detail(mailbox: &Mailbox, id: &str, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-fn print_next(id: &str, r: &TaskResult) {
+/// How a job depends on others, as the schedule has it now.
+#[derive(Serialize)]
+struct Links {
+    #[serde(skip)]
+    state: &'static str,
+    /// What it was submitted to run after.
+    needs: Vec<Need>,
+    /// Jobs that have not started and wait for this one.
+    needed_by: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replaces: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resubmitted_as: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Need {
+    task_id: String,
+    state: &'static str,
+    /// The job named in --after, if this job replaced it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    in_place_of: Option<String>,
+}
+
+impl Links {
+    fn of(mailbox: &Mailbox, id: &str) -> Result<Self> {
+        let mut links = mailbox.view(|s| {
+            let task = s.tasks().get(id).with_context(|| format!("job `{id}` not found"))?;
+            let need = |given: &String| {
+                let task = s.latest(given)?;
+                let task_id = task.submission.id.task.clone();
+                let in_place_of = (task_id != *given).then(|| given.clone());
+                Some(Need { task_id, state: s.phase(task), in_place_of })
+            };
+            anyhow::Ok(Self {
+                state: s.phase(task),
+                needs: task.submission.after.keys().filter_map(need).collect(),
+                needed_by: s.waiting_for(id),
+                replaces: task.submission.replaces.as_ref().map(|old| old.task.clone()),
+                resubmitted_as: task.heir.clone(),
+            })
+        })??;
+        // The schedule cannot tell that a worker is silent.
+        for need in links.needs.iter_mut().filter(|need| need.state == "running") {
+            if mailbox.read_claim(&need.task_id)?.is_some_and(|claim| Owner::of(mailbox, &claim).lost()) {
+                need.state = "lost";
+            }
+        }
+        Ok(links)
+    }
+
+    fn print(&self) {
+        let needs = self.needs.iter().map(|need| {
+            let old = need.in_place_of.as_ref().map(|old| format!(", in place of {old}")).unwrap_or_default();
+            format!("{} ({}{old})", need.task_id, need.state)
+        });
+        kv_join("Needs", &needs.collect::<Vec<_>>(), ", ");
+        kv_join("Needed by", &self.needed_by, ", ");
+        kv_opt("In place of", self.replaces.as_ref());
+        kv_opt("Resubmitted as", self.resubmitted_as.as_ref());
+        if self.state == "blocked" {
+            kv("What to do", "resubmit the upstream jobs that did not succeed, or cancel this job");
+        }
+    }
+}
+
+fn print_next(id: &str, r: &TaskResult, resubmitted: bool) {
     let quoted = task_argument(id);
-    if r.status == TerminalStatus::Crashed {
+    if r.status == TerminalStatus::Crashed && !resubmitted {
         kv("Submit it again", hint(format_args!("podly cluster resubmit {quoted}")));
     }
     // Without a claim it never started, so it has no logs.
@@ -908,15 +835,37 @@ struct WaitErrorOut<'a> {
     task_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasons: Option<&'a BTreeMap<String, String>>,
-    finished: &'a BTreeMap<String, TaskResult>,
+    finished: &'a BTreeMap<String, Finished>,
+    unfinished: BTreeMap<&'a str, &'a Seen>,
+}
+
+#[derive(Serialize)]
+struct Finished {
+    #[serde(flatten)]
+    result: TaskResult,
+    /// Null after a cleanup.
+    output_directory: Option<PathBuf>,
+    /// The job that replaced this one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resubmitted_as: Option<String>,
+}
+
+/// What the last look at an unfinished job showed.
+#[derive(Serialize)]
+struct Seen {
+    state: String,
+    worker: Option<String>,
+    /// While it is queued.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scheduling: Option<Scheduling>,
 }
 
 #[derive(Default)]
 struct WaitTracker {
     show_changes: bool,
-    states: BTreeMap<String, String>,
-    finished: BTreeMap<String, TaskResult>,
-    node_seq_watch: BTreeMap<String, (u64, Instant)>,
+    seen: BTreeMap<String, Seen>,
+    finished: BTreeMap<String, Finished>,
+    heartbeats: BTreeMap<String, (u64, Instant)>,
     /// Since when a job cannot be seen, and the error if the mailbox is at fault.
     missing: BTreeMap<String, (Instant, Option<String>)>,
     starting_since: BTreeMap<String, Instant>,
@@ -924,15 +873,88 @@ struct WaitTracker {
     cleanup_unconfirmed: Option<(String, String)>,
     // Queued tasks that no live worker could run, and since when.
     stranded: BTreeMap<String, (Instant, String)>,
+    /// Unfinished jobs that a waiting job needs, at any distance.
+    needs: BTreeMap<String, Vec<String>>,
+    /// Why somebody has to act before a job can start.
+    blocked: BTreeMap<String, String>,
+    /// Jobs that nobody asked for, but that others need.
+    upstream: BTreeSet<String>,
     checked: BTreeMap<String, Instant>,
 }
 
 impl WaitTracker {
-    fn report(&mut self, id: &str, phase: &str, node: &str) {
-        if self.states.insert(id.into(), phase.into()).as_deref() != Some(phase) && self.show_changes {
-            let node = if node.is_empty() { String::new() } else { format!("  node={node}") };
-            eprintln!("{id}  {}{node}", state(io::stderr(), phase));
+    fn report(&mut self, id: &str, phase: &str, worker: &str) {
+        if self.seen.get(id).is_some_and(|seen| seen.state == phase) {
+            return;
         }
+        if self.show_changes && !self.upstream.contains(id) {
+            let worker = if worker.is_empty() { String::new() } else { format!("  worker={worker}") };
+            eprintln!("{id}  {}{worker}", state(io::stderr(), phase));
+        }
+        let worker = (!worker.is_empty()).then(|| worker.into());
+        self.seen.insert(id.into(), Seen { state: phase.into(), worker, scheduling: None });
+    }
+
+    fn finish(&mut self, mailbox: &Mailbox, id: &str, result: TaskResult) {
+        if self.upstream.contains(id) {
+            return;
+        }
+        let output_directory = output_directory(mailbox, id);
+        let resubmitted_as = mailbox.task(id).ok().flatten().and_then(|task| task.heir);
+        self.finished.insert(id.into(), Finished { result, output_directory, resubmitted_as });
+    }
+
+    /// Whatever ends the wait for a job also ends it for those that need it.
+    /// So look at the jobs upstream as well.
+    fn poll(&mut self, mailbox: &Mailbox, opts: &WaitOptions, ids: &BTreeSet<&String>) -> Result<()> {
+        for id in ids {
+            self.poll_task(mailbox, opts, id)?;
+        }
+        self.upstream = self.needs.values().flatten().filter(|id| !ids.contains(id)).cloned().collect();
+        for id in self.upstream.clone() {
+            self.poll_task(mailbox, opts, &id)?;
+        }
+        Ok(())
+    }
+
+    /// Why this job cannot go on without help, if so.
+    fn stuck(&self, opts: &WaitOptions, id: &str) -> Option<String> {
+        let stranded = |id: &str| {
+            let (since, reason) = self.stranded.get(id)?;
+            (since.elapsed() >= opts.no_worker_after).then(|| reason.clone())
+        };
+        let upstream =
+            || self.needs.get(id)?.iter().find_map(|need| Some(format!("needs {need}: {}", stranded(need)?)));
+        self.blocked.get(id).cloned().or_else(|| stranded(id)).or_else(upstream)
+    }
+
+    /// Notes what a job waits for. False if it could start now.
+    fn waits(&mut self, mailbox: &Mailbox, id: &str) -> Result<bool> {
+        let (needs, failed, only) = mailbox.view(|s| {
+            let Some(task) = s.tasks().get(id).filter(|task| task.is_queued()) else { return Default::default() };
+            let upstream = s.upstream(&task.submission.after);
+            let open = upstream.values().filter(|t| t.result.is_none()).map(|t| t.submission.id.task.clone());
+            let failed = s.obstacles(&task.submission.after);
+            let named = |id: &String| s.tasks().get(id).map(|t| format!("{id} ({})", s.phase(t)));
+            let only = failed.first().filter(|_| failed.len() == 1).cloned();
+            (open.collect::<Vec<_>>(), failed.iter().filter_map(named).collect::<Vec<_>>(), only)
+        })?;
+        self.needs.remove(id);
+        self.blocked.remove(id);
+        if !failed.is_empty() {
+            let which = only.map_or_else(|| "ID".into(), |id| task_argument(&id));
+            let reason =
+                format!("needs {}. Run `podly cluster resubmit {which}`, or cancel this job", some_ids(&failed));
+            self.blocked.insert(id.into(), reason);
+            self.report(id, "blocked", "");
+            return Ok(true);
+        }
+        if needs.is_empty() {
+            return Ok(false);
+        }
+        self.needs.insert(id.into(), needs);
+        self.report(id, "waiting", "");
+        Ok(true)
     }
 
     fn poll_task(&mut self, mailbox: &Mailbox, opts: &WaitOptions, id: &str) -> Result<()> {
@@ -952,7 +974,7 @@ impl WaitTracker {
         if let Some(e) = &error
             && self.missing.values().all(|(_, known)| known.is_none())
         {
-            notice(format_args!("cannot read the mailbox, trying again: {e}"));
+            notice(format_args!("cannot check {id}, trying again: {e}"));
         }
         self.missing.entry(id.into()).or_insert_with(|| (Instant::now(), None)).1 = error;
         Ok(())
@@ -960,8 +982,11 @@ impl WaitTracker {
 
     fn observe(&mut self, mailbox: &Mailbox, opts: &WaitOptions, id: &str) -> Result<()> {
         if let Some(res) = mailbox.read_task_result(id)? {
-            self.report(id, res.status.as_str(), &res.node);
-            self.finished.insert(id.into(), res);
+            self.report(id, res.status.as_str(), &res.worker);
+            self.finish(mailbox, id, res);
+            return Ok(());
+        }
+        if self.waits(mailbox, id)? {
             return Ok(());
         }
         if mailbox.is_queued(id)? {
@@ -975,24 +1000,28 @@ impl WaitTracker {
                 return Err(io::Error::from(io::ErrorKind::NotFound).into());
             }
             let first = *self.starting_since.entry(id.into()).or_insert_with(Instant::now);
-            if first.elapsed() >= opts.starting_stuck_after
-                && let Some(claim) = mailbox.read_claim(id)?
-            {
-                self.lose(id, &claim.node, "has not started this job");
+            if let Some(claim) = mailbox.read_claim(id)? {
+                self.report(id, "starting", &claim.worker);
+                if first.elapsed() >= opts.starting_stuck_after {
+                    self.lose(id, &claim.worker, "has not started this job");
+                }
             }
             return Ok(());
         };
         self.starting_since.remove(id);
-        self.report(id, &st.phase, &st.node);
+        let worker = mailbox.read_worker_status(&st.worker)?;
+        // Say what `status` says. Only the longer silence below ends the wait.
+        let lost = worker.as_ref().is_some_and(|w| Owner::is_lost(effective_worker_state(w)));
+        self.report(id, if lost { "lost" } else { &st.phase }, &st.worker);
         if st.phase == "cleanup_unconfirmed" {
-            let reason = format!("some of its processes may survive. Run `podly worker logs` on {}", st.node);
+            let reason = format!("some of its processes may survive. Run `podly worker logs` on {}", st.worker);
             self.cleanup_unconfirmed = Some((id.into(), reason));
             return Ok(());
         }
-        let Some(ns) = mailbox.read_node_status(&st.node)? else {
-            let (_, since) = self.node_seq_watch.entry(st.node.clone()).or_insert((0, Instant::now()));
+        let Some(ns) = worker else {
+            let (_, since) = self.heartbeats.entry(st.worker.clone()).or_insert((0, Instant::now()));
             if since.elapsed() >= opts.dead_after {
-                self.lose(id, &st.node, "does not report");
+                self.lose(id, &st.worker, "does not report");
             }
             return Ok(());
         };
@@ -1000,24 +1029,24 @@ impl WaitTracker {
             || (!st.instance_id.is_empty() && ns.instance_id != st.instance_id)
         {
             if let Some(res) = mailbox.read_task_result(id)? {
-                self.finished.insert(id.into(), res);
+                self.finish(mailbox, id, res);
             } else {
-                self.lose(id, &st.node, "went offline");
+                self.lose(id, &st.worker, "went offline");
             }
             return Ok(());
         }
         let now = Instant::now();
-        let entry = self.node_seq_watch.entry(st.node.clone()).or_insert((ns.heartbeat_seq, now));
+        let entry = self.heartbeats.entry(st.worker.clone()).or_insert((ns.heartbeat_seq, now));
         if ns.heartbeat_seq != entry.0 {
             *entry = (ns.heartbeat_seq, now);
         } else if now.saturating_duration_since(entry.1) >= opts.dead_after {
-            self.lose(id, &st.node, &format!("has been silent for {}", format_duration(opts.dead_after.as_secs())));
+            self.lose(id, &st.worker, &format!("has been silent for {}", format_duration(opts.dead_after.as_secs())));
         }
         Ok(())
     }
 
-    fn lose(&mut self, id: &str, node: &str, what: &str) {
-        self.lost.insert(id.into(), format!("worker {node} {what}. {}", lost_advice(node)));
+    fn lose(&mut self, id: &str, worker: &str, what: &str) {
+        self.lost.insert(id.into(), format!("worker {worker} {what}. {}", lost_advice(worker)));
     }
 
     /// Tell people and agents early if nothing can run a queued task. A busy
@@ -1030,11 +1059,14 @@ impl WaitTracker {
         self.checked.insert(id.into(), Instant::now());
         let Some(spec) = mailbox.read_task_spec(id)? else { return Ok(()) };
         let found = Scheduling::snapshot(mailbox, &spec)?;
-        if !found.matching_nodes.is_empty() {
+        let (runnable, reason) = (!found.matching_workers.is_empty(), found.waiting_for());
+        if let Some(seen) = self.seen.get_mut(id) {
+            seen.scheduling = Some(found);
+        }
+        if runnable {
             self.stranded.remove(id);
             return Ok(());
         }
-        let reason = found.waiting_for();
         if !self.stranded.contains_key(id) {
             notice(format_args!("no live worker can run {id} ({reason})"));
         }
@@ -1043,19 +1075,20 @@ impl WaitTracker {
     }
 }
 
-fn print_wait_results(mailbox: &Mailbox, results: &[&TaskResult], single_task: bool, as_json: bool) -> Result<()> {
+fn print_wait_results(results: &[&Finished], single_task: bool, as_json: bool) -> Result<()> {
     if as_json {
         return match results {
             [only] if single_task => print_json(only),
             _ => print_json(results),
         };
     }
-    for r in results {
+    for Finished { result: r, output_directory, resubmitted_as } in results {
         let id = &r.task_id;
 
         println!("{id}  {}", state(io::stdout(), r.status.as_str()));
-        print_result(r, output_directory(mailbox, id).as_deref());
-        print_next(id, r);
+        kv_opt("Resubmitted as", resubmitted_as.as_ref());
+        print_result(r, output_directory.as_deref());
+        print_next(id, r, resubmitted_as.is_some());
         if !r.stdout_tail.is_empty() {
             println!("  last lines of output:\n{}", plain_lines(&r.stdout_tail));
         }
@@ -1063,26 +1096,41 @@ fn print_wait_results(mailbox: &Mailbox, results: &[&TaskResult], single_task: b
     Ok(())
 }
 
+/// Say so in the same form as other reasons to stop waiting.
+pub fn no_mailbox_to_wait_for(problem: &anyhow::Error, json: bool) -> Result<i32> {
+    if json {
+        let (finished, unfinished) = (&BTreeMap::new(), BTreeMap::new());
+        print_json(&WaitErrorOut { error: "mailbox_unreadable", task_id: None, reasons: None, finished, unfinished })?;
+    }
+    error(format_args!("{problem:#}"));
+    Ok(3)
+}
+
 /// Blocks until specified task(s) reach a terminal state.
 ///
 /// Uses the waiter's own monotonic `Instant` against worker `heartbeat_seq` so
-/// cross-node clock skew never triggers false worker-dead exits.
+/// clock skew between machines never triggers false worker-dead exits.
 ///
 /// Exit codes: `0` ok, `1` failed, `2` worker lost or canceled, `3` job or mailbox not readable,
-/// `4` no live worker can run it, `124` wait timeout.
+/// `4` no live worker can run it, `5` a job it needs did not succeed, `124` wait timeout.
 pub fn cluster_wait(mailbox: &Mailbox, task_ids: &[String], opts: WaitOptions) -> Result<i32> {
     ensure!(!task_ids.is_empty(), "specify at least one job ID to wait for");
     // Each result is keyed by ID, so count and poll each requested task only once.
     let task_ids: BTreeSet<_> = task_ids.iter().collect();
+    let unseen = Seen { state: "unknown".into(), worker: None, scheduling: None };
     let start = Instant::now();
     let mut last_report = start;
     let mut tracker = WaitTracker { show_changes: io::stderr().is_terminal() && !opts.json, ..WaitTracker::default() };
     loop {
-        for id in &task_ids {
-            tracker.poll_task(mailbox, &opts, id)?;
-        }
+        tracker.poll(mailbox, &opts, &task_ids)?;
+        // Only what is known already. A deadline leaves no time to read more.
+        let unfinished = || {
+            let open = task_ids.iter().filter(|id| !tracker.finished.contains_key(id.as_str()));
+            open.map(|id| (id.as_str(), tracker.seen.get(id.as_str()).unwrap_or(&unseen)))
+        };
         let report_error = |error, task_id, reasons| {
-            print_json(&WaitErrorOut { error, task_id, reasons, finished: &tracker.finished })
+            let unfinished = unfinished().collect();
+            print_json(&WaitErrorOut { error, task_id, reasons, finished: &tracker.finished, unfinished })
         };
         if let Some((id, reason)) = &tracker.cleanup_unconfirmed {
             if opts.json {
@@ -1116,28 +1164,45 @@ pub fn cluster_wait(mailbox: &Mailbox, task_ids: &[String], opts: WaitOptions) -
                     None,
                 )?;
             } else {
+                const SHOWN: usize = 20;
                 eprintln!("wait timed out after {limit}s ({}/{} finished)", tracker.finished.len(), task_ids.len());
+                for (id, seen) in unfinished().take(SHOWN) {
+                    let why = match (&seen.worker, &seen.scheduling) {
+                        (Some(worker), _) => format!("  on {worker}"),
+                        (None, Some(scheduling)) => format!("  {}", scheduling.waiting_for()),
+                        (None, None) => String::new(),
+                    };
+                    eprintln!("  {id}  {}{why}", state(io::stderr(), &seen.state));
+                }
+                let more = unfinished().count().saturating_sub(SHOWN);
+                if more > 0 {
+                    eprintln!("  … {more} more");
+                }
             }
             return Ok(124);
         }
         if !opts.json && last_report.elapsed() >= Duration::from_secs(30) {
             let elapsed = format_duration(start.elapsed().as_secs());
-            let queued = tracker.states.values().filter(|s| *s == "queued").count();
+            let queued = unfinished().filter(|(_, seen)| seen.state == "queued").count();
             eprintln!("waiting {elapsed}  {}/{} finished  {queued} queued", tracker.finished.len(), task_ids.len());
             last_report = Instant::now();
         }
-        // Give up once nothing that is left could run. The tasks stay queued.
-        let open = task_ids.iter().filter(|id| !tracker.finished.contains_key(id.as_str()));
-        let stranded =
-            |id: &&String| tracker.stranded.get(*id).is_some_and(|(since, _)| since.elapsed() >= opts.no_worker_after);
-        if open.clone().all(stranded) {
-            let reasons = tracker.stranded.iter().map(|(id, (_, reason))| (id.clone(), reason.clone())).collect();
+        // Give up once nothing that is left can go on. The jobs stay queued.
+        let open: Vec<_> = task_ids.iter().filter(|id| !tracker.finished.contains_key(id.as_str())).collect();
+        let reasons: BTreeMap<String, String> =
+            open.iter().filter_map(|id| Some((id.to_string(), tracker.stuck(&opts, id)?))).collect();
+        if reasons.len() == open.len() {
+            let blocked = open.iter().any(|id| tracker.blocked.contains_key(id.as_str()));
             if opts.json {
-                report_error("no_worker", None, Some(&reasons))?;
+                report_error(if blocked { "blocked" } else { "no_worker" }, None, Some(&reasons))?;
+            } else if blocked {
+                for (id, reason) in &reasons {
+                    error(format_args!("{id} {reason}"));
+                }
             } else {
                 error("stopped waiting. Everything stays queued and runs once a suitable worker starts");
             }
-            return Ok(4);
+            return Ok(if blocked { 5 } else { 4 });
         }
         let mut sleep = opts.poll_interval;
         for (id, (since, unreadable)) in &tracker.missing {
@@ -1163,14 +1228,14 @@ pub fn cluster_wait(mailbox: &Mailbox, task_ids: &[String], opts: WaitOptions) -
         std::thread::sleep(sleep);
     }
 
-    let results: Vec<&TaskResult> = tracker.finished.values().collect();
-    print_wait_results(mailbox, &results, task_ids.len() == 1, opts.json)?;
+    let results: Vec<_> = tracker.finished.values().collect();
+    print_wait_results(&results, task_ids.len() == 1, opts.json)?;
 
     let mut code = 0;
-    for result in results {
-        match result.status {
+    for finished in results {
+        match finished.result.status {
             TerminalStatus::Succeeded => {}
-            TerminalStatus::Canceled | TerminalStatus::Crashed => code = 2,
+            TerminalStatus::Canceled | TerminalStatus::Crashed | TerminalStatus::Replaced => code = 2,
             TerminalStatus::Failed | TerminalStatus::TimedOut => return Ok(1),
         }
     }
@@ -1213,6 +1278,7 @@ fn open_log(mailbox: &Mailbox, id: &str, name: &str, published: bool) -> Result<
 pub fn cluster_logs(mailbox: &Mailbox, task_id: &str, stderr: bool, tail: Option<usize>, follow: bool) -> Result<()> {
     validate_id(task_id)?;
     let fname = if stderr { "stderr.log" } else { "stdout.log" };
+    let id = task_id.to_owned();
     ensure!(mailbox.task(task_id)?.is_some(), "job `{task_id}` not found");
     let mut out = io::stdout().lock();
     let mut offset = 0;
@@ -1223,7 +1289,10 @@ pub fn cluster_logs(mailbox: &Mailbox, task_id: &str, stderr: bool, tail: Option
         // Use the same read-only liveness checks as wait, then drain the logs.
         if follow {
             let opts = WaitOptions::default();
-            tracker.poll_task(mailbox, &opts, task_id)?;
+            tracker.poll(mailbox, &opts, &BTreeSet::from([&id]))?;
+            if let Some(reason) = tracker.stuck(&opts, task_id) {
+                bail!("{task_id} {reason}");
+            }
             if tracker.missing.get(task_id).is_some_and(|(since, _)| since.elapsed() >= opts.visibility_timeout) {
                 bail!("job `{task_id}` no longer visible. Check the mailbox before retrying");
             }
@@ -1237,6 +1306,10 @@ pub fn cluster_logs(mailbox: &Mailbox, task_id: &str, stderr: bool, tail: Option
         let selected = matches!(task.result, Some(Terminal::Published(_)));
         if task.result == Some(Terminal::Crashed) && offset == 0 {
             notice("the worker died, so this log may be incomplete");
+        }
+        if let Some(heir) = task.heir.as_ref().filter(|_| task.result == Some(Terminal::Replaced)) {
+            notice(format_args!("{task_id} never started, because {heir} replaced it"));
+            return Ok(());
         }
         if task.result == Some(Terminal::CanceledQueued) {
             notice(format_args!("{task_id} was canceled before it started, so it has no logs"));

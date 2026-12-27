@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use podly::{
-    mailbox::{Mailbox, NodeStatus, TaskResult, TaskStatus, generate_instance_id, now_utc_rfc3339},
+    mailbox::{Mailbox, TaskResult, TaskStatus, WorkerStatus, generate_instance_id, now_utc_rfc3339},
     scheduler::*,
 };
 use podly_db::{Database, Outcome};
@@ -44,7 +44,7 @@ pub fn json(out: Output, code: i32) -> serde_json::Value {
 }
 
 pub fn state(mb: &Mailbox) -> Result<Client> {
-    Ok(Client::new(Database::open(mb.root().join("schedule-v1"))?))
+    Ok(Client::new(Database::open(mb.root().join("schedule-v2"))?))
 }
 pub fn issue(mb: &Mailbox, r: Request) -> Result<bool> {
     let mut client = state(mb)?;
@@ -60,14 +60,14 @@ pub fn issue(mb: &Mailbox, r: Request) -> Result<bool> {
     }
 }
 
-pub fn node_status(node: &str, instance: &str, state: &str) -> NodeStatus {
-    NodeStatus { node: node.into(), instance_id: instance.into(), state: state.into(), ..Default::default() }
+pub fn worker_status(worker: &str, instance: &str, state: &str) -> WorkerStatus {
+    WorkerStatus { worker: worker.into(), instance_id: instance.into(), state: state.into(), ..Default::default() }
 }
 
-pub fn task_status(id: &str, node: &str, instance: &str, phase: &str) -> TaskStatus {
+pub fn task_status(id: &str, worker: &str, instance: &str, phase: &str) -> TaskStatus {
     TaskStatus {
         task_id: id.into(),
-        node: node.into(),
+        worker: worker.into(),
         instance_id: instance.into(),
         phase: phase.into(),
         ..Default::default()
@@ -75,15 +75,15 @@ pub fn task_status(id: &str, node: &str, instance: &str, phase: &str) -> TaskSta
 }
 
 pub trait Fixture {
-    fn try_claim(&self, id: &str, node: &str, instance_id: &str) -> Result<bool>;
+    fn try_claim(&self, id: &str, worker: &str, instance_id: &str) -> Result<bool>;
     fn write_task_result(&self, r: &TaskResult) -> Result<()>;
     fn live(&self, id: &str) -> Result<PathBuf>;
 }
 
 impl Fixture for Mailbox {
-    fn try_claim(&self, id: &str, node: &str, instance_id: &str) -> Result<bool> {
+    fn try_claim(&self, id: &str, worker: &str, instance_id: &str) -> Result<bool> {
         let grant = Registration {
-            name: node.into(),
+            name: worker.into(),
             execution: instance_id.into(),
             binding: instance_id.into(),
             after: None,
@@ -102,7 +102,7 @@ impl Fixture for Mailbox {
     }
     fn write_task_result(&self, r: &TaskResult) -> Result<()> {
         if self.read_claim(&r.task_id)?.is_none() {
-            ensure!(self.try_claim(&r.task_id, &r.node, "test")?);
+            ensure!(self.try_claim(&r.task_id, &r.worker, "test")?);
         }
         let mut client = state(self)?;
         let claim =

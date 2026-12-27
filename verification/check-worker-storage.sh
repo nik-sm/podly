@@ -3,7 +3,7 @@
 set -euo pipefail
 bin=${PODLY_BIN:-"$PWD/target/debug/podly"}
 work=$(mktemp -d)
-node=probe-$(basename "$work" | tr '[:upper:].' '[:lower:]-')
+worker=probe-$(basename "$work" | tr '[:upper:].' '[:lower:]-')
 export PODLY_MAILBOX="$work/mailbox" PODLY_CONFIG_DIR="$work/config" PODLY_STATE_DIR="$work/state"
 cp verification/containment.py "$work/"
 cd "$work"
@@ -12,33 +12,33 @@ echo dataset-v3 > scratch/cache/probe
 
 finish() {
     touch scratch/finish
-    timeout 40 "$bin" worker stop --name "$node" --mailbox "$PODLY_MAILBOX" || {
-        echo "Check worker $node and $work" >&2
+    timeout 40 "$bin" worker stop --name "$worker" --mailbox "$PODLY_MAILBOX" || {
+        echo "Check worker $worker and $work" >&2
         return 1
     }
     cd /
     rm -rf "$work"
 }
-timeout 40 "$bin" worker start --offline --name "$node" --mailbox "$PODLY_MAILBOX" \
+timeout 40 "$bin" worker start --offline --name "$worker" --mailbox "$PODLY_MAILBOX" \
     --scratch "$work/scratch" --scratch-gb 10 --cpus 2 --ram-gb 2 --gpus none || {
-    echo "Registration uncertain. Check worker $node and $work" >&2
+    echo "Registration uncertain. Check worker $worker and $work" >&2
     exit 1
 }
 trap finish EXIT
 
 expect_free() {
     for ((i=0; i<50; i++)); do
-        if timeout 5 "$bin" cluster nodes --json | python3 -c '
+        if timeout 5 "$bin" cluster workers --json | python3 -c '
 import json, sys
-node, = json.load(sys.stdin)
-sys.exit(node["effective_state"] != "online" or node["scratch_free_gb"] != int(sys.argv[1]))
+worker, = json.load(sys.stdin)
+sys.exit(worker["effective_state"] != "online" or worker["scratch_free_gb"] != int(sys.argv[1]))
 ' "$1"; then
             echo "$1 GB schedulable"
             return
         fi
         sleep 0.1
     done
-    timeout 5 "$bin" cluster nodes --json >&2
+    timeout 5 "$bin" cluster workers --json >&2
     exit 1
 }
 
@@ -64,7 +64,7 @@ exit 1
 TASK
 
 expect_free 10
-id=$(timeout 10 "$bin" cluster submit --node "$node" --quiet --input containment.py \
+id=$(timeout 10 "$bin" cluster submit --worker "$worker" --quiet --input containment.py \
     --ram-gb 1 --disk-gb 3 --time-limit 45 job.sh)
 for ((i=0; i<300; i++)); do
     if [[ -e scratch/ready ]]; then break; fi
@@ -86,7 +86,7 @@ setsid bash -ec '
     exec sleep 20
 ' </dev/null >/dev/null 2>&1 &
 TASK
-id=$(timeout 10 "$bin" cluster submit --node "$node" --quiet --ram-gb 1 --disk-gb 0 sleeper.sh)
+id=$(timeout 10 "$bin" cluster submit --worker "$worker" --quiet --ram-gb 1 --disk-gb 0 sleeper.sh)
 for ((i=0; i<100; i++)); do
     if [[ -e scratch/sleeping ]]; then break; fi
     sleep 0.1

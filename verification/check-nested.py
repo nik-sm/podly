@@ -56,7 +56,7 @@ def check(root):
     (root / "lease").touch()
     env["PROBE"] = str(root / "lease")
     env.update(PODLY_BIN=str(BINARY), PODLY_NESTED_FIXTURE=str(root))
-    work = root / "scratch/work"
+    work, leftovers = (root / "scratch" / name for name in ("work", "lost-and-found"))
     (root / "mb").mkdir()
 
     def cluster(*args):
@@ -114,7 +114,8 @@ def check(root):
         for args in [("ps", "-aq", "--external"), ("volume", "ls", "-q")]:
             if subprocess.check_output(["podman", *args], cwd=root, env=env, timeout=10).strip():
                 raise RuntimeError("leftover objects after normal exit")
-        return cluster("status", first)["output_directory"]
+        # The files of a canceled job stay on the worker.
+        return leftovers / first
 
     # Only this isolated test process injects a real engine without host registration.
     artifacts = subprocess.check_output(
@@ -129,7 +130,7 @@ def check(root):
             env=env, cwd=root, stderr=log,
         )
     try:
-        wait(lambda: (root / "mb/schedule-v1").exists() and cluster("nodes"), "worker startup")
+        wait(lambda: (root / "mb/schedule-v2").exists() and cluster("workers"), "worker startup")
         build = submit(f"""
             mkdir ctx
             echo 'FROM {IMAGE}
@@ -156,7 +157,7 @@ RUN touch /probe/ready && sleep 50' >ctx/Containerfile
             touch ready
             sleep 50
         """)
-        if len((Path(late) / "late").read_text().strip()) != 64:
+        if len((late / "output/late").read_text().strip()) != 64:
             raise RuntimeError("missing container started during cancellation")
         print("Container started by a TERM handler removed before slot reuse.")
         interrupt(f"""
@@ -164,6 +165,10 @@ RUN touch /probe/ready && sleep 50' >ctx/Containerfile
                 -v "$PROBE:/lock" {IMAGE} flock -F /lock sh -c 'touch /probe/ready; exec sleep 50'
         """, holds_lock=True)
         print("Canceled payload released its lock. Next job reused the container and volume names.")
+        # An interrupted build leaves folders that cannot be read.
+        cluster("cleanup", *(folder.name for folder in leftovers.iterdir()))
+        wait(lambda: not any(leftovers.iterdir()), "cleanup of canceled jobs", 30)
+        print("Cleanup deleted the folders of the canceled jobs.")
     finally:
         worker.terminate()
         try:

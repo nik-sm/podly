@@ -1,3 +1,6 @@
+#[path = "support/program.rs"]
+mod program;
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -13,13 +16,14 @@ use podly::doctor::{GpuSelection, run_doctor};
 use podly::{
     cli::{Cli, dispatch},
     config::{
-        AppPaths, NodeConfig, WorkspaceLocation, resolve_mailbox_dir, resolve_settings, resolve_submit_defaults,
+        AppPaths, WorkerSettings, WorkspaceLocation, resolve_mailbox_dir, resolve_settings, resolve_submit_defaults,
         validate_podman_option, validate_project_env_file,
     },
     runner::{CmdOutput, GpuInfo, HostEnv, Podman, SelinuxMode},
     sandbox::stop_sandbox,
     trust,
 };
+use program::write_program;
 use serde_json::{Value, json};
 
 struct Container {
@@ -62,7 +66,7 @@ impl FakePodman {
 fn join(root: &Path, name: &str, binding: &str) {
     use podly::{mailbox::*, scheduler::*};
     let execution = format!("{}-process", binding.rsplit('/').next().unwrap());
-    let mut client = Client::new(podly_db::Database::open(root.join("schedule-v1")).unwrap());
+    let mut client = Client::new(podly_db::Database::open(root.join("schedule-v2")).unwrap());
     let after = client.snapshot().unwrap().1.last(name).map(|w| w.registration.execution.clone());
     let grant = Registration {
         name: name.into(),
@@ -79,14 +83,14 @@ fn join(root: &Path, name: &str, binding: &str) {
     };
     let Plan::Pending(p) = client.plan(&Request::Register(grant)).unwrap() else { panic!() };
     assert_eq!(client.commit(&p).unwrap(), podly_db::Outcome::Committed);
-    let status = NodeStatus {
-        node: name.into(),
+    let status = WorkerStatus {
+        worker: name.into(),
         instance_id: execution,
         state: "online".into(),
         heartbeat_utc: now_utc_rfc3339(),
         ..Default::default()
     };
-    Mailbox::new(root).write_node_status(&status).unwrap();
+    Mailbox::new(root).write_worker_status(&status).unwrap();
 }
 
 fn fake_id(name: &str) -> String {
@@ -144,11 +148,11 @@ impl Podman for FakePodman {
                 let workers = st.containers.iter().filter(|(_, c)| c.labels["podly.kind"] == "worker");
                 ok(workers.map(|(name, _)| fake_id(name)).collect::<Vec<_>>().join("\n"))
             }
-            ["ps", "--all", "--filter", "label=podly.kind=worker", "--format", fmt] if fmt.contains("podly.node") => {
+            ["ps", "--all", "--filter", "label=podly.kind=worker", "--format", fmt] if fmt.contains("podly.worker") => {
                 ok(st
                     .containers
                     .values()
-                    .filter_map(|c| c.labels.get("podly.node").cloned())
+                    .filter_map(|c| c.labels.get("podly.worker").or(c.labels.get("podly.node")).cloned())
                     .collect::<Vec<_>>()
                     .join("\n"))
             }
@@ -236,7 +240,7 @@ impl Podman for FakePodman {
                     (st.worker_exits, st.drained) = (st.fail_worker, false);
                     let mb = args.iter().find_map(|arg| arg.strip_suffix(":/mailbox:rw")).unwrap();
                     if !st.fail_worker {
-                        join(Path::new(mb), &labels["podly.node"], binding);
+                        join(Path::new(mb), &labels["podly.worker"], binding);
                     }
                 }
                 let cid = fake_id(&cname);
@@ -254,8 +258,8 @@ impl Podman for FakePodman {
                     (st.worker_exits, st.drained) = (true, true);
                     let labels = &st.containers.values().next().unwrap().labels;
                     let mb = podly::mailbox::Mailbox::new(&labels["podly.mailbox"]);
-                    let node = mb.read_node_status(&labels["podly.node"])?.unwrap();
-                    mb.write_node_status(&podly::mailbox::NodeStatus { state: "draining".into(), ..node })?;
+                    let worker = mb.read_worker_status(&labels["podly.worker"])?.unwrap();
+                    mb.write_worker_status(&podly::mailbox::WorkerStatus { state: "draining".into(), ..worker })?;
                 }
                 status(true)
             }
@@ -334,7 +338,7 @@ const REGISTER: [&str; 8] = ["worker", "start", "--offline", "--skip-doctor", "-
 
 #[cfg(target_os = "linux")]
 fn database_revision(mailbox: &Path) -> u64 {
-    podly_db::Database::open(mailbox.join("schedule-v1")).unwrap().snapshot().unwrap().version().revision()
+    podly_db::Database::open(mailbox.join("schedule-v2")).unwrap().snapshot().unwrap().version().revision()
 }
 
 #[track_caller]
@@ -624,10 +628,8 @@ fn file_names_cannot_hide_lines_of_the_approval_prompt() {
 }
 
 fn bin_with_podman(ctx: &TestCtx) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let bin = ctx.dir("bin");
-    fs::write(bin.join("podman"), "#!/bin/sh\necho 5.0.0\n").unwrap();
-    fs::set_permissions(bin.join("podman"), fs::Permissions::from_mode(0o755)).unwrap();
+    write_program(&bin.join("podman"), "#!/bin/sh\necho 5.0.0\n");
     bin
 }
 
@@ -862,7 +864,7 @@ fn workspace_discovery_and_live_allowlist_reload() {
 fn mailbox_priority_is_cli_then_env_then_global() {
     let mut ctx = TestCtx::new();
     let root = ctx.tmp.path();
-    NodeConfig { mailbox: Some(root.join("global-mb")), ..Default::default() }
+    WorkerSettings { mailbox: Some(root.join("global-mb")), ..Default::default() }
         .save(&ctx.paths.worker_config_path)
         .unwrap();
     assert_eq!(resolve_mailbox_dir(None, &ctx.env).unwrap(), root.join("global-mb"));
@@ -901,14 +903,13 @@ fn worker_and_interactive_sandbox_coexist_without_volume_collision() {
     fs::write(proj.join(".podly/volumes.txt"), "containers:/home/dev/.local/share/containers\n").unwrap();
 
     ctx.env.env.insert("TERM".into(), "xterm-ghostty".into());
-    fs::write(ctx.paths.config_dir.join("env.txt"), "SECRET=keep-out").unwrap();
     fs::write(ctx.paths.config_dir.join("dotfiles/key"), "private").unwrap();
     let mut args = vec!["worker", "start", "--name", "head01", "--mailbox", mb.to_str().unwrap()];
     args.extend(["--shared-data", sd.to_str().unwrap(), "--scratch", sc.to_str().unwrap()]);
     args.extend(["--cpus", "1", "--ram-gb", "1", "--skip-doctor", "--save", "--trust"]);
     args.extend(["--project", proj.to_str().unwrap()]);
     ctx.run(&args).unwrap();
-    assert_eq!(NodeConfig::load(&ctx.paths.worker_config_path).unwrap().project, Some(proj.clone()));
+    assert_eq!(WorkerSettings::load(&ctx.paths.worker_config_path).unwrap().project, Some(proj.clone()));
     ctx.cli(&proj, &["run", "--cluster", "--", "true"]).unwrap();
 
     let logs = ctx.runner.logs();
@@ -918,7 +919,7 @@ fn worker_and_interactive_sandbox_coexist_without_volume_collision() {
     assert!(sandbox_run.contains("podly-my-project-"));
     assert!(worker_run.contains("podly-worker.head01-containers-"));
     assert!(worker_run.contains("--image-volume=ignore"));
-    assert!(!worker_run.contains("/home/dev/.dotfiles") && !worker_run.contains("--env-file"));
+    assert!(!worker_run.contains("/home/dev/.dotfiles"));
     assert!(!worker_run.contains("/home/dev/.claude") && !worker_run.contains("/home/dev/.codex"));
     assert!(sandbox_run.contains(":/workspaces/"));
     assert!(!worker_run.contains(":/workspaces/"));
@@ -946,7 +947,7 @@ fn worker_and_interactive_sandbox_coexist_without_volume_collision() {
     let err = stop_sandbox(ctx.runner.as_ref(), &ctx.paths, &proj, Some("podly-worker.head01")).unwrap_err();
     assert!(err.to_string().contains("podly worker stop"));
 
-    let saved = NodeConfig::load(&ctx.paths.worker_config_path).unwrap();
+    let saved = WorkerSettings::load(&ctx.paths.worker_config_path).unwrap();
     assert_eq!(saved.name.as_deref(), Some("head01"));
     assert_eq!(saved.cpus, Some(1));
 }
@@ -959,9 +960,10 @@ fn doctor_catches_linger_selinux_missing_scratch_and_missing_gpus() {
     ctx.env.selinux = SelinuxMode::Enforcing;
     ctx.env.linger = Some(false);
 
-    let mut opts = NodeConfig { mailbox: Some(mb), shared_data: Some(sd), ..Default::default() };
-    let doctor =
-        |ctx: &TestCtx, opts: &NodeConfig, flags: &[String]| run_doctor(ctx.app(), opts, &GpuSelection::Auto, flags);
+    let mut opts = WorkerSettings { mailbox: Some(mb), shared_data: Some(sd), ..Default::default() };
+    let doctor = |ctx: &TestCtx, opts: &WorkerSettings, flags: &[String]| {
+        run_doctor(ctx.app(), opts, &GpuSelection::Auto, flags)
+    };
     let rep = doctor(&ctx, &opts, &[]);
     for issue in ["SELinux", "scratch"] {
         assert!(rep.issues.iter().any(|s| s.contains(issue)));
@@ -988,7 +990,7 @@ fn cluster_reentry_depends_on_running_mounts() {
     let proj = ctx.dir("project");
     let cluster = &["run", "--cluster", "--", "true"];
     ctx.cli(&proj, &["run", "--", "true"]).unwrap();
-    let config = NodeConfig { mailbox: Some(ctx.tmp.path().to_path_buf()), ..Default::default() };
+    let config = WorkerSettings { mailbox: Some(ctx.tmp.path().to_path_buf()), ..Default::default() };
     config.save(&ctx.paths.worker_config_path).unwrap();
     assert_error(ctx.cli(&proj, cluster), "podly stop");
 
@@ -996,7 +998,7 @@ fn cluster_reentry_depends_on_running_mounts() {
     ctx.cli(&proj, cluster).unwrap();
     ctx.cli(&proj, cluster).unwrap();
     assert!(ctx.cli(&proj, &["run", "--cluster", "--offline"]).is_err());
-    NodeConfig { mailbox: Some(proj.clone()), ..config }.save(&ctx.paths.worker_config_path).unwrap();
+    WorkerSettings { mailbox: Some(proj.clone()), ..config }.save(&ctx.paths.worker_config_path).unwrap();
     assert_error(ctx.cli(&proj, cluster), "podly stop");
 }
 
@@ -1114,7 +1116,7 @@ fn workers_accept_extra_folders_and_name_missing_ones() {
         podly::config::read_podman_options(&file).unwrap()
     };
     let opts = options("--volume=/missing-one:/one\n\n-v /missing-two:/two:ro\n--volume=in-podman:/three\n");
-    let report = run_doctor(ctx.app(), &NodeConfig::default(), &GpuSelection::None, &opts);
+    let report = run_doctor(ctx.app(), &WorkerSettings::default(), &GpuSelection::None, &opts);
     for (bind, wrong) in [("/missing-one", true), ("/missing-two", true), ("in-podman", false)] {
         assert_eq!(report.issues.iter().any(|s| s.contains(bind)), wrong, "{bind}");
     }
@@ -1143,7 +1145,7 @@ fn a_worker_starts_once_keeps_its_settings_and_stops_after_failures() {
         ctx.cli(root, &start).unwrap();
         assert_eq!((revision(), runs()), (1, 1));
     }
-    let saved = NodeConfig::load(&ctx.paths.worker_config_path).unwrap();
+    let saved = WorkerSettings::load(&ctx.paths.worker_config_path).unwrap();
     assert_eq!(saved.scratch, Some(root.join("local scratch")));
     assert_eq!(saved.mailbox, Some(root.join("inbox")));
     assert_eq!(saved.shared_data, Some(root.join("datasets")));
@@ -1157,7 +1159,7 @@ fn a_worker_starts_once_keeps_its_settings_and_stops_after_failures() {
     // The mailbox and Podman can each fail while stopping. Repeating it helps.
     let stop = ["worker", "stop"];
     let writable = |mode| {
-        fs::set_permissions(mb.join("schedule-v1"), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        fs::set_permissions(mb.join("schedule-v2"), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
     };
     writable(0o500);
     assert_error(ctx.cli(root, &stop), "has stopped, but its mailbox");
@@ -1209,7 +1211,10 @@ fn several_workers_share_the_limits_of_their_machine() {
     assert_error(start("second", "s2", 1), "Lower --cpus or --ram-gb");
     ctx.run(&["worker", "stop", "--name", "first"]).unwrap();
     start("first", "s1", all - 1).unwrap();
-    assert_error(start("second", "s1", 1), "overlapping worker paths");
+    // Its process holds this lock. Do not suggest to kill it.
+    let lock = fs::File::create(ctx.tmp.path().join("s1/.worker.lock")).unwrap();
+    lock.lock().unwrap();
+    assert_error(start("second", "s1", 1), "worker `first` on this machine already uses ");
     start("second", "s2", 1).unwrap();
 }
 
@@ -1273,6 +1278,51 @@ fn a_saved_worker_starts_with_its_project_from_any_folder() {
         ctx.cli(&folder, &start).unwrap();
         let line = ctx.runner.logs().into_iter().rfind(|l| l.starts_with("podman run ")).unwrap();
         assert_eq!(line.contains(":/opt/tools"), volume, "{line}");
+    }
+}
+
+/// Somebody installed this version before stopping the old workers.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_of_the_previous_version_is_named_with_a_way_to_stop_it() {
+    let ctx = TestCtx::with_mailbox();
+    ctx.register("oak", "mb", "sc").unwrap();
+    {
+        let mut state = ctx.runner.state.lock();
+        let labels = &mut state.containers.get_mut("podly-worker.oak").unwrap().labels;
+        let name = labels.remove("podly.worker").unwrap();
+        labels.insert("podly.node".into(), name);
+    }
+    for args in [&["worker", "stop"][..], &["worker", "stop", "--name", "oak", "--drain"], &["worker", "logs"]] {
+        assert_error(ctx.run(args), "podman stop -t 90 podly-worker.oak && podman rm podly-worker.oak");
+    }
+    assert_error(ctx.register("oak", "mb", "sc"), "was started by podly 0.3");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workers_get_the_environment_of_their_project() {
+    let ctx = TestCtx::with_mailbox();
+    let proj = ctx.project("proj");
+    let (mb, sc) = (ctx.tmp.path().join("mb"), ctx.dir("sc"));
+    let paths = ["--mailbox", mb.to_str().unwrap(), "--scratch", sc.to_str().unwrap()];
+    let start = [&["worker", "start", "--offline", "--skip-doctor"], paths.as_slice()].concat();
+    let given = || {
+        let line = ctx.runner.logs().into_iter().rfind(|l| l.starts_with("podman run ")).unwrap();
+        let file = line.split(' ').skip_while(|word| *word != "--env-file").nth(1).map(ToOwned::to_owned);
+        fs::read_to_string(file.unwrap()).unwrap()
+    };
+    fs::write(ctx.paths.config_dir.join("env.txt"), "MODE=global\n").unwrap();
+    ctx.cli(&proj, &start).unwrap();
+    assert_eq!(given(), "MODE=global\n");
+    ctx.cli(&proj, &start).unwrap();
+    // An empty file means no variables at all.
+    for project in ["MODE=project\n", ""] {
+        fs::write(proj.join(".podly/env.txt"), project).unwrap();
+        assert_error(ctx.cli(&proj, &start), "running with other settings");
+        ctx.run(&["worker", "stop"]).unwrap();
+        ctx.cli(&proj, &start).unwrap();
+        assert_eq!(given(), project);
     }
 }
 
@@ -1409,30 +1459,29 @@ fn workers_cannot_share_scratch_or_mount_another_mailbox_as_scratch() {
     let args = ["worker", "start", "--skip-doctor", "--mailbox", "oak", "--scratch", "sc", "--tag", &invalid_tag];
     assert_error(ctx.run(&args), "invalid registration");
     ctx.register("a", "oak", "sc").unwrap();
-    for (mb, scratch) in [("elm", "sc"), ("elm", "oak"), ("sc", "other")] {
+    let used = "worker `a` on this machine already uses ";
+    for (mb, scratch, why) in [("elm", "sc", used), ("elm", "oak", "scratch inside a mailbox"), ("sc", "other", used)] {
         let error = ctx.register("b", mb, scratch).unwrap_err();
-        assert!(error.to_string().contains("overlapping worker paths"), "{error:#}");
+        assert!(error.to_string().contains(why), "{error:#}");
     }
     ctx.run(&["worker", "stop", "--name", "a"]).unwrap();
     for scratch in ["oak", "oak/attempts/new"] {
         assert!(ctx.register("b", "elm", scratch).is_err());
     }
     assert!(!ctx.tmp.path().join("oak/attempts/new").exists());
-    assert!(!ctx.tmp.path().join("sc/schedule-v1").exists());
+    assert!(!ctx.tmp.path().join("sc/schedule-v2").exists());
     assert_eq!(ctx.runner.logs().iter().filter(|l| l.starts_with("podman run ")).count(), 1);
 }
 
 #[test]
 fn signaled_podman_cannot_confirm_absence() {
-    use std::{os::unix::fs::PermissionsExt, process::Command};
+    use std::process::Command;
     let tmp = tempfile::tempdir().unwrap();
     let podman = tmp.path().join("podman");
-    fs::write(
+    write_program(
         &podman,
         "#!/bin/sh\ncase \"$1 $2\" in 'container exists') kill -TERM $$;; 'container inspect') exit 125;; esac\n",
-    )
-    .unwrap();
-    fs::set_permissions(&podman, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let project = tmp.path().join("demo");
     fs::create_dir(&project).unwrap();
     let run = |args: &[&str]| {
@@ -1460,7 +1509,9 @@ fn cluster_mounts_require_the_same_directories_on_offline_reentry() {
     let root = ctx.tmp.path();
     let project = ctx.dir("project");
     let mailbox = ctx.dir("box");
-    NodeConfig { mailbox: Some(mailbox.clone()), ..Default::default() }.save(&ctx.paths.worker_config_path).unwrap();
+    WorkerSettings { mailbox: Some(mailbox.clone()), ..Default::default() }
+        .save(&ctx.paths.worker_config_path)
+        .unwrap();
     let launch = ["run", "--offline", "--cluster", "--", "true"];
     ctx.cli(&project, &launch).unwrap();
     ctx.cli(&project, &launch).unwrap();
@@ -1477,11 +1528,11 @@ fn reentry_rejects_retargeted_links_and_writable_shared_data() {
     let [project, first, second] = ["project", "first", "second"].map(|name| ctx.dir(name));
     let link = root.join("mailbox");
     symlink(&first, &link).unwrap();
-    NodeConfig { mailbox: Some(link.clone()), shared_data: Some(second.clone()), ..Default::default() }
+    WorkerSettings { mailbox: Some(link.clone()), shared_data: Some(second.clone()), ..Default::default() }
         .save(&ctx.paths.worker_config_path)
         .unwrap();
     let cluster = ["run", "--cluster", "--", "true"];
-    for destination in ["/mailbox/tasks", "/shared-data/other", "/mailbox", "/tmp/../mailbox/nodes"] {
+    for destination in ["/mailbox/tasks", "/shared-data/other", "/mailbox", "/tmp/../mailbox/workers"] {
         let volume = format!("/tmp:{destination}:ro");
         assert_error(ctx.cli(&project, &["run", "--cluster", "-v", &volume, "--", "true"]), "mount");
     }
@@ -1576,12 +1627,12 @@ fn cleanup_preserves_foreign_files_even_after_configuration_changes() {
         fs::write(data.join("keep"), "original").unwrap();
         let alias = root.join("alias");
         std::os::unix::fs::symlink(&data, &alias).unwrap();
-        NodeConfig { mailbox: Some(alias), ..Default::default() }.save(&ctx.paths.worker_config_path).unwrap();
+        WorkerSettings { mailbox: Some(alias), ..Default::default() }.save(&ctx.paths.worker_config_path).unwrap();
         for args in [["run", "--cluster", "--offline"], ["tmp", "--cluster", "--offline"]] {
             assert_error(ctx.cli(root, &args), "keep cluster mounts");
             assert_eq!(fs::read(data.join("keep")).unwrap(), b"original");
         }
-        NodeConfig::default().save(&ctx.paths.worker_config_path).unwrap();
+        WorkerSettings::default().save(&ctx.paths.worker_config_path).unwrap();
         assert!(ctx.cli(root, &["stop", &name]).is_err());
         assert_eq!(fs::read(data.join("keep")).unwrap(), b"original");
     }
@@ -1650,9 +1701,9 @@ fn network_name_collisions_never_authorize_removal() {
 fn ambiguous_volume_names_cannot_disclose_another_workers_store() {
     let ctx = TestCtx::with_mailbox();
     let project = ctx.dir(".podly");
-    let register = |node: &str, volume: &str| {
+    let register = |worker: &str, volume: &str| {
         fs::write(project.join("volumes.txt"), format!("{volume}:/home/dev/store")).unwrap();
-        ctx.register(node, "mb", node)
+        ctx.register(worker, "mb", worker)
     };
     register("oak", "tools-db").unwrap();
     register("oak-tools", "db").unwrap();

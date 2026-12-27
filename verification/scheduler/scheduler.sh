@@ -28,6 +28,28 @@ for fault in cancel stopPermit stopClaim rewrite reuse; do
     schedule full "$fault" Check 'PROPERTY Order' 13
 done
 
+# The design of jobs that wait for others. SOLO lists exclusive jobs.
+depends() {
+    run_tlc Depends "$4" "$5" "$6" "CONSTANTS Count = $1 Solo = $2 Fault = \"$3\""
+}
+depends 4 '{}' none Spec 'INVARIANT Safety
+PROPERTY Steady Kept Stuck' 0
+depends 4 '{2}' none Fair 'PROPERTY Scheduled Returns' 0
+depends 3 '{1,3}' none Fair 'PROPERTY Scheduled Returns' 0
+for fault in early ended again; do
+    depends 3 '{}' "$fault" Spec 'INVARIANT Upstream' 12
+done
+depends 3 '{}' running Spec 'INVARIANT Single' 12
+depends 3 '{}' loop Spec 'INVARIANT NoLoop' 12
+depends 3 '{}' place Spec 'PROPERTY Kept' 13
+depends 3 '{2}' reserve Fair 'PROPERTY Scheduled' 13
+for fault in loop shallow; do
+    depends 3 '{}' "$fault" Fair 'PROPERTY Returns' 13
+done
+for rare in NoRecovery NoFix NoDistantBlock; do
+    depends 3 '{}' none Spec "INVARIANT $rare" 12
+done
+
 client() {
     run_tlc Client "$3" "$4" "$5" "CONSTANTS Mode = \"$1\" Fault = \"$2\"" "${6:-}"
 }
@@ -50,9 +72,9 @@ client stop none Spec 'INVARIANT NoStale' 12
 client publish none Race 'INVARIANT NoConflict' 12
 client claim none Recovery 'INVARIANT NoRecovered' 12
 
-run_tlc Replay Spec 'INVARIANT Record' 0 'CONSTANTS Mode = "trace" Fault = "none"'
-# TLC wraps longer tuples. Join only the rows emitted by Replay.
-awk '
+# TLC wraps longer tuples. Join only the rows that a replay prints.
+rows() {
+    awk '
     /^<< *"/ { row = "["; sub(/^<< */, "") }
     row {
         sub(/^ +/, "")
@@ -60,5 +82,9 @@ awk '
         else row = row $0 " "
     }
     END { if (row) exit 1 }
-' log >actual.jsonl
-diff -u trace.jsonl actual.jsonl
+' log
+}
+run_tlc Replay Spec 'INVARIANT Record' 0 'CONSTANTS Mode = "trace" Fault = "none"'
+rows | diff -u trace.jsonl -
+run_tlc DependsReplay Replay 'INVARIANT Record' 0 'CONSTANTS Count = 9 Solo = {} Fault = "none"'
+rows | diff -u depends.jsonl -

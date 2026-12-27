@@ -18,7 +18,7 @@ use super::{
 use crate::{
     cli::App,
     config::resolve_optional_mailbox,
-    mailbox::{Mailbox, effective_node_state, heartbeat_age_sec},
+    mailbox::{Mailbox, effective_worker_state, heartbeat_age_sec},
     output::{format_duration, notice},
     sandbox::SessionLock,
 };
@@ -85,7 +85,7 @@ pub fn stop_worker(app: App<'_>, args: StopArgs) -> Result<()> {
         // Return only once others see it, or a `start` right after this would
         // still take the worker for a running one.
         let since = Instant::now();
-        while mb.read_node_status(&name).ok().flatten().is_some_and(|n| effective_node_state(&n) == "online") {
+        while mb.read_worker_status(&name).ok().flatten().is_some_and(|n| effective_worker_state(&n) == "online") {
             ensure!(
                 since.elapsed() < Duration::from_secs(10),
                 "worker `{name}` got the request to drain but has not confirmed it. Repeat this"
@@ -164,7 +164,7 @@ fn give_up(mb: &Mailbox, name: &str, here: &Place, app: App<'_>, yes: bool) -> R
     }
     let jobs = mb.open_claims(&w.registration.execution)?;
     if let Fate::Elsewhere(place) = here.judge(app.runner, &w.registration.binding)? {
-        let seen = mb.read_node_status(name).ok().flatten().and_then(|n| heartbeat_age_sec(&n.heartbeat_utc));
+        let seen = mb.read_worker_status(name).ok().flatten().and_then(|n| heartbeat_age_sec(&n.heartbeat_utc));
         let seen = seen
             .and_then(|sec| u64::try_from(sec).ok())
             .map_or_else(|| "never reported".into(), |sec| format!("last reported {} ago", format_duration(sec)));

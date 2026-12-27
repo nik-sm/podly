@@ -35,6 +35,8 @@ fn job(task: &str) -> Submission {
         ram_gb: 4,
         disk_gb: 1,
         gpus: 1,
+        after: Default::default(),
+        replaces: None,
     }
 }
 

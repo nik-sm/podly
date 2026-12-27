@@ -39,7 +39,7 @@ The mailbox folder must exist. The first start sets it up and builds the image i
 
 ```sh
 podly worker start --mailbox /mnt/cluster/mailbox --scratch /scratch/podly --gpus auto --save
-podly cluster nodes          # list all workers, from any machine
+podly cluster workers        # list all workers, from any machine
 ```
 
 `--save` stores the settings, so later starts need no options and work from any folder. If the worker is already running, `start` changes nothing.
@@ -62,7 +62,7 @@ podly worker start --cpus 16 --ram-gb 64
 podly worker start --name oak-small --scratch /scratch/small --cpus 4 --ram-gb 8
 ```
 
-**Image and volumes.** Jobs run in the image of the project where you run `podly worker start`, using its `.podly/Containerfile` and `.podly/volumes.txt`.
+**Image, volumes and environment.** Jobs run in the image of the project where you run `podly worker start`, using the project's `.podly/Containerfile`, `.podly/volumes.txt` and `.podly/env.txt`. If the project has no `.podly/env.txt`, the worker reads `~/.config/podly/env.txt`. An empty `.podly/env.txt` sets no variables.
 Outside a project, podly uses the project from the last `--save`. `--project DIR` selects another one. The worker's volumes are separate from your sandbox's volumes.
 
 <details>
@@ -124,7 +124,7 @@ Scripts have 15 seconds to exit after `SIGTERM`. If the worker has not stopped a
 After 90 seconds without a report, a worker is shown as `STALE` and its jobs as `lost`. Podly takes no further action, because it cannot tell a dead worker from a network failure.
 
 ```sh
-podly cluster nodes
+podly cluster workers
 podly cluster status
 ```
 
@@ -150,7 +150,7 @@ If the machine was in fact still running, its worker stops itself and its jobs a
 
 ```sh
 podly cluster status ID      # what happened, and how to get its files
-podly cluster resubmit ID    # submit a copy
+podly cluster resubmit ID    # submit a new job that replaces job ID
 ```
 
 **If podly reports that a worker process still uses the scratch folder,** Podman has lost track of a worker that is still running. Podly changes nothing in this case. Let its jobs finish, or run the `kill` command that podly prints.
@@ -160,8 +160,8 @@ podly cluster resubmit ID    # submit a copy
 ## 5. Inspect a worker
 
 ```sh
-podly worker logs -f         # the worker's log
-podly worker shell           # a shell in the worker's container
+podly worker logs -f         # the log of the worker
+podly worker shell           # a shell in the container of the worker
 ```
 
 ## Workers without internet access
@@ -196,10 +196,10 @@ podman unshare cat /proc/self/uid_map
 Run these on each machine before you rely on it.
 
 ```sh
-podly cluster nodes
-podly cluster submit --node oak --cmd 'hostname > output/name' --require-output name --wait
-podly cluster submit --node oak --cmd 'echo oops >&2; exit 42' --wait       # failed, exit code 42
-podly cluster submit --node oak --time-limit 5s --cmd 'sleep 60' --wait     # timed_out
+podly cluster workers
+podly cluster submit --worker oak --cmd 'hostname > output/name' --require-output name --wait
+podly cluster submit --worker oak --cmd 'echo oops >&2; exit 42' --wait       # failed, exit code 42
+podly cluster submit --worker oak --time-limit 5s --cmd 'sleep 60' --wait     # timed_out
 ```
 
 Then reboot the machine during a job. After `podly worker start`, that job must be `crashed` and new jobs must run.

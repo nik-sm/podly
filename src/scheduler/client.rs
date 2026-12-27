@@ -133,6 +133,7 @@ impl Client {
     ///     bundle: "sealed-input-42".into(),
     ///     cpus: 2, ram_gb: 4, disk_gb: 1, gpus: 1,
     ///     pin: None, tags: Default::default(), data: false, nested: false, exclusive: false,
+    ///     after: Default::default(), replaces: None,
     /// });
     /// let mut client = Client::new(Database::create(&path)?);
     /// let Plan::Pending(p) = client.plan(&request)? else { anyhow::bail!("expected a new submission") };

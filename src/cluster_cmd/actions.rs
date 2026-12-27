@@ -5,13 +5,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
-use super::{Owner, task_argument};
+use super::{Owner, count, some_ids, task_argument};
 use crate::{
-    mailbox::{CancelOutcome, LEFTOVERS, Mailbox, effective_node_state, heartbeat_age_sec, inputs::again, validate_id},
-    output::{confirm, error, hint, notice, plain, print_json},
+    mailbox::{
+        CancelOutcome, LEFTOVERS, Mailbox, TerminalStatus, effective_worker_state, heartbeat_age_sec, validate_id,
+        worktree,
+    },
+    output::{confirm, error, notice, plain, print_json},
+    scheduler::State,
 };
 
 #[derive(Serialize)]
@@ -70,34 +74,8 @@ fn for_each_task(ids: &[String], json: bool, action: impl Fn(&str) -> Result<(&'
     Ok(i32::from(failed))
 }
 
-/// Submit a copy of an earlier task, with the same script, settings and inputs.
-pub fn cluster_resubmit(mailbox: &Mailbox, id: &str, quiet: bool, json: bool) -> Result<()> {
-    validate_id(id)?;
-    let mut spec = mailbox.read_task_spec(id)?.with_context(|| format!("job `{id}` not found"))?;
-    let (script, inputs) = again(&mailbox.bundle_dir(id)?)?;
-    spec.task_id.clear();
-    spec.submitted_utc.clear();
-    let new = mailbox.submit_task(&spec, &script, &inputs)?;
-    if json {
-        #[derive(Serialize)]
-        struct Resubmitted<'a> {
-            task_id: &'a str,
-            name: &'a str,
-            copy_of: &'a str,
-        }
-        return print_json(&Resubmitted { task_id: &new, name: &spec.name, copy_of: id });
-    }
-    if quiet {
-        println!("{new}");
-    } else {
-        println!("submitted {new} ({}), a copy of {id}", spec.name);
-        println!("  next:   {}", hint(format_args!("podly cluster wait {new}")));
-    }
-    Ok(())
-}
-
 pub fn cluster_cancel(mailbox: &Mailbox, ids: &[String], json: bool) -> Result<i32> {
-    for_each_task(ids, json, |id| {
+    let code = for_each_task(ids, json, |id| {
         let (outcome, detail) = match mailbox.cancel_task(id)? {
             CancelOutcome::CanceledQueued => ("canceled_queued", "canceled while queued"),
             CancelOutcome::SignaledRunning => {
@@ -107,10 +85,33 @@ pub fn cluster_cancel(mailbox: &Mailbox, ids: &[String], json: bool) -> Result<i
                     if late { "too late, its result is already being saved" } else { "asked its worker to stop it" };
                 ("signaled_running", detail)
             }
-            CancelOutcome::AlreadyFinished(st) => ("already_finished", st.as_str()),
+            CancelOutcome::AlreadyFinished(st) => {
+                let newest = mailbox.latest(id)?.filter(|newest| newest != id);
+                if let Some(newest) = newest.filter(|_| st == TerminalStatus::Replaced) {
+                    bail!(
+                        "already replaced by `{newest}`, so nothing was canceled. To cancel `{newest}`, run `podly cluster cancel {}`",
+                        task_argument(&newest)
+                    );
+                }
+                ("already_finished", st.as_str())
+            }
         };
         Ok((outcome, detail.into()))
-    })
+    })?;
+    // Nobody might remember what else was waiting. Those jobs cannot start now.
+    let left: BTreeSet<String> = mailbox.view(|s| {
+        let canceled = ids.iter().filter(|id| s.tasks().get(*id).is_some_and(|t| t.canceled));
+        canceled.flat_map(|id| s.downstream(id)).filter(|id| !ids.contains(id)).collect()
+    })?;
+    if !left.is_empty() {
+        let left: Vec<_> = left.iter().map(|id| task_argument(id)).collect();
+        notice(format_args!(
+            "{} can no longer start, because an upstream job was canceled. To cancel the downstream jobs too, run `podly cluster cancel {}`",
+            count(left.len() as u64, "downstream job"),
+            left.join(" ")
+        ));
+    }
+    Ok(code)
 }
 
 /// What cleanup deletes, if it still exists.
@@ -123,11 +124,18 @@ fn payloads(mailbox: &Mailbox, id: &str, logs: bool) -> Result<Vec<(PathBuf, &'s
         match path.symlink_metadata() {
             Ok(meta) => {
                 ensure!(meta.is_dir(), "expected a directory at {name}/");
-                dirs.push((path, name));
+                // Every job has these folders, with or without files.
+                if fs::read_dir(&path)?.next().is_some() {
+                    dirs.push((path, name));
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+    }
+    let archive = mailbox.bundle_dir(id)?.join(worktree::ARCHIVE);
+    if archive.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        dirs.push((archive, "worktree"));
     }
     if logs {
         // The final logs, and the copies made while the job ran.
@@ -180,8 +188,11 @@ pub fn cluster_cleanup_older(
     let finished: Vec<String> =
         mailbox.view(|s| s.tasks().iter().filter(|(_, t)| t.result.is_some()).map(|(id, _)| id.clone()).collect())?;
     let (mut ids, mut bytes, mut failed) = (Vec::new(), 0, false);
+    let in_use = mailbox.view(State::outputs_in_use)?;
+    let mut kept = Vec::new();
     for id in finished {
         match reclaimable(mailbox, &id, age, logs) {
+            Ok(Some(_)) if in_use.contains_key(&id) => kept.push(id),
             Ok(Some(n)) => {
                 bytes += n;
                 ids.push(id);
@@ -192,6 +203,16 @@ pub fn cluster_cleanup_older(
                 error(format_args!("skipping {id:?}: {e:#}"));
             }
         }
+    }
+    if !kept.is_empty() {
+        let users: BTreeSet<_> =
+            kept.iter().filter_map(|id| in_use.get(id)).flatten().map(|id| task_argument(id)).collect();
+        notice(format_args!(
+            "keeping {}, because downstream jobs still need the output: {}. To delete this output too, first run `podly cluster cancel {}`",
+            count(kept.len() as u64, "job"),
+            some_ids(&kept),
+            users.into_iter().collect::<Vec<_>>().join(" ")
+        ));
     }
     // Finished jobs only. Say so if somebody might expect more.
     let running = mailbox.view(|s| {
@@ -230,12 +251,13 @@ pub fn cluster_cleanup_older(
 
 pub fn cluster_cleanup(mailbox: &Mailbox, ids: &[String], logs: bool, dry_run: bool, json: bool) -> Result<i32> {
     let online: BTreeSet<String> = mailbox
-        .list_nodes()
+        .list_workers()
         .iter()
-        .filter(|n| !Owner::is_lost(effective_node_state(n)))
-        .map(|n| n.node.clone())
+        .filter(|n| !Owner::is_lost(effective_worker_state(n)))
+        .map(|n| n.worker.clone())
         .collect();
     let away = RefCell::new(BTreeSet::new());
+    let in_use = mailbox.view(State::outputs_in_use)?;
     let code = for_each_task(ids, json, |id| {
         ensure!(mailbox.task(id)?.is_some(), "no such job");
         let result = mailbox.read_task_result(id)?.with_context(|| {
@@ -244,26 +266,34 @@ pub fn cluster_cleanup(mailbox: &Mailbox, ids: &[String], logs: bool, dry_run: b
                 task_argument(id)
             )
         })?;
+        if let Some(by) = in_use.get(id) {
+            let by: Vec<_> = by.iter().map(|id| task_argument(id)).collect();
+            bail!(
+                "nothing was deleted, because {} still needs the output. To delete the output anyway, first run `podly cluster cancel {}`",
+                some_ids(&by),
+                by.join(" ")
+            );
+        }
         let dirs = payloads(mailbox, id, logs)?;
-        let worker = result.local_artifacts_dir.map(|_| result.node);
+        let worker = result.local_artifacts_dir.map(|_| result.worker);
         if dirs.is_empty() && worker.is_none() {
             return Ok(("nothing_to_remove", "nothing left to remove".into()));
         }
-        let shown = |name: &str| if name == "logs" { name.into() } else { format!("{name}/") };
+        let shown = |name: &str| if matches!(name, "logs" | "worktree") { name.into() } else { format!("{name}/") };
         let mut names: Vec<_> = dirs.iter().map(|(_, name)| shown(name)).collect();
         names.dedup();
         let mut parts = Vec::new();
         if !names.is_empty() {
             parts.push(format!("{} {}", if dry_run { "would remove" } else { "removed" }, names.join(" and ")));
         }
-        if let Some(node) = worker {
-            parts.push(match (online.contains(&node), dry_run) {
-                (_, true) => format!("would ask {node} to delete the files left there"),
-                (true, _) => format!("{node} deletes the files left there within a minute"),
-                (false, _) => format!("{node} is not reachable and deletes the files left there once it is back"),
+        if let Some(worker) = worker {
+            parts.push(match (online.contains(&worker), dry_run) {
+                (_, true) => format!("would ask {worker} to delete the files left there"),
+                (true, _) => format!("{worker} deletes the files left there within a minute"),
+                (false, _) => format!("{worker} is not reachable and deletes the files left there once it is back"),
             });
-            if !online.contains(&node) {
-                away.borrow_mut().insert(node);
+            if !online.contains(&worker) {
+                away.borrow_mut().insert(worker);
             }
             if !dry_run {
                 mailbox.request_cleanup(id)?;

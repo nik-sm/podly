@@ -5,9 +5,9 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use clap::{
-    Command, CommandFactory, Parser, Subcommand,
+    Arg, ArgAction, Command, CommandFactory, Id, Parser, Subcommand,
     builder::styling::{AnsiColor, Style, Styles},
 };
 use serde::Serialize;
@@ -16,15 +16,15 @@ use serde::Serialize;
 use crate::{
     assets::TASK_SPEC_MD,
     cluster_cmd::{
-        Age, SubmitArgs, WaitOptions, cluster_cancel, cluster_cleanup, cluster_cleanup_older, cluster_dashboard,
-        cluster_logs, cluster_nodes, cluster_resubmit, cluster_status, cluster_submit, cluster_wait, parse_age,
-        parse_seconds,
+        Age, ResubmitArgs, SubmitArgs, WaitOptions, cluster_cancel, cluster_cleanup, cluster_cleanup_older,
+        cluster_dashboard, cluster_logs, cluster_resubmit, cluster_status, cluster_submit, cluster_wait,
+        cluster_workers, no_mailbox_to_wait_for, parse_age, parse_seconds, require_mailbox,
     },
     config::resolve_mailbox_dir,
     mailbox::Mailbox,
     worker::run_worker,
     worker_cmd::{
-        RegisterArgs, WorkerNodeArgs, WorkerPathGpuArgs, resolve_worker_config, run_worker_doctor, start_worker,
+        RegisterArgs, WorkerArgs, WorkerPathGpuArgs, resolve_worker_config, run_worker_doctor, start_worker,
         stop_worker, worker_logs, worker_shell,
     },
 };
@@ -74,9 +74,12 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum TopCommand {
-    /// List all commands and subcommands
+    /// List all commands, or one and its subcommands
     Commands {
-        /// Include flag names in a machine-readable command index
+        /// Show only this command, such as `cluster submit`
+        #[arg(value_name = "COMMAND")]
+        command: Vec<String>,
+        /// Describe all arguments and options as JSON
         #[arg(long)]
         json: bool,
     },
@@ -88,6 +91,7 @@ pub enum TopCommand {
     Allow(AllowArgs),
     /// Enter a running sandbox by name from `podly ls`
     Attach {
+        /// Name of the sandbox in `podly ls`
         name: String,
         /// Command to run after -- (default: zsh)
         #[arg(last = true, value_name = "CMD")]
@@ -168,6 +172,7 @@ impl TopCommand {
 pub enum ImageCommand {
     /// Save this project's base, proxy and project images to one file
     Export {
+        /// File to create
         file: PathBuf,
         /// Use new or changed .podly/ settings without asking
         #[arg(long)]
@@ -175,6 +180,7 @@ pub enum ImageCommand {
     },
     /// Load images saved by `podly images export` for the same project
     Import {
+        /// File from `podly images export`
         file: PathBuf,
         /// Use new or changed .podly/ settings without asking
         #[arg(long)]
@@ -203,7 +209,7 @@ pub enum WorkerSubcommand {
     Stop(crate::worker_cmd::StopArgs),
     /// Show logs of this machine's worker container
     Logs {
-        /// Worker node name (default: config or hostname)
+        /// Worker name (default: the one on this machine)
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
         /// Follow live container log output
@@ -215,7 +221,7 @@ pub enum WorkerSubcommand {
     },
     /// Open a shell or run a command in the worker
     Shell {
-        /// Worker node name (default: config or hostname)
+        /// Worker name (default: the one on this machine)
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
         /// Command to run after -- (default: zsh)
@@ -232,8 +238,8 @@ pub enum WorkerSubcommand {
         #[arg(long, conflicts_with = "binding")]
         unsandboxed_test: bool,
         #[command(flatten)]
-        node: Box<WorkerNodeArgs>,
-        /// GPU model string reported in node status (e.g. "NVIDIA GPU")
+        worker: Box<WorkerArgs>,
+        /// GPU model string shown for this worker (e.g. "NVIDIA GPU")
         #[arg(long, value_name = "MODEL", hide = true)]
         gpu_model: Option<String>,
         /// Set by `podly worker start`
@@ -246,8 +252,8 @@ pub enum WorkerSubcommand {
 #[derive(Debug, Subcommand)]
 pub enum ClusterSubcommand {
     /// List workers, free resources and health
-    Nodes {
-        /// Emit node list as JSON
+    Workers {
+        /// Emit worker list as JSON
         #[arg(long)]
         json: bool,
     },
@@ -268,8 +274,9 @@ pub enum ClusterSubcommand {
     },
     /// Wait for one or more jobs to finish
     ///
-    /// Exit codes: 0 success, 1 failure, 2 worker lost or canceled, 3 job or mailbox not visible,
-    /// 4 no live worker could run it for a minute (it stays queued), 124 wait timeout.
+    /// Exit codes: 0 success, 1 failure, 2 worker lost or job canceled or replaced, 3 job or
+    /// mailbox not visible, 4 no live worker could run the job for 60 seconds, 5 an upstream
+    /// job did not succeed, 124 wait timeout. After 4, 5 and 124 the job still exists.
     Wait {
         /// One or more job IDs to wait for
         #[arg(required = true, value_name = "ID")]
@@ -295,18 +302,15 @@ pub enum ClusterSubcommand {
         #[arg(long)]
         json: bool,
     },
-    /// Submit a copy of an earlier job, for example after its worker crashed
-    Resubmit {
-        /// Job to copy, with its script, settings and inputs
-        #[arg(value_name = "ID")]
-        task_id: String,
-        /// Print only the new job ID
-        #[arg(short = 'q', long, conflicts_with = "json")]
-        quiet: bool,
-        /// Emit structured JSON output
-        #[arg(long)]
-        json: bool,
-    },
+    /// Change a job that has not started, or retry a job that did not succeed
+    ///
+    /// Submits a new job with the script, settings and files of the old job.
+    /// Options given here override the settings of the old job. The defaults
+    /// named below apply only to `submit`. Downstream jobs of the old job then
+    /// wait for the new job. If the old job has not started, the new job takes
+    /// the place of the old job in the queue, and the old job never starts.
+    #[command(after_help = styled(include_str!("../docs/cli/resubmit.txt")))]
+    Resubmit(Box<ResubmitArgs>),
     /// Delete inputs and outputs of finished jobs, here and on the workers
     ///
     /// Copy any outputs you want to keep first. Scripts, results and job IDs
@@ -349,7 +353,7 @@ pub enum ClusterSubcommand {
         #[arg(long, value_name = "N")]
         tail: Option<usize>,
     },
-    /// Watch machines and jobs, and open one for its load and output
+    /// Watch workers and jobs, and open one for its load and output
     ///
     /// Move with the arrow keys, open with Enter, go back with Esc and quit
     /// with q. It only shows things and never changes anything.
@@ -367,24 +371,84 @@ struct CommandInfo {
     command: String,
     about: String,
     usage: String,
-    flags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    arguments: Vec<ArgumentInfo>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    options: Vec<ArgumentInfo>,
+    /// Exactly one of each group is needed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    one_of: Vec<Vec<String>>,
+}
+
+/// Whatever is not said is left out, to keep this short.
+#[derive(Serialize)]
+struct ArgumentInfo {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    short: Option<String>,
+    /// What to pass. An option without it is a switch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<String>,
+    help: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    required: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    repeatable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    choices: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    conflicts_with: Vec<String>,
+}
+
+fn argument_name(arg: &Arg) -> String {
+    let value = || arg.get_value_names().and_then(|names| names.first()).map_or("", |name| name.as_str());
+    arg.get_long().map_or_else(|| value().into(), |long| format!("--{long}"))
+}
+
+fn describe_argument(cmd: &Command, arg: &Arg) -> ArgumentInfo {
+    let clash = |a: &Arg, b: &Arg| cmd.get_arg_conflicts_with(a).iter().any(|other| other.get_id() == b.get_id());
+    let others = cmd.get_arguments().filter(|other| !other.is_hide_set() && other.get_id() != arg.get_id());
+    let takes_value = arg.get_action().takes_values();
+    let text = |values: &[clap::builder::OsStr]| {
+        values.iter().map(|value| value.to_string_lossy()).collect::<Vec<_>>().join(" ")
+    };
+    ArgumentInfo {
+        name: argument_name(arg),
+        short: arg.get_short().map(|short| format!("-{short}")),
+        value: arg.get_value_names().filter(|_| takes_value && !arg.is_positional()).map(|names| names.join(" ")),
+        help: arg.get_help().map(ToString::to_string).unwrap_or_default(),
+        required: arg.is_required_set(),
+        repeatable: takes_value && matches!(arg.get_action(), ArgAction::Append)
+            || arg.get_num_args().is_some_and(|n| n.max_values() > 1),
+        default: (takes_value && !arg.get_default_values().is_empty()).then(|| text(arg.get_default_values())),
+        choices: if takes_value {
+            arg.get_possible_values().iter().map(|choice| choice.get_name().into()).collect()
+        } else {
+            Vec::new()
+        },
+        conflicts_with: others.filter(|other| clash(arg, other) || clash(other, arg)).map(argument_name).collect(),
+    }
 }
 
 fn collect_commands(cmd: &mut Command, entries: &mut Vec<CommandInfo>) {
-    let mut flags = Vec::new();
-    for arg in cmd.get_arguments().filter(|a| !a.is_hide_set()) {
-        if let Some(short) = arg.get_short() {
-            flags.push(format!("-{short}"));
-        }
-        if let Some(long) = arg.get_long() {
-            flags.push(format!("--{long}"));
-        }
-    }
+    let usage = cmd.render_usage().to_string();
+    let shown = |arg: &&Arg| !arg.is_hide_set() && !matches!(arg.get_action(), ArgAction::Help | ArgAction::HelpShort);
+    let (arguments, options): (Vec<_>, Vec<_>) = cmd.get_arguments().filter(shown).partition(|arg| arg.is_positional());
+    let describe = |args: Vec<&Arg>| args.into_iter().map(|arg| describe_argument(cmd, arg)).collect();
+    let member = |id: &Id| cmd.get_arguments().find(|arg| arg.get_id() == id).map(argument_name);
     entries.push(CommandInfo {
         command: cmd.get_bin_name().unwrap_or(cmd.get_name()).into(),
-        usage: cmd.render_usage().to_string(),
         about: cmd.get_about().map(ToString::to_string).unwrap_or_default(),
-        flags,
+        usage: usage.trim_start_matches("Usage: ").into(),
+        arguments: describe(arguments),
+        options: describe(options),
+        one_of: cmd
+            .get_groups()
+            .filter(|group| group.is_required_set())
+            .map(|group| group.get_args().filter_map(member).collect())
+            .collect(),
     });
     for sub in cmd.get_subcommands_mut() {
         if !sub.is_hide_set() && sub.get_name() != "help" {
@@ -393,11 +457,17 @@ fn collect_commands(cmd: &mut Command, entries: &mut Vec<CommandInfo>) {
     }
 }
 
-fn list_commands(json: bool) -> Result<()> {
+fn list_commands(only: &[String], json: bool) -> Result<()> {
     let mut cmd = Cli::command();
     cmd.build(); // Propagate inherited flags such as --mailbox to each subcommand.
     let mut entries = Vec::new();
     collect_commands(&mut cmd, &mut entries);
+    let only = only.join(" ");
+    if !only.is_empty() {
+        let name = format!("podly {}", only.trim_start_matches("podly "));
+        entries.retain(|e| e.command.strip_prefix(&name).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')));
+        ensure!(!entries.is_empty(), "there is no `{name}`. List all commands with `podly commands`");
+    }
     if json {
         return print_json(&entries);
     }
@@ -428,7 +498,7 @@ pub fn dispatch(cli: Cli, runner: Arc<dyn Podman>, env: &dyn HostEnv, cwd: &Path
     let app = |paths| App { runner: r, env, paths, cwd };
     match cli.command {
         Some(TopCommand::Db(args)) => return crate::db::run(args),
-        Some(TopCommand::Commands { json }) => list_commands(json)?,
+        Some(TopCommand::Commands { command, json }) => list_commands(&command, json)?,
         None => Cli::command().print_help()?,
         Some(TopCommand::Run(a)) => return run_sandbox(app(&paths()?), a),
         Some(TopCommand::Tmp(a)) => return run_once(app(&paths()?), a),
@@ -461,7 +531,7 @@ pub fn dispatch(cli: Cli, runner: Arc<dyn Podman>, env: &dyn HostEnv, cwd: &Path
                     return worker_logs(app, name.as_deref(), follow, tail);
                 }
                 WorkerSubcommand::Shell { name, cmd } => return worker_shell(app, name.as_deref(), &cmd),
-                WorkerSubcommand::Run { node, gpu_model, unsandboxed_test, binding } => {
+                WorkerSubcommand::Run { worker, gpu_model, unsandboxed_test, binding } => {
                     let registered = binding.is_some()
                         && Path::new("/run/.containerenv").is_file()
                         && env.env_var("PODLY_SANDBOX").as_deref() == Some("1");
@@ -472,7 +542,7 @@ pub fn dispatch(cli: Cli, runner: Arc<dyn Podman>, env: &dyn HostEnv, cwd: &Path
                     if unsandboxed_test {
                         eprintln!("podly: unsandboxed test worker. Every job runs as your current user");
                     }
-                    let mut cfg = resolve_worker_config(app, *node, gpu_model, true)?.0;
+                    let mut cfg = resolve_worker_config(app, *worker, gpu_model, true)?.0;
                     cfg.instance_prefix = binding.as_ref().and_then(|b| b.rsplit('/').next()).map(str::to_owned);
                     cfg.binding = binding;
                     // A direct worker must never clean a host Podman store.
@@ -509,25 +579,34 @@ fn dispatch_cluster(cmd: ClusterSubcommand, mailbox: Option<&Path>, env: &dyn Ho
         );
         anyhow::Ok(Mailbox::new(path))
     };
+    let used = || {
+        let mailbox = mb()?;
+        require_mailbox(&mailbox)?;
+        anyhow::Ok(mailbox)
+    };
     match cmd {
         ClusterSubcommand::Spec => print!("{TASK_SPEC_MD}"),
-        ClusterSubcommand::Nodes { json } => cluster_nodes(&mb()?, json)?,
+        ClusterSubcommand::Workers { json } => cluster_workers(&used()?, json)?,
         ClusterSubcommand::Submit(sub) => return cluster_submit(&mb()?, cwd, *sub),
-        ClusterSubcommand::Status { task_id, all, json } => cluster_status(&mb()?, task_id.as_deref(), all, json)?,
+        ClusterSubcommand::Status { task_id, all, json } => cluster_status(&used()?, task_id.as_deref(), all, json)?,
         ClusterSubcommand::Wait { task_ids, any, timeout, json } => {
             let opts = WaitOptions { any, timeout_sec: timeout, json, ..WaitOptions::default() };
-            return cluster_wait(&mb()?, &task_ids, opts);
+            // Exit code 1 would say that the job failed.
+            return match mb().and_then(|mailbox| mailbox.refuse_old().map(|()| mailbox)) {
+                Ok(mailbox) => cluster_wait(&mailbox, &task_ids, opts),
+                Err(e) => no_mailbox_to_wait_for(&e, json),
+            };
         }
-        ClusterSubcommand::Resubmit { task_id, quiet, json } => cluster_resubmit(&mb()?, &task_id, quiet, json)?,
-        ClusterSubcommand::Cancel { task_ids, json } => return cluster_cancel(&mb()?, &task_ids, json),
+        ClusterSubcommand::Resubmit(args) => return cluster_resubmit(&used()?, *args),
+        ClusterSubcommand::Cancel { task_ids, json } => return cluster_cancel(&used()?, &task_ids, json),
         ClusterSubcommand::Cleanup { task_ids, older_than, logs, dry_run, yes, json } => {
             return match older_than {
-                Some(age) => cluster_cleanup_older(&mb()?, &age, logs, dry_run, yes, json),
-                None => cluster_cleanup(&mb()?, &task_ids, logs, dry_run, json),
+                Some(age) => cluster_cleanup_older(&used()?, &age, logs, dry_run, yes, json),
+                None => cluster_cleanup(&used()?, &task_ids, logs, dry_run, json),
             };
         }
         ClusterSubcommand::Logs { task_id, stderr, follow, tail } => {
-            cluster_logs(&mb()?, &task_id, stderr, tail, follow)?
+            cluster_logs(&used()?, &task_id, stderr, tail, follow)?
         }
         ClusterSubcommand::Dashboard { interval } => cluster_dashboard(mb()?, interval, &install_stop_flag())?,
     }

@@ -2,13 +2,16 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    cluster_cmd::{count, resource_summary},
-    mailbox::{Mailbox, TaskResult, TaskSpec, inputs},
+    cluster_cmd::{TaskRow, count, resource_summary},
+    mailbox::{
+        Mailbox, TaskResult, TaskSpec,
+        inputs::{self, Listing},
+    },
     output::{format_duration, plain},
 };
 
 /// The options of a job by name, leaving out what was not set.
-pub(super) fn settings(spec: &TaskSpec, script: &str, inputs: &[(String, Option<u64>)]) -> Vec<(&'static str, String)> {
+pub(super) fn settings(spec: &TaskSpec, script: &str, (inputs, worktree): &Listing) -> Vec<(&'static str, String)> {
     let mut rows = vec![("Name", plain(&spec.name)), ("Command", command(&spec.script, script))];
     rows.push(("Reserved", resource_summary(&spec.resources)));
     rows.push(("Time limit", format_duration(spec.time_limit_sec)));
@@ -17,7 +20,7 @@ pub(super) fn settings(spec: &TaskSpec, script: &str, inputs: &[(String, Option<
             rows.push((name, plain(values.join(", "))));
         }
     };
-    add("Only on", spec.target_node.iter().cloned().collect());
+    add("Only on", spec.target_worker.iter().cloned().collect());
     add("Needs tags", spec.resources.require_tags.clone());
     let files = inputs.iter().filter_map(|(_, bytes)| *bytes);
     let mut given: Vec<_> = inputs
@@ -28,24 +31,39 @@ pub(super) fn settings(spec: &TaskSpec, script: &str, inputs: &[(String, Option<
     if let Some(last) = given.last_mut() {
         *last = format!("{last} ({})", total(files.clone().count(), files.sum()));
     }
+    add("Worktree", worktree.iter().map(|tree| total(tree.files, tree.bytes)).collect());
     add("Inputs", given);
     add("Shared data", spec.shared_data.clone());
     add("Must deliver", spec.outputs.required_files.clone());
     add("Environment", spec.env.iter().map(|(name, value)| variable(name, value)).collect());
-    let submitted = spec.submitted_utc.replace('T', " ").replace('Z', " UTC");
-    rows.push(("Submitted", submitted));
     rows
 }
 
+pub(super) fn time(utc: &str) -> String {
+    utc.replace('T', " ").replace('Z', " UTC")
+}
+
+/// When a job was submitted, started and finished, as far as it got.
+pub(super) fn times(row: &TaskRow) -> Vec<(&'static str, String)> {
+    let known = [("Submitted", &row.submitted_utc), ("Started", &row.started_utc), ("Finished", &row.finished_utc)];
+    known.into_iter().filter(|(_, utc)| !utc.is_empty()).map(|(name, utc)| (name, time(utc))).collect()
+}
+
 /// Read what never changes after a job was submitted.
-pub(super) fn submitted(mailbox: &Mailbox, id: &str) -> (String, Vec<(String, Option<u64>)>) {
+pub(super) fn submitted(mailbox: &Mailbox, id: &str) -> (String, Listing) {
     let Ok(bundle) = mailbox.bundle_dir(id) else { return Default::default() };
     let script = std::fs::read(bundle.join("run.sh")).unwrap_or_default();
     (String::from_utf8_lossy(&script).into_owned(), inputs::listing(&bundle).unwrap_or_default())
 }
 
+/// The text given with --cmd. None for a script, whose name is in the spec.
+pub(super) fn inline<'a>(name: &str, script: &'a str) -> Option<&'a str> {
+    let text = script.strip_prefix(super::INLINE).filter(|_| name.is_empty())?;
+    Some(text.strip_suffix('\n').unwrap_or(text))
+}
+
 fn command(name: &str, script: &str) -> String {
-    let inline = script.strip_prefix(super::INLINE).filter(|_| name.is_empty());
+    let inline = inline(name, script);
     let body = inline.unwrap_or(script).trim();
     let lines = count(body.lines().count() as u64, "line");
     match body.lines().next() {
@@ -157,9 +175,9 @@ mod tests {
 
     #[test]
     fn settings_show_what_was_asked_for_but_no_credentials() {
-        let mut spec = TaskSpec { target_node: Some("oak".into()), ..TaskSpec::default() };
+        let mut spec = TaskSpec { target_worker: Some("oak".into()), ..TaskSpec::default() };
         spec.env = [("SEED", "3"), ("WANDB_API_KEY", "abc")].map(|(k, v)| (k.into(), v.into())).into();
-        let inputs = [("cfg".into(), None), ("cfg/a".into(), Some(10)), ("d.csv".into(), Some(2_000))];
+        let inputs = (vec![("cfg".into(), None), ("cfg/a".into(), Some(10)), ("d.csv".into(), Some(2_000))], None);
         let rows: BTreeMap<_, _> = settings(&spec, "#!/usr/bin/env python3\nx\n", &inputs).into_iter().collect();
         assert_eq!(rows["Inputs"], "cfg/, d.csv (2 files, 2.0 KB)");
         assert_eq!(rows["Environment"], "SEED=3, WANDB_API_KEY=(hidden)");

@@ -6,9 +6,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{Chart, Data, FILES, Item, Level, OpenJob, PANES, Past, STDERR, TaskRow, Ui, live};
 use crate::{
-    cluster_cmd::{TASK_COLUMNS, count, task_cells},
-    mailbox::{LoadHistory, NodeStatus, TerminalStatus, effective_node_state, heartbeat_age_sec, join_u32},
-    output::{format_duration, heading, hint, ink, state, table},
+    cluster_cmd::{TASK_COLUMNS, count, describe, task_cells},
+    mailbox::{LoadHistory, TerminalStatus, WorkerStatus, effective_worker_state, heartbeat_age_sec, join_u32},
+    output::{format_duration, heading, hint, ink, shorten, state, table},
 };
 
 const SMALLEST: (usize, usize) = (100, 30);
@@ -16,27 +16,33 @@ const SMALLEST: (usize, usize) = (100, 30);
 pub(super) fn frame(data: &Data, ui: &Ui, (columns, rows): (usize, usize), interval: Duration) -> Vec<String> {
     if columns < SMALLEST.0 || rows < SMALLEST.1 {
         let (w, h) = SMALLEST;
-        return vec![
+        let mut lines = vec![
             "Zoom out or enlarge the window.".into(),
             format!("The dashboard needs {w}x{h}, this is {columns}x{rows}."),
             "q quits".into(),
         ];
+        // Also replace what the larger screen showed here.
+        lines.resize(rows, String::new());
+        return lines;
     }
     let mut lines = vec![top_line(data, ui, columns), trouble(data, interval)];
     let level = ui.levels.last();
     let space = rows - 4;
     let (body, keys) = match level.and_then(|l| l.item.as_ref()) {
         _ if data.read_at.is_none() => (vec!["Reading the mailbox…".into()], "q quit"),
-        None => (overview(data, level, columns, space), "↑↓ move   Tab machines/jobs   → or Enter open   q quit"),
-        Some(Item::Node(name)) => {
-            (node(data, name, level, columns, space), "↑↓ move   → or Enter open   ← or Esc back   q quit")
+        None => (
+            overview(data, ui, level, columns, space),
+            "↑↓ move   Tab workers/jobs   Enter open   Space charts   e all charts   q quit",
+        ),
+        Some(Item::Worker(name)) => {
+            (worker(data, name, ui, level, columns, space), "↑↓ move   Enter open   Esc back   q quit")
         }
         Some(Item::Job(id)) => (
             job(data, id, ui, level, columns, space),
             if level.is_some_and(|l| l.full) {
-                "↑↓ scroll   g G start/end   Tab next pane   ← or Esc back   q quit"
+                "↑↓ d u scroll   g G start/end   ←→ or Tab switch   Esc back   q quit"
             } else {
-                "↑↓ scroll   g G start/end   Tab next pane   → or Enter full screen   ← or Esc back   q quit"
+                "↑↓ d u scroll   g G start/end   ←→ or Tab switch   Enter full screen   Esc back   q quit"
             },
         ),
     };
@@ -55,18 +61,27 @@ fn paint(color: AnsiColor, text: &str) -> String {
 fn top_line(data: &Data, ui: &Ui, columns: usize) -> String {
     let mut path = vec!["Podly"];
     for level in &ui.levels {
-        path.extend(level.item.as_ref().map(|(Item::Node(name) | Item::Job(name))| name.as_str()));
+        path.extend(level.item.as_ref().map(|(Item::Worker(name) | Item::Job(name))| name.as_str()));
         path.extend(level.full.then(|| PANES.get(ui.pane)).flatten());
     }
     let here = path.pop().unwrap_or_default();
     let before: String = path.iter().map(|part| format!("{part} › ")).collect();
     let path = format!("{}{}", paint(AnsiColor::BrightBlack, &before), heading(here));
 
-    let online = data.nodes.iter().filter(|n| live(n)).count();
-    let queued = data.jobs.iter().filter(|j| j.state == "queued").count() + data.hidden.queued;
-    let running = data.nodes.iter().filter(|n| live(n)).map(|n| n.running_tasks.len()).sum::<usize>();
-    let machines = count(online as u64, "machine");
-    let summary = format!("{machines} online  ·  {} running  ·  {queued} queued", count(running as u64, "job"));
+    let online = data.workers.iter().filter(|n| live(n)).count();
+    let number = |state: &str| data.jobs.iter().filter(|j| j.state == state).count();
+    let running = data.workers.iter().filter(|n| live(n)).map(|n| n.running_tasks.len()).sum::<usize>();
+    let workers = count(online as u64, "worker");
+    let mut summary = format!(
+        "{workers} online  ·  {} running  ·  {} queued",
+        count(running as u64, "job"),
+        number("queued") + data.hidden.queued
+    );
+    for state in ["waiting", "blocked"] {
+        if number(state) > 0 {
+            summary = format!("{summary}  ·  {} {state}", number(state));
+        }
+    }
     let room = columns.saturating_sub(summary.width() + 2);
     format!("{}  {summary}", pad(&path, room))
 }
@@ -125,79 +140,164 @@ pub(super) fn without_styles(line: &str) -> String {
     out
 }
 
-/// Part of a list around its selected line, under its headings.
+/// The frame, its margins and the marker of the selected line.
+const LIST_MARGIN: usize = 6;
+/// The frame and the column names.
+const LIST_EDGES: usize = 3;
+
+/// Part of a list around its selected item, in a frame. The frame of the list
+/// with the selection is highlighted. The first line has the column names, and
+/// an item can have more lines below its own.
 fn list(title: &str, lines: Vec<String>, selected: Option<usize>, columns: usize, height: usize) -> Vec<String> {
-    let total = lines.len().saturating_sub(1);
-    let height = height.saturating_sub(2);
-    let start = selected.unwrap_or(0).saturating_sub(height / 2).min(total.saturating_sub(height));
-    let place = if total > height { format!("  {}–{} of {total}", start + 1, start + height) } else { String::new() };
     let mut lines = lines.into_iter();
-    let mut out = vec![format!("{}{place}", heading(title))];
-    out.extend(lines.next().map(|header| format!("  {header}")));
-    for (i, line) in lines.enumerate().skip(start).take(height) {
-        out.push(if selected == Some(i) {
-            // Reverse the whole row. Colors inside it would end that early.
-            let text = fit(&without_styles(&format!("› {line}")), columns);
-            let width: usize = text.chars().filter_map(UnicodeWidthChar::width).sum();
-            format!("{}{text}{}\x1b[0m", Style::new().invert(), " ".repeat(columns.saturating_sub(width)))
+    let header = lines.next();
+    list_with_details(title, header, lines.map(|line| (line, Vec::new())).collect(), selected, columns, height)
+}
+
+fn list_with_details(
+    title: &str,
+    header: Option<String>,
+    items: Vec<(String, Vec<String>)>,
+    selected: Option<usize>,
+    columns: usize,
+    height: usize,
+) -> Vec<String> {
+    let height = height.saturating_sub(LIST_EDGES);
+    let inside = columns.saturating_sub(LIST_MARGIN);
+    let count = items.len();
+    // Each line on the screen with the number of its item.
+    let (mut rows, mut focus) = (Vec::new(), (0, 0));
+    for (i, (line, details)) in items.into_iter().enumerate() {
+        if selected == Some(i) {
+            focus = (rows.len(), 1 + details.len());
+        }
+        // Reverse the whole row. Colors inside it would end that early.
+        let line = if selected == Some(i) {
+            format!("{}› {}\x1b[0m", Style::new().invert(), pad(&without_styles(&line), inside))
         } else {
             format!("  {line}")
-        });
+        };
+        rows.push((i, line));
+        rows.extend(details.into_iter().map(|line| (i, format!("  {line}"))));
     }
-    out
+    let total = rows.len();
+    // Keep the selected item in the middle, with its own line on the screen.
+    let start = (focus.0 + focus.1 / 2).saturating_sub(height / 2).min(focus.0).min(total.saturating_sub(height));
+    let shown: Vec<_> = rows.into_iter().skip(start).take(height).collect();
+    let place = match (shown.first(), shown.last()) {
+        (Some((first, _)), Some((last, _))) if total > height => format!("  {}–{} of {count}", first + 1, last + 1),
+        _ => String::new(),
+    };
+    let mut out: Vec<_> = header.map(|header| format!("  {header}")).into_iter().collect();
+    out.extend(shown.into_iter().map(|(_, line)| line));
+    let color = if selected.is_some() { AnsiColor::Cyan } else { AnsiColor::BrightBlack };
+    framed(color, &format!("{title}{place}"), &out, columns, out.len())
 }
 
 fn table_lines<const N: usize>(headers: [&str; N], rows: &[[String; N]]) -> Vec<String> {
     table(headers, rows, usize::MAX).lines().map(Into::into).collect()
 }
 
-fn overview(data: &Data, level: Option<&Level>, columns: usize, space: usize) -> Vec<String> {
-    if data.nodes.is_empty() && data.jobs.is_empty() {
+fn overview(data: &Data, ui: &Ui, level: Option<&Level>, columns: usize, space: usize) -> Vec<String> {
+    if data.workers.is_empty() && data.jobs.is_empty() {
         return vec![
-            format!("No machines yet. Start a worker with {}", hint("podly worker start")),
+            format!("No workers yet. Start one with {}", hint("podly worker start")),
             format!("No jobs yet. Submit one with {}", hint("podly cluster submit")),
         ];
     }
     let selected = level.map_or(0, |l| l.index);
-    let machines = data.nodes.len();
-    // Two headings per list and an empty line between the lists.
-    let room = space.saturating_sub(5);
+    let workers = data.workers.len();
+    let room = space.saturating_sub(2 * LIST_EDGES);
     let jobs = data.jobs.len() + usize::from(data.hidden.any());
-    let machine_rows = machines.min((room / 3).max(room.saturating_sub(jobs)));
+    let open = data.workers.iter().filter(|n| ui.expanded.contains(&n.worker)).count();
+    // Charts may take most of the screen, but not all of it.
+    let most = if open > 0 { room - jobs.min(room / 3) } else { (room / 3).max(room.saturating_sub(jobs)) };
+    let for_charts = most.saturating_sub(workers).checked_div(open).unwrap_or(0).clamp(3, 10);
 
     let table = |meter| {
-        let rows: Vec<_> = data.nodes.iter().map(|n| node_cells(data, n, meter)).collect();
-        table_lines(["NODE", "STATE", "CPU", "RAM", "GPU", "FREE", "JOBS", "SEEN"], &rows)
+        let rows: Vec<_> = data.workers.iter().map(|n| worker_cells(data, n, meter)).collect();
+        table_lines(["WORKER", "STATE", "CPU", "RAM", "GPU", "FREE", "JOBS", "SEEN"], &rows)
     };
     // Share what the other columns leave between the meters.
     let others = table(0).iter().map(|line| without_styles(line).chars().count()).max().unwrap_or(0);
-    let meters = if data.nodes.iter().any(|n| n.gpus_total > 0) { 3 } else { 2 };
-    let mut lines = table((columns.saturating_sub(others + 2) / meters).clamp(4, 20));
+    let meters = if data.workers.iter().any(|n| n.gpus_total > 0) { 3 } else { 2 };
+    let mut lines = table((columns.saturating_sub(others + LIST_MARGIN) / meters).clamp(4, 20));
     lines.iter_mut().skip(1).for_each(|line| *line = color_meters(line));
-    let mut out = list("MACHINES", lines, Some(selected).filter(|i| *i < machines), columns, machine_rows + 2);
-    out.push(String::new());
+    let mut lines = lines.into_iter();
+    let header = lines.next();
+    let charts = |n: &WorkerStatus| match ui.expanded.contains(&n.worker) {
+        true => panels(&worker_charts(data, n), columns.saturating_sub(LIST_MARGIN), for_charts),
+        false => Vec::new(),
+    };
+    let items: Vec<_> = lines.zip(data.workers.iter().map(charts)).collect();
+    let height = items.iter().map(|(_, charts)| 1 + charts.len()).sum::<usize>().min(most) + LIST_EDGES;
+    let selected_worker = Some(selected).filter(|i| *i < workers);
+    let mut out = list_with_details("WORKERS", header, items, selected_worker, columns, height);
     let height = space.saturating_sub(out.len());
-    out.extend(job_list(data, data.jobs.iter(), selected.checked_sub(machines), columns, height));
+    out.extend(job_list(data, ui, data.jobs.iter(), selected.checked_sub(workers), columns, height));
     out
+}
+
+/// The last column says why a job failed or what it waits for. On a narrow
+/// screen, make room for it by shortening names, then by leaving out when jobs
+/// started. The page of a job shows both.
+fn job_table(rows: &[[String; 8]], columns: usize) -> Vec<String> {
+    const ENOUGH: usize = 30;
+    let wanted = rows.iter().map(|[.., summary]| summary.width()).max().unwrap_or(0).min(ENOUGH);
+    let fits = |lines: &[String]| {
+        let start = lines.first().and_then(|header| without_styles(header).find("SUMMARY"));
+        start.is_none_or(|start| start + wanted <= columns)
+    };
+    let all = table_lines(TASK_COLUMNS, rows);
+    if fits(&all) {
+        return all;
+    }
+    let short: Vec<_> = rows
+        .iter()
+        .cloned()
+        .map(|mut row| {
+            row[1] = shorten(&row[1], 16);
+            row
+        })
+        .collect();
+    let lines = table_lines(TASK_COLUMNS, &short);
+    if fits(&lines) {
+        return lines;
+    }
+    let without_start = |[id, name, state, worker, _, elapsed, exit, summary]: [String; 8]| {
+        [id, name, state, worker, elapsed, exit, summary]
+    };
+    let rows: Vec<_> = short.into_iter().map(without_start).collect();
+    table_lines(without_start(TASK_COLUMNS.map(Into::into)).each_ref().map(String::as_str), &rows)
 }
 
 fn job_list<'a>(
     data: &Data,
+    ui: &Ui,
     jobs: impl Iterator<Item = &'a TaskRow>,
     selected: Option<usize>,
     columns: usize,
     height: usize,
 ) -> Vec<String> {
     let rows = task_cells(jobs);
-    let hidden = data.hidden.any();
-    let mut out = list("JOBS", table_lines(TASK_COLUMNS, &rows), selected, columns, height - usize::from(hidden));
-    if hidden {
-        out.push(format!("  {}", data.hidden.hint(hint("podly cluster status --all"))));
+    let mut notes = Vec::new();
+    if data.hidden.queued > 0 {
+        notes.push(format!("Loading {}…", count(data.hidden.queued as u64, "more queued job")));
+    }
+    if ui.older > data.older {
+        notes.push("Loading older jobs…".into());
+    } else if data.hidden.finished > 0 {
+        notes.push(format!("{}. ↓ on the last job loads more.", count(data.hidden.finished as u64, "older job")));
+    }
+    let height = height - usize::from(!notes.is_empty());
+    let mut out = list("JOBS", job_table(&rows, columns.saturating_sub(LIST_MARGIN)), selected, columns, height);
+    if !notes.is_empty() {
+        out.push(format!("  {}", notes.join("  ")));
     }
     out
 }
 
-fn node_cells(data: &Data, n: &NodeStatus, width: usize) -> [String; 8] {
+fn worker_cells(data: &Data, n: &WorkerStatus, width: usize) -> [String; 8] {
     let charts = data.charts(n);
     let gpus: Vec<_> = charts.iter().skip(2).filter_map(|c| c.percent).collect();
     let average = gpus.iter().sum::<u64>().checked_div(gpus.len() as u64);
@@ -209,8 +309,8 @@ fn node_cells(data: &Data, n: &NodeStatus, width: usize) -> [String; 8] {
     let seen = heartbeat_age_sec(&n.heartbeat_utc).and_then(|s| u64::try_from(s).ok());
     let note = if n.exclusive_task.is_some() { " exclusive" } else { "" };
     [
-        n.node.clone(),
-        effective_node_state(n).into(),
+        n.worker.clone(),
+        effective_worker_state(n).into(),
         now(0),
         now(1),
         if n.gpus_total > 0 { meter(average, width) } else { "-".into() },
@@ -220,8 +320,20 @@ fn node_cells(data: &Data, n: &NodeStatus, width: usize) -> [String; 8] {
     ]
 }
 
-fn node(data: &Data, name: &str, level: Option<&Level>, columns: usize, space: usize) -> Vec<String> {
-    let Some(n) = data.nodes.iter().find(|n| n.node == name) else {
+/// The charts of a worker, with the job that has each GPU.
+fn worker_charts<'a>(data: &'a Data, n: &WorkerStatus) -> Vec<Chart<'a>> {
+    let mut charts = data.charts(n);
+    for c in &mut charts {
+        let uses = |gpus: &[u32]| gpus.iter().any(|gpu| c.label == format!("GPU{gpu}"));
+        if let Some((job, _)) = n.task_usage.iter().find(|(_, usage)| uses(&usage.gpus)) {
+            c.detail = format!("{}  {job}", c.detail);
+        }
+    }
+    charts
+}
+
+fn worker(data: &Data, name: &str, ui: &Ui, level: Option<&Level>, columns: usize, space: usize) -> Vec<String> {
+    let Some(n) = data.workers.iter().find(|n| n.worker == name) else {
         return vec![format!("{name} is no longer listed")];
     };
     let seen = heartbeat_age_sec(&n.heartbeat_utc).and_then(|s| u64::try_from(s).ok()).map(format_duration);
@@ -232,31 +344,25 @@ fn node(data: &Data, name: &str, level: Option<&Level>, columns: usize, space: u
     }));
     facts.push(format!("{} GB scratch free", n.scratch_free_gb));
     if n.reclaimable_bytes > 0 {
-        facts.push(format!("{} reclaimable", crate::cluster_cmd::describe::format_bytes(n.reclaimable_bytes)));
+        facts.push(format!("{} reclaimable", describe::format_bytes(n.reclaimable_bytes)));
     }
     facts.extend((!n.tags.is_empty()).then(|| format!("tags {}", n.tags.join(","))));
     let mut out = vec![
         format!(
             "{}  {}  seen {} ago",
-            heading(&n.node),
-            state(io::stdout(), effective_node_state(n)),
+            heading(&n.worker),
+            state(io::stdout(), effective_worker_state(n)),
             seen.unwrap_or_else(|| "?".into())
         ),
         facts.join("  ·  "),
         String::new(),
     ];
-    let mut charts = data.charts(n);
-    for c in &mut charts {
-        let uses = |gpus: &[u32]| gpus.iter().any(|gpu| c.label == format!("GPU{gpu}"));
-        if let Some((job, _)) = n.task_usage.iter().find(|(_, usage)| uses(&usage.gpus)) {
-            c.detail = format!("{}  {job}", c.detail);
-        }
-    }
+    let charts = worker_charts(data, n);
     out.extend(panels(&charts, columns, space / 2));
     out.push(String::new());
     let height = space.saturating_sub(out.len());
-    let jobs = data.jobs.iter().filter(|j| j.node == n.node);
-    out.extend(job_list(data, jobs, level.map(|l| l.index), columns, height));
+    let jobs = data.jobs.iter().filter(|j| j.worker == n.worker);
+    out.extend(job_list(data, ui, jobs, level.map(|l| l.index), columns, height));
     out
 }
 
@@ -265,18 +371,18 @@ fn job(data: &Data, id: &str, ui: &Ui, level: Option<&Level>, columns: usize, sp
         return vec![heading(id), "Reading…".into()];
     };
     let row = &open.row;
-    let mut place = if row.node == "-" { String::new() } else { format!("  on {}", row.node) };
+    let mut place = if row.worker == "-" { String::new() } else { format!("  on {}", row.worker) };
     if !open.gpus.is_empty() {
         place = format!("{place}, GPU {}", join_u32(&open.gpus));
     }
     let exit = row.exit_code.map(|code| format!("  exit code {code}")).unwrap_or_default();
     let time = if row.state == "crashed" { String::new() } else { format!("  {}", format_duration(row.elapsed_sec)) };
     let mut out = vec![format!("{}  {}{place}{time}{exit}", heading(id), state(io::stdout(), &row.state))];
-    out.extend(open.notes.iter().cloned());
+    out.extend(open.notes.iter().flat_map(|note| wrap(note, columns)));
 
     if !level.is_some_and(|l| l.full) {
         // The worker reports usage for as long as the job runs.
-        let running = data.nodes.iter().filter(|n| live(n)).find_map(|n| Some((n, n.task_usage.get(id)?)));
+        let running = data.workers.iter().filter(|n| live(n)).find_map(|n| Some((n, n.task_usage.get(id)?)));
         // The output below gets at least a third of the screen.
         let upper = (space * 2 / 3).saturating_sub(out.len());
         let facts = facts(open, columns, if running.is_some() { upper / 2 } else { upper });
@@ -289,8 +395,8 @@ fn job(data: &Data, id: &str, ui: &Ui, level: Option<&Level>, columns: usize, sp
             };
             let reserved = &open.given.reserved;
             let mut charts = vec![
-                own("CPU", usage.cpu_percent, count(reserved.cpus, "CPU")),
-                own("RAM", usage.ram_percent, format!("{} GB", reserved.ram_gb)),
+                own("CPU", usage.cpu_percent(), count(reserved.cpus, "CPU")),
+                own("RAM", usage.ram_percent(), format!("{} GB", reserved.ram_gb)),
             ];
             let mine = |c: &Chart<'_>| usage.gpus.iter().any(|gpu| c.label == format!("GPU{gpu}"));
             charts.extend(data.charts(n).into_iter().filter(mine));
@@ -307,18 +413,32 @@ fn facts(open: &OpenJob, columns: usize, budget: usize) -> Vec<String> {
     const LABEL: usize = 14;
     let left = columns / 2;
     let mut settings = Vec::new();
-    for (name, value) in &open.given.settings {
-        for (i, part) in wrap(value, left.saturating_sub(LABEL + 4)).into_iter().enumerate() {
+    // Where the second half starts, always with a new item.
+    let mut half = 0;
+    // The times come first, because long settings can push the last ones out.
+    let times = describe::times(&open.row);
+    let items: Vec<_> = times.iter().chain(&open.given.settings).collect();
+    let rows = |value: &str| wrap(value, left.saturating_sub(LABEL + 4));
+    let total: usize = items.iter().map(|(_, value)| rows(value).len()).sum();
+    for (name, value) in items {
+        if settings.len() * 2 < total {
+            half = settings.len();
+        }
+        for (i, part) in rows(value).into_iter().enumerate() {
             let name = if i == 0 { *name } else { "" };
             settings.push(format!("{}{part}", paint(AnsiColor::Cyan, &format!("{name:LABEL$}"))));
+        }
+        if settings.len() * 2 <= total {
+            half = settings.len();
         }
     }
     let budget = budget.saturating_sub(2).max(1);
     let Some(outputs) = &open.outputs else {
         // Until there are files, the settings get both halves.
-        let (first, second) = settings.split_at(settings.len().div_ceil(2));
-        let second = second.iter().map(String::as_str).chain(std::iter::repeat(""));
-        let lines: Vec<_> = first.iter().zip(second).map(|(a, b)| pad(a, left - 1) + b).collect();
+        let (first, second) = settings.split_at(half);
+        let line = |lines: &[String], i: usize| lines.get(i).cloned().unwrap_or_default();
+        let height = first.len().max(second.len());
+        let lines: Vec<_> = (0..height).map(|i| pad(&line(first, i), left - 1) + &line(second, i)).collect();
         return boxed("Settings", &lines, columns, lines.len().min(budget));
     };
     let (title, files) = if outputs.tree.is_empty() {
@@ -339,7 +459,11 @@ fn pad(line: &str, width: usize) -> String {
 }
 
 fn boxed(title: &str, lines: &[String], width: usize, height: usize) -> Vec<String> {
-    let frame = |text: &str| paint(AnsiColor::BrightBlack, text);
+    framed(AnsiColor::BrightBlack, title, lines, width, height)
+}
+
+fn framed(color: AnsiColor, title: &str, lines: &[String], width: usize, height: usize) -> Vec<String> {
+    let frame = |text: &str| paint(color, text);
     let inside = width.saturating_sub(4);
     let title = fit(title, inside.saturating_sub(1));
     let rule = "─".repeat(inside.saturating_sub(title.width() + 1));
@@ -371,18 +495,12 @@ fn pane(open: &OpenJob, ui: &Ui, scroll: usize, columns: usize, height: usize) -
         _ if is_log => open.log.lines.iter().collect(),
         _ => open.given.script.iter().collect(),
     };
-    // Lines wrap, so count how many of the first ones fill the screen.
-    let mut room = height;
-    let fits = |line: &&&String| {
-        let rows = wrap(line, columns).len();
-        let fits = rows <= room;
-        room = room.saturating_sub(rows);
-        fits
-    };
-    let first = lines.iter().take_while(fits).count().max(1);
-    let top = lines.len().saturating_sub(first);
+    let top = lines.len().saturating_sub(fitting(lines.iter(), columns, height));
     ui.log_top.set(top);
     let below = scroll.min(top);
+    let shown = fitting(lines.iter().rev().skip(below), columns, height);
+    let next = fitting(lines.iter().skip(lines.len() - below), columns, height);
+    ui.log_page.set((shown, next));
 
     let mut rows = Vec::new();
     for line in lines.iter().rev().skip(below) {
@@ -406,6 +524,16 @@ fn pane(open: &OpenJob, ui: &Ui, scroll: usize, columns: usize, height: usize) -
     };
     rows.insert(0, format!("{title}  {place}"));
     rows
+}
+
+/// How many of these lines fill the screen. They wrap, so this varies.
+fn fitting<'a>(lines: impl Iterator<Item = &'a &'a String>, columns: usize, height: usize) -> usize {
+    let mut used = 0;
+    let fits = |line: &&&String| {
+        used += wrap(line, columns).len();
+        used <= height
+    };
+    lines.take_while(fits).count().max(1)
 }
 
 /// Break a line at the edge of the screen.

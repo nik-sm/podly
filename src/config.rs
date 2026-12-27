@@ -72,7 +72,7 @@ impl AppPaths {
 /// Host-only cluster worker configuration stored in `~/.config/podly/worker_config.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct NodeConfig {
+pub struct WorkerSettings {
     pub project: Option<PathBuf>,
     pub name: Option<String>,
     pub mailbox: Option<PathBuf>,
@@ -87,7 +87,7 @@ pub struct NodeConfig {
     pub offline: Option<bool>,
 }
 
-impl NodeConfig {
+impl WorkerSettings {
     pub fn load(path: &Path) -> Result<Self> {
         load_toml_file(path)
     }
@@ -123,7 +123,7 @@ impl NodeConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LocalClusterConfig {
-    pub default_node: Option<String>,
+    pub default_worker: Option<String>,
     pub default_cpus: Option<u32>,
     pub default_ram_gb: Option<u64>,
     pub default_gpus: Option<u32>,
@@ -537,7 +537,7 @@ fn mailbox_override(cli: Option<&Path>, env: &dyn HostEnv, in_container: bool) -
 /// Explicit paths and a sandbox mount take priority over saved settings.
 pub fn resolve_optional_mailbox(
     cli_mailbox: Option<&Path>,
-    saved: &NodeConfig,
+    saved: &WorkerSettings,
     env: &dyn HostEnv,
     in_container_fallback: bool,
 ) -> Option<PathBuf> {
@@ -552,7 +552,7 @@ pub fn resolve_mailbox_dir(cli_mailbox: Option<&Path>, env: &dyn HostEnv) -> Res
         return Ok(path);
     }
     let paths = AppPaths::resolve(env)?;
-    let saved = NodeConfig::load(&paths.worker_config_path)?;
+    let saved = WorkerSettings::load(&paths.worker_config_path)?;
     saved.mailbox.or_else(|| container_mailbox(true)).with_context(|| {
         format!(
             "no mailbox path configured; pass --mailbox PATH, set PODLY_MAILBOX, or configure `mailbox` in {}",
@@ -567,7 +567,7 @@ pub fn resolve_submit_defaults(cwd: &Path) -> Result<TaskSpec> {
         Some(dir) => load_toml_file(&dir.join("cluster_config.toml"))?,
         None => LocalClusterConfig::default(),
     };
-    let mut spec = TaskSpec { target_node: local.default_node, ..TaskSpec::default() };
+    let mut spec = TaskSpec { target_worker: local.default_worker, ..TaskSpec::default() };
     spec.resources.cpus = local.default_cpus.unwrap_or(spec.resources.cpus);
     spec.resources.ram_gb = local.default_ram_gb.unwrap_or(spec.resources.ram_gb);
     spec.resources.gpus = local.default_gpus.unwrap_or(spec.resources.gpus);

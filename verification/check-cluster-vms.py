@@ -64,7 +64,7 @@ def register(vm):
 
 def submit(vm):
     other = "2" if vm.node == "1" else "1"
-    return f"podly cluster submit --force --quiet --node w{other} --ram-gb 1 --disk-gb 0"
+    return f"podly cluster submit --force --quiet --worker w{other} --ram-gb 1 --disk-gb 0"
 
 
 def batch(vm):
@@ -82,11 +82,11 @@ def exercise(server, a, b):
         initialize(vm)
     a.run(user("mkdir /mnt/box"))
     print(together(clients, register))
-    a.run(user('podly cluster submit -q --force --node nobody --cmd false >task && podly cluster cancel "$(cat task)"'))
+    a.run(user('podly cluster submit -q --force --worker nobody --cmd false >task && podly cluster cancel "$(cat task)"'))
     results = together(clients, batch)
     for owner, lines in zip((b, a), results):
         tasks = json.loads("\n".join(lines))
-        assert len(tasks) == 3 and all(t["status"] == "succeeded" and t["node"] == "w" + owner.node
+        assert len(tasks) == 3 and all(t["status"] == "succeeded" and t["worker"] == "w" + owner.node
                                        for t in tasks), tasks
         assert sorted(owner.run("cat /tmp/sc/starts")) == sorted(t["task_id"] for t in tasks)
     server.run('test "$(cat /export/box/delivery/*/output/ok |grep -cx test)" = 6')
@@ -106,7 +106,7 @@ def exercise(server, a, b):
     assert len(cid) == 64 and all(c in "0123456789abcdef" for c in cid)
     a.run(user(f"podman kill {cid} && podly cluster cancel {cancel}"))
     a.run(user(f"podly cluster wait {cancel} --timeout 80 --json >result; test $? = 2 && grep canceled result"))
-    b.run(user("podly cluster submit --force --node w2 --ram-gb 1 --disk-gb 0 --wait --timeout 60 --cmd true"))
+    b.run(user("podly cluster submit --force --worker w2 --ram-gb 1 --disk-gb 0 --wait --timeout 60 --cmd true"))
     print(a.run(user(register(a))))
     b.run(user(f"podly cluster wait {crash} --timeout 80 --json >result; test $? = 2 && grep crashed result"))
     assert a.run("cat /tmp/sc/marker") == [crash]
@@ -125,7 +125,7 @@ def exercise(server, a, b):
     initialize(a, reboot=True)
     print(a.run(user(register(a)), timeout=150))
     b.run(user(f"podly cluster wait {job} --timeout 80 --json >power; test $? = 2 && grep crashed power"))
-    print(b.run(user("podly cluster submit --force --node w1 --ram-gb 1 --disk-gb 0 --wait --timeout 60 --cmd true")))
+    print(b.run(user("podly cluster submit --force --worker w1 --ram-gb 1 --disk-gb 0 --wait --timeout 60 --cmd true")))
     print("Cold restart and delivery passed")
     clients = (a, b)
     job, = b.run(user(submit(b) + " --cmd 'touch /podly-scratch/last; sleep 5; echo ok >output/ok'"))

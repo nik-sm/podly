@@ -5,12 +5,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::mailbox::{GpuUsage, LoadHistory, NodeStatus, TaskResources, TaskUsage};
+use crate::mailbox::{GpuUsage, LoadHistory, TaskResources, TaskUsage, WorkerStatus};
 
 type Gpus = BTreeMap<u32, GpuUsage>;
 
-fn percent(used: u128, budget: u128) -> Option<u64> {
-    u64::try_from((used * 100 + budget / 2).checked_div(budget)?).ok()
+/// Exact enough, and easy to read.
+fn hundredths(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
 }
 
 type Jobs = BTreeMap<String, (TaskResources, Vec<u32>)>;
@@ -28,7 +29,8 @@ type Loads = BTreeMap<String, Load>;
 #[derive(Default)]
 pub(crate) struct Sampler {
     last: Option<(Instant, Loads)>,
-    percent: BTreeMap<String, (Option<u64>, Option<u64>)>,
+    /// CPUs and GB of RAM in use.
+    used: BTreeMap<String, (Option<f64>, Option<f64>)>,
     gpus: Gpus,
     query: Option<JoinHandle<Option<String>>>,
     history: LoadHistory,
@@ -36,43 +38,43 @@ pub(crate) struct Sampler {
 }
 
 impl Sampler {
-    pub(crate) fn sample(&mut self, node: &mut NodeStatus, gpu_ids: &[u32], jobs: &Jobs) {
+    pub(crate) fn sample(&mut self, worker: &mut WorkerStatus, gpu_ids: &[u32], jobs: &Jobs) {
         // Task changes also publish a status. Skip intervals too short to measure.
         if self.last.as_ref().is_none_or(|(then, _)| then.elapsed().as_millis() >= 500) {
             let now = Instant::now();
             let loads = process_tree(jobs);
-            let budgets = jobs.iter().map(|(id, (r, _))| (id.as_str(), r.cpus, r.ram_gb));
-            self.percent.clear();
-            for (name, cpus, ram_gb) in budgets.chain([("", node.cpus_total, node.ram_gb_total)]) {
+            self.used.clear();
+            for name in jobs.keys().map(String::as_str).chain([""]) {
                 let Some(load) = loads.as_ref().and_then(|l| l.get(name)) else { continue };
-                let cpu = self.last.as_ref().and_then(|(then, before)| {
+                let cpus = self.last.as_ref().and_then(|(then, before)| {
                     let used = load.cpu_ns.checked_sub(before.get(name)?.cpu_ns)?;
-                    percent(used, now.duration_since(*then).as_nanos() * u128::from(cpus))
+                    Some(hundredths(used as f64 / now.duration_since(*then).as_nanos() as f64))
                 });
-                let ram = percent(load.bytes.into(), u128::from(ram_gb) << 30);
-                self.percent.insert(name.into(), (cpu, ram));
+                let ram_gb = hundredths(load.bytes as f64 / f64::from(1 << 30));
+                self.used.insert(name.into(), (cpus, Some(ram_gb)));
             }
             self.last = loads.map(|loads| (now, loads));
             if !gpu_ids.is_empty() {
                 self.query_gpus();
             }
         }
-        let percent = |name: &str| self.percent.get(name).copied().unwrap_or_default();
-        (node.cpu_percent, node.ram_percent) = percent("");
-        let usage = |(id, (_, gpus)): (&String, &(_, Vec<u32>))| {
-            let (cpu_percent, ram_percent) = percent(id);
-            (id.clone(), TaskUsage { cpu_percent, ram_percent, gpus: gpus.clone() })
+        let used = |name: &str| self.used.get(name).copied().unwrap_or_default();
+        (worker.cpus_used, worker.ram_gb_used) = used("");
+        let usage = |(id, (reserved, gpus)): (&String, &(TaskResources, Vec<u32>))| {
+            let (cpus_used, ram_gb_used) = used(id);
+            let (cpus_reserved, ram_gb_reserved) = (reserved.cpus, reserved.ram_gb);
+            (id.clone(), TaskUsage { cpus_used, cpus_reserved, ram_gb_used, ram_gb_reserved, gpus: gpus.clone() })
         };
-        node.task_usage = jobs.iter().map(usage).collect();
-        node.gpu_usage = gpu_ids.iter().map(|id| (*id, self.gpus.get(id).cloned().unwrap_or_default())).collect();
-        self.record(node);
+        worker.task_usage = jobs.iter().map(usage).collect();
+        worker.gpu_usage = gpu_ids.iter().map(|id| (*id, self.gpus.get(id).cloned().unwrap_or_default())).collect();
+        self.record(worker);
     }
 
     pub(crate) fn history(&self) -> &LoadHistory {
         &self.history
     }
 
-    fn record(&mut self, node: &NodeStatus) {
+    fn record(&mut self, worker: &WorkerStatus) {
         let now = Instant::now();
         let (first, last) = self.recorded.unwrap_or((now, now));
         // Extra heartbeats after a job starts or ends would distort the time axis.
@@ -83,11 +85,11 @@ impl Sampler {
         let average = (now - first).as_millis() / u128::from(self.history.count.max(1));
         self.history.interval_ms = u64::try_from(average).unwrap_or(u64::MAX);
         self.history.count += 1;
-        let jobs = node.task_usage.iter().flat_map(|(id, usage)| {
-            [(format!("{id}/CPU"), usage.cpu_percent), (format!("{id}/RAM"), usage.ram_percent)]
+        let jobs = worker.task_usage.iter().flat_map(|(id, usage)| {
+            [(format!("{id}/CPU"), usage.cpu_percent()), (format!("{id}/RAM"), usage.ram_percent())]
         });
-        let gpus = node.gpu_usage.iter().map(|(id, usage)| (format!("GPU{id}"), usage.sm_percent));
-        let own = [("CPU".into(), node.cpu_percent), ("RAM".into(), node.ram_percent)];
+        let gpus = worker.gpu_usage.iter().map(|(id, usage)| (format!("GPU{id}"), usage.sm_percent));
+        let own = [("CPU".into(), worker.cpu_percent()), ("RAM".into(), worker.ram_percent())];
         // Series of finished jobs end here.
         let mut before = std::mem::take(&mut self.history.series);
         for (name, percent) in own.into_iter().chain(gpus).chain(jobs) {
@@ -194,25 +196,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn percentages_use_the_worker_budget() {
-        // Four CPU-seconds consumed over two seconds on a four-CPU worker.
-        assert_eq!(percent(4_000_000_000, 2_000_000_000 * 4), Some(50));
-        assert_eq!(percent(5, 4), Some(125));
-        assert_eq!(percent(1, 0), None);
+    fn percentages_compare_use_with_the_budget() {
+        let worker = WorkerStatus { cpus_used: Some(2.0), cpus_total: 4, ram_gb_used: Some(1.0), ..Default::default() };
+        assert_eq!((worker.cpu_percent(), worker.ram_percent()), (Some(50), None));
+        let job = TaskUsage { cpus_used: Some(3.8), cpus_reserved: 2, ..Default::default() };
+        assert_eq!((job.cpu_percent(), job.ram_percent()), (Some(190), None));
+        assert_eq!(hundredths(3.8449), 3.84);
     }
 
     #[test]
     fn history_is_short_and_ends_with_its_job() {
         let mut sampler = Sampler::default();
-        let mut node = NodeStatus { cpu_percent: Some(57), ..NodeStatus::default() };
-        node.task_usage.insert("a".into(), TaskUsage { cpu_percent: Some(250), ..TaskUsage::default() });
+        let mut worker = WorkerStatus { cpus_used: Some(5.7), cpus_total: 10, ..WorkerStatus::default() };
+        worker
+            .task_usage
+            .insert("a".into(), TaskUsage { cpus_used: Some(2.5), cpus_reserved: 1, ..TaskUsage::default() });
         for i in 0..LoadHistory::LENGTH + 50 {
             if i == 340 {
-                node.task_usage.clear();
+                worker.task_usage.clear();
             }
             sampler.recorded =
                 sampler.recorded.and_then(|(first, last)| Some((first, last.checked_sub(Duration::from_secs(2))?)));
-            sampler.record(&node);
+            sampler.record(&worker);
             let job = sampler.history().series.get("a/CPU");
             assert_eq!(job.is_some_and(|s| s.ends_with('b') && s.len() == (i + 1).min(LoadHistory::LENGTH)), i < 340);
         }
@@ -221,7 +226,7 @@ mod tests {
         assert!(cpu.chars().all(|c| LoadHistory::decode(c) == Some(56)));
         assert_eq!(LoadHistory::decode(LoadHistory::encode(None)), None);
         // Too soon after the last one.
-        sampler.record(&node);
+        sampler.record(&worker);
         assert_eq!(sampler.history().count, 350);
     }
 

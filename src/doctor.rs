@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::{
     cli::App,
-    config::NodeConfig,
+    config::WorkerSettings,
     mailbox::Mailbox,
     output::{heading, hint, ink},
     runner::{GpuInfo, username},
@@ -152,7 +152,7 @@ impl DoctorReport {
     }
 }
 
-pub fn run_doctor(app: App<'_>, opts: &NodeConfig, gpus: &GpuSelection, podman_opts: &[String]) -> DoctorReport {
+pub fn run_doctor(app: App<'_>, opts: &WorkerSettings, gpus: &GpuSelection, podman_opts: &[String]) -> DoctorReport {
     let App { runner, env, paths, .. } = app;
     let (mut issues, mut warnings) = (Vec::new(), Vec::new());
     if let Err(err) = runner.checked(&["info"], "check rootless Podman with `podman info`") {

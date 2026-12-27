@@ -10,7 +10,7 @@ on:
       - verification/*/*.sh
       - verification/*/*.tla
       - tests/runtime/trace.jsonl
-      - tests/scheduler/trace.jsonl
+      - tests/scheduler/*.jsonl
   pull_request:
     paths:
       - .github/workflows/models.yml
@@ -18,7 +18,7 @@ on:
       - verification/*/*.sh
       - verification/*/*.tla
       - tests/runtime/trace.jsonl
-      - tests/scheduler/trace.jsonl
+      - tests/scheduler/*.jsonl
   workflow_call:
 
 permissions:

@@ -1,6 +1,7 @@
 //! A worker must not interpret a stale directory listing as an empty input set.
 //! Derive the manifest from the submitter's source tree, before publishing anything.
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::{Read, Write},
     os::{
@@ -15,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use super::{read_json, validate_rel_path};
+use super::{
+    read_json, validate_rel_path,
+    worktree::{self, Worktree},
+};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +28,30 @@ struct Manifest {
     spec: Payload,
     // Relative names in parent-first order. Null denotes a directory, including an empty one.
     inputs: Vec<(String, Option<Payload>)>,
+    worktree: Option<Packed>,
+}
+
+/// The files of a worktree, and the archive that holds them.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Packed {
+    files: usize,
+    bytes: u64,
+    archive: Payload,
+}
+
+/// What a job gets besides its script and settings.
+#[derive(Default)]
+pub(crate) struct Sources {
+    /// Paths with their names under input/.
+    pub inputs: Vec<(PathBuf, PathBuf)>,
+    pub worktree: Option<WorktreeSource>,
+}
+
+pub(crate) enum WorktreeSource {
+    Folder(Worktree),
+    /// The files of an earlier submission.
+    Bundle(PathBuf),
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -45,7 +73,7 @@ impl Payload {
         buffer: &mut [u8],
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Self> {
-        let mut input = File::open(path)?;
+        let mut input = open(path)?;
         let meta = input.metadata()?;
         ensure!(meta.is_file(), "expected a file at {}", path.display());
         let mut digest = Sha256::new();
@@ -67,6 +95,10 @@ impl Payload {
     }
 }
 
+fn open(path: &Path) -> Result<File> {
+    File::open(path).with_context(|| format!("cannot read {}", path.display()))
+}
+
 #[allow(unsafe_code)]
 fn close_writer(file: File) -> Result<()> {
     file.sync_all()?;
@@ -85,6 +117,48 @@ pub(crate) fn seal_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     close_writer(file)?;
     ensure!(fs::read(path)? == bytes, "cannot verify closed file {}", path.display());
     Ok(())
+}
+
+/// Counts and hashes what passes through.
+struct Hashing {
+    file: File,
+    digest: Sha256,
+    bytes: u64,
+}
+
+impl Write for Hashing {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let n = self.file.write(data)?;
+        self.digest.update(data.get(..n).unwrap_or_default());
+        self.bytes += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn seal_worktree(source: &WorktreeSource, bundle: &Path, buffer: &mut [u8]) -> Result<Packed> {
+    let path = bundle.join(worktree::ARCHIVE);
+    match source {
+        WorktreeSource::Folder(tree) => {
+            let mut out = Hashing { file: File::create_new(&path)?, digest: Sha256::new(), bytes: 0 };
+            tree.pack(&mut out)?;
+            close_writer(out.file)?;
+            let archive = Payload { bytes: out.bytes, sha256: format!("{:x}", out.digest.finalize()) };
+            let closed = Payload::transfer(&path, std::io::sink(), buffer, &mut || Ok(()))?;
+            ensure!(closed == archive, "cannot verify closed file {}", path.display());
+            Ok(Packed { files: tree.files(), bytes: tree.bytes(), archive })
+        }
+        WorktreeSource::Bundle(old) => {
+            let manifest: Manifest = read_json(&old.join("inputs.json"))?;
+            let packed = manifest.worktree.context("the earlier job has no worktree")?;
+            let copied = seal_copy(&old.join(worktree::ARCHIVE), &path, buffer, &mut || Ok(()))?;
+            ensure!(copied == packed.archive, "the worktree of the earlier job has changed");
+            Ok(packed)
+        }
+    }
 }
 
 /// Copy a stable source, then compare it to the bytes at the closed path.
@@ -173,66 +247,157 @@ pub(crate) fn stage_data(
     Ok(())
 }
 
-pub(super) fn pack(
-    mailbox: &Path,
-    bundle: &Path,
-    inputs: &[(PathBuf, PathBuf)],
-    script: &[u8],
-    spec: &[u8],
-) -> Result<()> {
+/// Everything to copy for one input, with its name under input/.
+fn input_entries<'a>(
+    mailbox: &'a Path,
+    bundle: Option<&'a Path>,
+    src: &'a Path,
+    name: &'a Path,
+) -> impl Iterator<Item = Result<(walkdir::DirEntry, String, fs::Metadata)>> + 'a {
+    // Another submission's files are complete and never change.
+    let resubmitted = src.starts_with(mailbox.join("bundles"));
+    let excluded = if resubmitted { bundle.unwrap_or(Path::new("")) } else { mailbox };
+    source_entries(src, excluded, None).map(move |item| {
+        let item = item?;
+        let path = if item.depth() == 0 { name.to_owned() } else { name.join(item.path().strip_prefix(src)?) };
+        let rel = path.to_str().context("input filenames must be UTF-8")?;
+        validate_rel_path(rel)?;
+        ensure!(!rel.contains("//") && !rel.ends_with('/'), "ambiguous input path");
+        let meta = item.metadata()?;
+        ensure!(meta.is_dir() || meta.is_file(), "unsupported input type: {}", item.path().display());
+        Ok((item, rel.to_owned(), meta))
+    })
+}
+
+pub(super) fn pack(mailbox: &Path, bundle: &Path, sources: &Sources, script: &[u8], spec: &[u8]) -> Result<()> {
     let mut buffer = vec![0; 128 * 1024];
-    let mut manifest =
-        Manifest { script: Payload::from_bytes(script), spec: Payload::from_bytes(spec), inputs: Vec::new() };
+    let packed = sources.worktree.as_ref().map(|tree| seal_worktree(tree, bundle, &mut buffer)).transpose()?;
+    let mut manifest = Manifest {
+        script: Payload::from_bytes(script),
+        spec: Payload::from_bytes(spec),
+        inputs: Vec::new(),
+        worktree: packed,
+    };
     let staging = bundle.metadata()?;
     let root = bundle.join("input");
     fs::create_dir(&root)?;
-    for (src, name) in inputs {
-        // Another submission's files are complete and never change.
-        let excluded = if src.starts_with(mailbox.join("bundles")) { bundle } else { mailbox };
-        for item in source_entries(src, excluded, None) {
-            let item = item?;
-            let path = if item.depth() == 0 { name.clone() } else { name.join(item.path().strip_prefix(src)?) };
-            let rel = path.to_str().context("input filenames must be UTF-8")?;
-            validate_rel_path(rel)?;
-            ensure!(!rel.contains("//") && !rel.ends_with('/'), "ambiguous input path");
-            let meta = item.metadata()?;
-            ensure!(meta.is_dir() || meta.is_file(), "unsupported input type: {}", item.path().display());
+    for (src, name) in &sources.inputs {
+        for item in input_entries(mailbox, Some(bundle), src, name) {
+            let (item, rel, meta) = item?;
             ensure!(
                 (meta.dev(), meta.ino()) != (staging.dev(), staging.ino()),
                 "input includes its own mailbox submission"
             );
-            let dst = root.join(rel);
+            let dst = root.join(&rel);
             let payload = if meta.is_dir() {
                 fs::create_dir(&dst)?;
                 None
             } else {
                 Some(seal_copy(item.path(), &dst, &mut buffer, &mut || Ok(()))?)
             };
-            manifest.inputs.push((rel.to_owned(), payload));
+            manifest.inputs.push((rel, payload));
         }
     }
     seal_bytes(&bundle.join("inputs.json"), &serde_json::to_vec(&manifest)?)
 }
 
-/// Source paths with their names under input/.
-type Inputs = Vec<(PathBuf, PathBuf)>;
+/// Names and sizes of everything under input/, where folders have no size, and
+/// the worktree.
+pub(crate) type Listing = (Vec<(String, Option<u64>)>, Option<Contents>);
 
-/// Names and sizes of everything under input/. Folders have no size.
-pub(crate) fn listing(bundle: &Path) -> Result<Vec<(String, Option<u64>)>> {
+pub(crate) fn listing(bundle: &Path) -> Result<Listing> {
     let manifest: Manifest = read_json(&bundle.join("inputs.json"))?;
-    Ok(manifest.inputs.into_iter().map(|(name, payload)| (name, payload.map(|p| p.bytes))).collect())
+    let names = manifest.inputs.into_iter().map(|(name, payload)| (name, payload.map(|p| p.bytes)));
+    Ok((names.collect(), manifest.worktree.map(Contents::of)))
 }
 
-/// The script and inputs of an earlier submission, to submit them again.
-pub(crate) fn again(bundle: &Path) -> Result<(Vec<u8>, Inputs)> {
-    let manifest: Manifest = read_json(&bundle.join("inputs.json")).context("read input manifest")?;
-    let mut inputs = Vec::new();
-    for (rel, _) in manifest.inputs.iter().filter(|(rel, _)| !rel.contains('/')) {
-        let path = bundle.join("input").join(rel);
-        ensure!(path.exists(), "its inputs were deleted by cleanup. Submit it with `podly cluster submit`");
-        inputs.push((path, rel.into()));
+#[derive(Serialize)]
+pub(crate) struct Contents {
+    pub files: usize,
+    pub bytes: u64,
+    /// Differs whenever a name or a file's contents differ. Left out before
+    /// submission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    /// Other repositories in a worktree. Known only before submission.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+}
+
+impl Contents {
+    fn of(packed: Packed) -> Self {
+        Self { files: packed.files, bytes: packed.bytes, sha256: Some(packed.archive.sha256), skipped: Vec::new() }
     }
-    Ok((fs::read(bundle.join("run.sh"))?, inputs))
+
+    pub(crate) fn unsent(tree: &Worktree) -> Self {
+        Self { files: tree.files(), bytes: tree.bytes(), sha256: None, skipped: tree.skipped() }
+    }
+}
+
+/// One file or folder given with --input. A file has the digest of its contents.
+#[derive(Serialize)]
+pub(crate) struct Input {
+    name: String,
+    #[serde(flatten)]
+    contents: Contents,
+}
+
+/// The inputs of a submitted job, and its worktree.
+pub(crate) fn submitted(bundle: &Path) -> Result<(Vec<Input>, Option<Contents>)> {
+    let manifest: Manifest = read_json(&bundle.join("inputs.json"))?;
+    // Each input is followed by what it contains.
+    let of_one_input = |_: &(String, Option<Payload>), next: &(String, Option<Payload>)| next.0.contains('/');
+    let describe = |entries: &[(String, Option<Payload>)]| {
+        let (name, payload) = entries.first().context("empty input")?;
+        let files = entries.iter().filter_map(|(_, payload)| payload.as_ref());
+        let digest = match payload {
+            Some(file) => file.sha256.clone(),
+            None => format!("{:x}", Sha256::digest(serde_json::to_vec(entries)?)),
+        };
+        let (files, bytes) = (files.clone().count(), files.map(|p| p.bytes).sum());
+        Ok(Input { name: name.clone(), contents: Contents { files, bytes, sha256: Some(digest), skipped: Vec::new() } })
+    };
+    let inputs = manifest.inputs.chunk_by(of_one_input).map(describe).collect::<Result<_>>()?;
+    Ok((inputs, manifest.worktree.map(Contents::of)))
+}
+
+/// The inputs of a job that is not submitted yet, after the same checks.
+pub(crate) fn preview(mailbox: &Path, inputs: &[(PathBuf, PathBuf)]) -> Result<Vec<Input>> {
+    let describe = |(src, name): &(PathBuf, PathBuf)| {
+        let mut contents = Contents { files: 0, bytes: 0, sha256: None, skipped: Vec::new() };
+        for item in input_entries(mailbox, None, src, name) {
+            let (item, _, meta) = item?;
+            if meta.is_file() {
+                open(item.path())?;
+                contents.files += 1;
+                contents.bytes += meta.len();
+            }
+        }
+        Ok(Input { name: name.display().to_string(), contents })
+    };
+    inputs.iter().map(describe).collect()
+}
+
+/// The script and files of an earlier submission, to submit them again. Files
+/// that will be replaced anyway may be gone.
+pub(crate) fn again(bundle: &Path, replaced: &BTreeSet<PathBuf>, worktree: bool) -> Result<(Vec<u8>, Sources)> {
+    let manifest: Manifest = read_json(&bundle.join("inputs.json")).context("read input manifest")?;
+    let kept = |path: PathBuf| {
+        ensure!(
+            path.exists(),
+            "the input files were deleted by cleanup. Send the files again with --input and --worktree"
+        );
+        Ok(path)
+    };
+    let mut sources = Sources::default();
+    for (rel, _) in manifest.inputs.iter().filter(|(rel, _)| !rel.contains('/') && !replaced.contains(Path::new(rel))) {
+        sources.inputs.push((kept(bundle.join("input").join(rel))?, rel.into()));
+    }
+    if manifest.worktree.is_some() && !worktree {
+        kept(bundle.join(worktree::ARCHIVE))?;
+        sources.worktree = Some(WorktreeSource::Bundle(bundle.into()));
+    }
+    Ok((fs::read(bundle.join("run.sh"))?, sources))
 }
 
 pub(crate) fn stage(bundle: &Path, work: &Path, check: &mut impl FnMut() -> Result<()>) -> Result<()> {
@@ -266,6 +431,12 @@ pub(crate) fn stage(bundle: &Path, work: &Path, check: &mut impl FnMut() -> Resu
         validate_rel_path(&rel)?;
         ensure!(!rel.contains("//") && !rel.ends_with('/'), "ambiguous input path");
         copy(&Path::new("input").join(rel), payload)?;
+    }
+    if let Some(packed) = manifest.worktree {
+        copy(Path::new(worktree::ARCHIVE), Some(packed.archive))?;
+        let archive = work.join(worktree::ARCHIVE);
+        worktree::unpack(&archive, &work.join("worktree"), check)?;
+        fs::remove_file(archive)?;
     }
     Ok(())
 }

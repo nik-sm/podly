@@ -15,7 +15,7 @@ There is no server. Each client and worker reads the schedule and adds one recor
 | Request | Sent by | Effect |
 |---|---|---|
 | `Register` | Worker | Assigns the worker name, if the previous holder is retired |
-| `Submit` | Client | Creates the job with a random token, its requirements and the checksums of its inputs |
+| `Submit` | Client | Creates the job with a random token, its requirements, the checksums of its inputs and the IDs of its upstream jobs. The new job can replace an older job |
 | `Claim` | Worker | Assigns the job to the worker and reserves CPUs, RAM, scratch and GPUs |
 | `Authorize` | Same worker | Permits the worker to start the script, once |
 | `Publish` | Same worker | Records the result and the list of valid files. Releases the reservation |
@@ -26,6 +26,10 @@ There is no server. Each client and worker reads the schedule and adds one recor
 The rules are in [scheduler/mod.rs](../src/scheduler/mod.rs) and [placement.rs](../src/scheduler/placement.rs). They are pure functions of the state, without clocks or side effects. [mailbox.rs](../src/mailbox.rs) uses heartbeats to choose which job a worker tries to claim. This affects only the order, not correctness.
 
 **Claim and Authorize are separate** because copying inputs can take a long time. A job canceled during the copy must not start.
+
+**Dependencies.** A downstream job stores the IDs of its upstream jobs. Podly records nothing for the upstream jobs. Every client has the schedule in memory and derives the rest: which jobs are downstream of a job, which outputs are still needed, and whether a job is `waiting` or `blocked`.
+
+**Resubmission.** The `Submit` decision that creates the new job also replaces the old job. From then on, the ID of the old job in `after` refers to the new job. `Submit` can replace only a job that has not started or did not succeed. Of a job and all its replacements, at most one can therefore succeed, and success is final. `Submit` accepts only existing jobs as upstream jobs, so dependencies alone cannot form a loop. Resubmission could create a loop, so the rules check for loops and refuse them. The [Depends model](../verification/scheduler/Depends.tla) checks this design.
 
 **Late requests are safe.** A claim prepared before the worker was retired is based on an old revision, so the database rejects it. If the claim was recorded first, the retirement includes it.
 

@@ -22,7 +22,7 @@ use crate::{
     assets::materialize,
     cli::App,
     config::{
-        ALLOWED_PODMAN_PREFIXES, AppPaths, BASE_IMAGE, NodeConfig, PROXY_IMAGE, ResolvedSettings, VolumeEntry,
+        ALLOWED_PODMAN_PREFIXES, AppPaths, BASE_IMAGE, PROXY_IMAGE, ResolvedSettings, VolumeEntry, WorkerSettings,
         WorkspaceLocation, allowlist_squid_text, hostports_squid_text, init_project, resolve_optional_mailbox,
         resolve_settings, save_allowlist,
     },
@@ -537,7 +537,7 @@ pub(crate) enum SessionOwner<'a> {
 impl SessionOwner<'_> {
     fn label(self) -> Option<String> {
         match self {
-            Self::Worker(node) => Some(format!("worker:{node}")),
+            Self::Worker(worker) => Some(format!("worker:{worker}")),
             Self::Sandbox(ws) => ws.map(|path| {
                 let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
                 format!("sandbox:{digest:x}")
@@ -770,7 +770,7 @@ pub(crate) fn build_session_run_args<'a>(
         runner,
         names,
         owner: match kind {
-            SessionKind::Worker(node) => SessionOwner::Worker(node),
+            SessionKind::Worker(worker) => SessionOwner::Worker(worker),
             _ => SessionOwner::Sandbox(Some(&loc.ws)),
         },
         persistent: false,
@@ -840,7 +840,7 @@ pub(crate) fn build_session_run_args<'a>(
         args.vol(src, dst, mode);
     }
     args.extend_str(settings.all_opts.iter().cloned());
-    if !worker && settings.env_file.is_file() {
+    if settings.env_file.is_file() {
         args.kv("--env-file", settings.env_file.display());
     }
     for e in envs {
@@ -959,17 +959,17 @@ fn write_saved_options(session_dir: &Path, mut normalized: SavedOptions) -> Resu
     atomic_write_json(&session_dir.join("options.json"), &normalized)
 }
 
-fn requested_cluster(app: App<'_>, requested: bool) -> Result<Option<NodeConfig>> {
+fn requested_cluster(app: App<'_>, requested: bool) -> Result<Option<WorkerSettings>> {
     if !requested {
         return Ok(None);
     }
     ensure!(app.env.os_name() == "linux", "--cluster needs a Linux host. Run podly there, for example over SSH");
-    let cfg = resolve_cluster_config(app, NodeConfig::load(&app.paths.worker_config_path)?)?;
+    let cfg = resolve_cluster_config(app, WorkerSettings::load(&app.paths.worker_config_path)?)?;
     cfg.check_mounts()?;
     Ok(Some(cfg))
 }
 
-fn resolve_cluster_config(app: App<'_>, mut cfg: NodeConfig) -> Result<NodeConfig> {
+fn resolve_cluster_config(app: App<'_>, mut cfg: WorkerSettings) -> Result<WorkerSettings> {
     cfg.mailbox = resolve_optional_mailbox(None, &cfg, app.env, false);
     cfg.resolve_storage(app.cwd)?;
     // Podman may report the original source spelling even after a symlink
@@ -984,8 +984,8 @@ fn resolve_cluster_config(app: App<'_>, mut cfg: NodeConfig) -> Result<NodeConfi
 
 fn cluster_extra_binds(app: App<'_>, cluster: bool) -> Result<Vec<Bind>> {
     let paths = app.paths;
-    let Some(node_cfg) = requested_cluster(app, cluster)? else { return Ok(Vec::new()) };
-    let mb = node_cfg.mailbox.with_context(|| {
+    let Some(worker_cfg) = requested_cluster(app, cluster)? else { return Ok(Vec::new()) };
+    let mb = worker_cfg.mailbox.with_context(|| {
         format!(
             "cluster mount requested, but no mailbox configured; set PODLY_MAILBOX or configure `mailbox` in {}",
             paths.worker_config_path.display()
@@ -993,7 +993,7 @@ fn cluster_extra_binds(app: App<'_>, cluster: bool) -> Result<Vec<Bind>> {
     })?;
     let exe = std::env::current_exe().context("cannot locate podly for --cluster")?;
     let mut binds = vec![(mb, "/mailbox", "rw"), (exe, "/usr/local/bin/podly", "ro")];
-    if let Some(sd) = node_cfg.shared_data {
+    if let Some(sd) = worker_cfg.shared_data {
         binds.push((sd, "/shared-data", "ro"));
     }
     Ok(binds)
@@ -1483,7 +1483,7 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
         "allowlist"
     };
 
-    let worker_cfg = resolve_cluster_config(app, NodeConfig::load(&paths.worker_config_path)?)?;
+    let worker_cfg = resolve_cluster_config(app, WorkerSettings::load(&paths.worker_config_path)?)?;
     let project_cluster_cfg = loc.local_dir.as_ref().map(|d| d.join("cluster_config.toml")).filter(|p| p.is_file());
     let codex_config = paths.codex_dir.join("config.toml");
     let claude_config = paths.claude_dir.join("settings.json");

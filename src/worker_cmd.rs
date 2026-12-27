@@ -16,7 +16,7 @@ pub use stop::{StopArgs, stop_worker};
 
 use crate::{
     cli::App,
-    config::{NodeConfig, WorkspaceLocation, resolve_optional_mailbox, resolve_settings, slug},
+    config::{WorkerSettings, WorkspaceLocation, resolve_optional_mailbox, resolve_settings, slug},
     doctor::{GpuSelection, run_doctor},
     mailbox::{atomic_write_json, join_u32, read_json},
     output::{notice, print_json},
@@ -45,7 +45,7 @@ pub struct WorkerPathGpuArgs {
 }
 
 #[derive(Debug, Clone, Default, Args)]
-pub struct WorkerNodeArgs {
+pub struct WorkerArgs {
     /// Worker name (default: short hostname)
     #[arg(long, value_name = "NAME", help_heading = "Container & Config")]
     pub name: Option<String>,
@@ -68,7 +68,7 @@ pub struct WorkerNodeArgs {
 #[derive(Debug, Clone, Default, Args)]
 pub struct RegisterArgs {
     #[command(flatten)]
-    pub node: WorkerNodeArgs,
+    pub worker: WorkerArgs,
     /// Run worker container with --network none
     #[arg(long, help_heading = "Container & Config")]
     pub offline: bool,
@@ -83,28 +83,36 @@ pub struct RegisterArgs {
     pub trust: bool,
 }
 
-fn resolve_node_name(arg: Option<&str>, saved: &NodeConfig, env: &dyn HostEnv) -> String {
+fn resolve_worker_name(arg: Option<&str>, saved: &WorkerSettings, env: &dyn HostEnv) -> String {
     arg.map(ToOwned::to_owned).or_else(|| saved.name.clone()).unwrap_or_else(|| env.hostname())
 }
 
-fn make_session_names(state: &Path, node: &str) -> SessionNames {
+fn make_session_names(state: &Path, worker: &str) -> SessionNames {
     use sha2::{Digest, Sha256};
-    let mut id = slug(node);
-    if id != node || id.len() > 128 {
+    let mut id = slug(worker);
+    if id != worker || id.len() > 128 {
         id.truncate(128);
-        id.push_str(&format!(".{:x}", Sha256::digest(node.as_bytes())));
+        id.push_str(&format!(".{:x}", Sha256::digest(worker.as_bytes())));
     }
     SessionNames::new(state, &format!("worker.{id}"))
 }
 
 /// Without a name, take the only worker on this machine, whatever it is called.
-fn worker_session_names(app: App<'_>, name_arg: Option<&str>) -> Result<(String, NodeConfig, SessionNames)> {
+fn worker_session_names(app: App<'_>, name_arg: Option<&str>) -> Result<(String, WorkerSettings, SessionNames)> {
     let App { env, paths, runner, .. } = app;
-    let saved = NodeConfig::load(&paths.worker_config_path)?;
-    let mut name = resolve_node_name(name_arg, &saved, env);
+    let saved = WorkerSettings::load(&paths.worker_config_path)?;
+    let mut name = resolve_worker_name(name_arg, &saved, env);
     if name_arg.is_none() {
         let found = runner.checked(
-            &["ps", "--all", "--filter", "label=podly.kind=worker", "--format", r#"{{index .Labels "podly.node"}}"#],
+            // Podly 0.3 used the other label.
+            &[
+                "ps",
+                "--all",
+                "--filter",
+                "label=podly.kind=worker",
+                "--format",
+                r#"{{index .Labels "podly.worker"}}{{index .Labels "podly.node"}}"#,
+            ],
             "cannot list the workers on this machine",
         )?;
         let mut here = found.nonempty_lines();
@@ -126,8 +134,8 @@ fn worker_session_names(app: App<'_>, name_arg: Option<&str>) -> Result<(String,
 }
 
 impl WorkerPathGpuArgs {
-    fn resolve(self, app: App<'_>, in_container: bool) -> Result<NodeConfig> {
-        let mut cfg = NodeConfig::load(&app.paths.worker_config_path)?;
+    fn resolve(self, app: App<'_>, in_container: bool) -> Result<WorkerSettings> {
+        let mut cfg = WorkerSettings::load(&app.paths.worker_config_path)?;
         // The project of this folder comes before the saved one, which serves a start after a reboot.
         let here = WorkspaceLocation::locate(app.cwd);
         cfg.project = self.project.or_else(|| here.local_dir.is_some().then_some(here.ws)).or(cfg.project);
@@ -145,21 +153,21 @@ impl WorkerPathGpuArgs {
 
 pub(crate) fn resolve_worker_config(
     app: App<'_>,
-    n: WorkerNodeArgs,
+    n: WorkerArgs,
     gpu_model_override: Option<String>,
     in_container_fallback: bool,
-) -> Result<(WorkerConfig, NodeConfig, GpuSelection)> {
+) -> Result<(WorkerConfig, WorkerSettings, GpuSelection)> {
     let env = app.env;
     let cfg_file = &app.paths.worker_config_path;
     let mut saved = n.common.resolve(app, in_container_fallback)?;
-    let name = resolve_node_name(n.name.as_deref(), &saved, env);
+    let name = resolve_worker_name(n.name.as_deref(), &saved, env);
     let mailbox = saved
         .mailbox
         .clone()
         .with_context(|| format!("missing --mailbox PATH (or set `mailbox` in {})", cfg_file.display()))?;
     let scratch = saved.scratch.clone().with_context(|| {
         format!(
-            "missing --scratch PATH (fast node-local directory for job workdirs, e.g. /scratch/podly-scratch or ~/podly-scratch; or set `scratch` in {})",
+            "missing --scratch PATH (fast local directory for job workdirs, e.g. /scratch/podly-scratch or ~/podly-scratch; or set `scratch` in {})",
             cfg_file.display()
         )
     })?;
@@ -208,7 +216,7 @@ pub(crate) fn resolve_worker_config(
         }
     }
     // Keep user tags and GPU selection in the file, detected capabilities in the runtime config.
-    saved.name = Some(cfg.node.clone());
+    saved.name = Some(cfg.name.clone());
     saved.scratch_gb = cfg.scratch_gb;
     saved.cpus = Some(cfg.cpus);
     saved.ram_gb = Some(cfg.ram_gb);
@@ -230,7 +238,7 @@ fn default_budgets_leave_room_for_the_system() {
     }
 }
 
-fn worker_location(cwd: &Path, saved: &mut NodeConfig) -> Result<WorkspaceLocation> {
+fn worker_location(cwd: &Path, saved: &mut WorkerSettings) -> Result<WorkspaceLocation> {
     let Some(project) = &mut saved.project else { return Ok(WorkspaceLocation::locate(cwd)) };
     let root = cwd.join(&*project);
     ensure!(root.join(".podly").is_dir(), "expected a .podly directory in {}", root.display());
@@ -260,7 +268,7 @@ fn append_worker_run_cmd(args: &mut ArgList, image: &str, wcfg: &WorkerConfig) {
     args.kv("--tmpfs", "/run/user/1000:rw,mode=0700,U")
         .env("XDG_RUNTIME_DIR=/run/user/1000")
         .extend_str(["-d", image, "/usr/local/bin/podly", "worker", "run"])
-        .push(format!("--name={}", wcfg.node))
+        .push(format!("--name={}", wcfg.name))
         .kv("--mailbox", "/mailbox")
         .kv("--scratch", "/podly-scratch")
         .kv("--cpus", wcfg.cpus)
@@ -284,13 +292,13 @@ fn append_worker_run_cmd(args: &mut ArgList, image: &str, wcfg: &WorkerConfig) {
     }
 }
 
-fn save_config(save: bool, saved: &mut NodeConfig, offline: bool, cfg_file: &Path, node: &str) -> Result<()> {
+fn save_config(save: bool, saved: &mut WorkerSettings, offline: bool, cfg_file: &Path, worker: &str) -> Result<()> {
     if save {
         saved.offline = Some(offline);
         saved.gpus.get_or_insert_with(|| "none".into());
         saved
             .save(cfg_file)
-            .with_context(|| format!("worker `{node}` is running, but could not save {}", cfg_file.display()))?;
+            .with_context(|| format!("worker `{worker}` is running, but could not save {}", cfg_file.display()))?;
         notice(format_args!("saved worker config to {}", cfg_file.display()));
     }
     Ok(())
@@ -299,8 +307,14 @@ fn save_config(save: bool, saved: &mut NodeConfig, offline: bool, cfg_file: &Pat
 /// The worker container, running or not. Never one of somebody else.
 fn inspect_worker(runner: &dyn Podman, names: &SessionNames, name: &str) -> Result<Option<Container>> {
     let Some(c) = Container::inspect(runner, &names.agent)? else { return Ok(None) };
+    if c.label("podly.node").is_some_and(|n| n == name) {
+        bail!(
+            "worker `{name}` was started by podly 0.3, which this version cannot manage. Its running jobs end with it. To stop and remove it, run:\n  podman stop -t 90 {0} && podman rm {0}",
+            names.agent
+        );
+    }
     ensure!(
-        c.label("podly.kind").is_some_and(|k| k == "worker") && c.label("podly.node").is_some_and(|n| n == name),
+        c.label("podly.kind").is_some_and(|k| k == "worker") && c.label("podly.worker").is_some_and(|n| n == name),
         "container {} is not worker `{name}`",
         names.agent
     );

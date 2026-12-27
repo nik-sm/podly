@@ -1,8 +1,23 @@
+A job starts in a new folder on the worker. These options copy files to that folder:
+  --worktree DIR   A git folder, to ./worktree/. Uncommitted and new files are
+                   included. Files that git ignores are not
+  --input PATH     Any other file or folder, to ./input/
+  --after ID/FILE  FILE from the ./output/ of job ID, to ./input/. The new job
+                   starts after job ID has succeeded
+When the script exits, podly copies ./output/ to the mailbox. The result shows the path.
+
 Examples:
-  podly cluster submit --cmd 'make test' --wait
+  podly cluster submit --cmd 'echo hello' --wait
   podly cluster submit --cpus 16 --ram-gb 64 --input data.csv ./run.sh
   podly cluster submit --gpus 1 --time-limit 12h train.py
-  podly cluster submit --dry-run ./run.sh   Check which machines could run it
+  podly cluster submit --dry-run ./run.sh   Show which workers can run the job
 
-A script gets copies of its inputs in ./input/. Files it writes to ./output/ are
-copied back. Read `podly cluster spec` for the rest, including task.json and exit codes.
+  Build a project on a worker, with uncommitted changes, and copy the program back:
+  podly cluster submit --worktree . --wait \
+    --cmd 'cd worktree && ./build.sh && cp app ../output/'
+
+  Test the program in a second job, which starts after the build has succeeded:
+  build=$(podly cluster submit -q ...)
+  podly cluster submit --after $build/app --cmd './input/app --selftest'
+
+`podly cluster spec` describes job scripts, task.json and all exit codes.

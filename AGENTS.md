@@ -4,7 +4,7 @@ This checkout builds the `podly` Rust CLI. Use `cargo run --locked -- commands -
 
 - Start with `src/cli.rs` for routing and help. Clap derives the command index from these definitions and the argument structs in the command modules.
 - Sandbox launch and re-entry live in `src/sandbox.rs`. Project and host settings resolve in `src/config.rs`.
-- For cluster work, read `docs/task-spec.md` or run `podly cluster spec`. Use `podly cluster nodes --json` and `podly cluster submit --dry-run --json --cmd 'echo ok'` to check a configured mailbox without submitting. Use a temporary mailbox for tests. Use `worker run --unsandboxed-test` only for a temporary private fixture. It runs as the current user.
+- For cluster work, read `docs/task-spec.md` or run `podly cluster spec`. Use `podly cluster workers --json` and `podly cluster submit --dry-run --json --cmd 'echo ok'` to check a configured mailbox without submitting. Use a temporary mailbox for tests. Use `worker run --unsandboxed-test` only for a temporary private fixture. It runs as the current user.
 - Keep JSON, task IDs and raw logs free of added styling. Human output helpers live in `src/output.rs`.
 
 Run the CI checks from the repository root.

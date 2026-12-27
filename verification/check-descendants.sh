@@ -40,7 +40,7 @@ for ((i=0; i<100; i++)); do
 done
 exit 1
 TASK
-until timeout 10 "$bin" cluster nodes --json | grep -q '"online"'; do sleep 0.1; done
+until timeout 10 "$bin" cluster workers --json | grep -q '"online"'; do sleep 0.1; done
 id=$(timeout 10 "$bin" cluster submit --force --quiet --cpus 1 --ram-gb 1 --disk-gb 0 \
     --env "PROBE=$work" ./job.sh)
 for ((i=0; i<100; i++)); do

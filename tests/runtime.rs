@@ -56,7 +56,7 @@ fn real_starts_and_terminal_decisions_match_runtime_trace() -> Result<()> {
         worker(dir, &mailbox, "oak").args(["--cpus", "1", "--ram-gb", "4", "--scratch"]).arg(&scratch).spawn()?,
     );
     let mb = Mailbox::new(&mailbox);
-    wait_until(&mut worker, || mb.read_node_status("oak").ok().flatten().is_some_and(|s| s.state == "online"))?;
+    wait_until(&mut worker, || mb.read_worker_status("oak").ok().flatten().is_some_and(|s| s.state == "online"))?;
 
     let running = submit("running", "sleep 40")?;
     wait_until(&mut worker, || scratch.join("running").exists())?;
@@ -68,7 +68,7 @@ fn real_starts_and_terminal_decisions_match_runtime_trace() -> Result<()> {
         [("failure", failure, 1), ("queued", queued, 2), ("running", running, 2), ("success", success, 0)]
     {
         let reply = cluster(&["wait", &id, "--timeout", "30"], code)?;
-        let mut client = Client::new(Database::open(mailbox.join("schedule-v1"))?);
+        let mut client = Client::new(Database::open(mailbox.join("schedule-v2"))?);
         let task = client.snapshot()?.1.tasks().get(&id).context("missing task")?;
         let path = scratch.join(case);
         let starts = if path.try_exists()? { fs::read_to_string(path)?.lines().count() } else { 0 };

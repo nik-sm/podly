@@ -49,6 +49,10 @@ pub struct Submission {
     pub ram_gb: u64,
     pub disk_gb: u64,
     pub gpus: u32,
+    /// Jobs that must succeed first, and whether this one uses their outputs.
+    pub after: BTreeMap<String, bool>,
+    /// The job that this one replaces.
+    pub replaces: Option<TaskId>,
 }
 
 /// The nonce identifies the single original continuation for this task.
@@ -109,6 +113,8 @@ pub enum Request {
 #[serde(deny_unknown_fields)]
 pub enum Terminal {
     CanceledQueued,
+    /// Another job replaced this one before it started.
+    Replaced,
     Published(Publication),
     Crashed,
 }
@@ -122,6 +128,10 @@ pub struct Task {
     pub canceled: bool,
     pub authorized: bool,
     pub result: Option<Terminal>,
+    /// The job that replaced this one.
+    pub heir: Option<String>,
+    /// Position in the queue. A job that replaces a queued one gets its place.
+    pub place: u64,
     // Derived during replay. Never stored in a fact or used for admission.
     pub(crate) submitted_revision: u64,
     pub(crate) finished_revision: u64,
@@ -145,6 +155,17 @@ pub struct State {
     // Tasks each execution still holds. Derived, so that placing a job
     // looks only at running work and not at every task ever submitted.
     held: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Why a job has not started. Always worked out from the current state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Standing {
+    /// It can start as soon as a worker has room.
+    Queued,
+    /// These jobs have to succeed first, and still can.
+    Waiting(Vec<String>),
+    /// These jobs did not succeed. Somebody has to resubmit them.
+    Blocked(Vec<String>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -203,6 +224,114 @@ impl State {
     /// Tasks this execution has claimed and not finished, in ID order.
     pub(crate) fn held(&self, execution: &str) -> impl Iterator<Item = &Task> {
         self.held.get(execution).into_iter().flatten().filter_map(|id| self.tasks.get(id))
+    }
+
+    /// This job, or the latest job that replaced it. Heirs are always newer, so this ends.
+    pub fn latest(&self, id: &str) -> Option<&Task> {
+        let mut task = self.tasks.get(id)?;
+        while let Some(heir) = &task.heir {
+            task = self.tasks.get(heir)?;
+        }
+        Some(task)
+    }
+
+    /// Every job that this one needs has succeeded. This stays true for good.
+    pub(crate) fn ready(&self, s: &Submission) -> bool {
+        s.after.keys().all(|id| self.latest(id).is_some_and(Task::succeeded))
+    }
+
+    /// The latest replacements of all upstream jobs of a job after these, at
+    /// any distance. Each job counts once, however many paths lead to it.
+    pub(crate) fn upstream(&self, after: &BTreeMap<String, bool>) -> BTreeMap<&str, &Task> {
+        let mut found = BTreeMap::new();
+        let mut open: Vec<_> = after.keys().collect();
+        while let Some(id) = open.pop() {
+            let Some(task) = self.latest(id) else { continue };
+            if found.insert(task.submission.id.task.as_str(), task).is_none() {
+                open.extend(task.submission.after.keys());
+            }
+        }
+        found
+    }
+
+    /// Jobs that did not succeed and keep a job after these from starting.
+    pub(crate) fn obstacles(&self, after: &BTreeMap<String, bool>) -> Vec<String> {
+        let failed = |t: &&Task| t.result.is_some() && !t.succeeded();
+        self.upstream(after).into_values().filter(failed).map(|t| t.submission.id.task.clone()).collect()
+    }
+
+    /// Only for a job that no worker has claimed.
+    pub fn standing(&self, task: &Task) -> Standing {
+        let failed = self.obstacles(&task.submission.after);
+        if !failed.is_empty() {
+            return Standing::Blocked(failed);
+        }
+        let direct = task.submission.after.keys().filter_map(|id| self.latest(id));
+        let open: Vec<_> = direct.filter(|t| !t.succeeded()).map(|t| t.submission.id.task.clone()).collect();
+        if open.is_empty() { Standing::Queued } else { Standing::Waiting(open) }
+    }
+
+    /// Jobs that have not started yet, each with the current names of the jobs
+    /// it needs and whether it uses their outputs.
+    fn unstarted_needs(&self) -> impl Iterator<Item = (&str, &str, bool)> {
+        // The files are copied before the start is authorized.
+        let unstarted = self.tasks.values().filter(|t| t.result.is_none() && !t.authorized);
+        unstarted.flat_map(|t| {
+            let needs = t.submission.after.iter();
+            needs.filter_map(|(id, files)| {
+                Some((self.latest(id)?.submission.id.task.as_str(), t.submission.id.task.as_str(), *files))
+            })
+        })
+    }
+
+    /// Jobs that wait for exactly this one, in ID order.
+    pub fn waiting_for(&self, id: &str) -> Vec<String> {
+        self.unstarted_needs().filter(|(needed, ..)| *needed == id).map(|(_, by, _)| by.into()).collect()
+    }
+
+    /// Jobs whose outputs must stay, and which jobs will copy them.
+    pub fn outputs_in_use(&self) -> BTreeMap<String, Vec<String>> {
+        let mut used = BTreeMap::<_, Vec<_>>::new();
+        for (needed, by, _) in self.unstarted_needs().filter(|(.., files)| *files) {
+            used.entry(needed.to_owned()).or_default().push(by.to_owned());
+        }
+        used
+    }
+
+    /// Jobs that cannot start before this one succeeds, at any distance.
+    pub fn downstream(&self, id: &str) -> BTreeSet<String> {
+        let mut needed_by = BTreeMap::<_, Vec<_>>::new();
+        for (needed, by, _) in self.unstarted_needs() {
+            needed_by.entry(needed).or_default().push(by);
+        }
+        let mut found = BTreeSet::new();
+        let mut open = vec![id];
+        while let Some(next) = open.pop() {
+            for by in needed_by.get(next).into_iter().flatten() {
+                if found.insert((*by).to_owned()) {
+                    open.push(by);
+                }
+            }
+        }
+        found
+    }
+
+    fn submit(&self, s: &Submission) -> Verdict {
+        if let Some(t) = self.tasks.get(&s.id.task) {
+            return historical(t.submission == *s);
+        }
+        if !s.after.keys().all(|id| self.tasks.contains_key(id)) {
+            return Wait;
+        }
+        let Some(old) = &s.replaces else { return ready() };
+        match self.tasks.get(&old.task) {
+            None => Wait,
+            Some(t) if t.submission.id != *old || !t.replaceable() => Excluded,
+            // It would wait for itself. Only here can a loop arise, because a
+            // job can otherwise only wait for older ones.
+            Some(_) if self.upstream(&s.after).contains_key(old.task.as_str()) => Excluded,
+            Some(_) => ready(),
+        }
     }
 
     fn binding_used(&self, binding: &str) -> bool {
@@ -282,15 +411,20 @@ impl State {
                         && s.gpus <= 65536
                         && s.tags.len() <= 256
                         && s.tags.iter().all(|s| valid(s))
+                        && s.after.len() <= 65536
+                        && s.after.keys().all(|id| valid(id) && *id != s.id.task)
+                        && s.replaces.as_ref().is_none_or(TaskId::valid)
                         && s.cpus > 0
                         && s.ram_gb > 0,
                     "invalid submission"
                 );
-                self.tasks.get(&s.id.task).map_or_else(ready, |t| historical(t.submission == *s))
+                self.submit(s)
             }
             Request::Claim(c) => self.for_claim(c, |t, w| {
                 if t.claim.is_some() {
                     Recorded
+                } else if !self.ready(&t.submission) {
+                    Wait
                 } else {
                     self.allocate(&w.registration, &t.submission).map_or(Wait, Ready)
                 }
@@ -381,6 +515,15 @@ impl State {
                     .insert(r.execution.clone(), Worker { registration: r.clone(), stopped: false, retired: false });
             }
             Request::Submit(s) => {
+                let mut place = next;
+                if let Some(old) = &s.replaces {
+                    let t = self.task_mut(old)?;
+                    t.heir = Some(s.id.task.clone());
+                    if t.is_queued() {
+                        place = t.place;
+                        t.finish(next, Terminal::Replaced);
+                    }
+                }
                 self.tasks.insert(
                     s.id.task.clone(),
                     Task {
@@ -390,6 +533,8 @@ impl State {
                         canceled: false,
                         authorized: false,
                         result: None,
+                        heir: None,
+                        place,
                         submitted_revision: next,
                         finished_revision: 0,
                     },
@@ -428,13 +573,47 @@ impl State {
     }
 }
 
+impl State {
+    /// What the schedule alone says about a job, in the words that users see.
+    pub(crate) fn phase(&self, task: &Task) -> &'static str {
+        match &task.result {
+            Some(Terminal::CanceledQueued) => "canceled",
+            Some(Terminal::Replaced) => "replaced",
+            Some(Terminal::Crashed) => "crashed",
+            Some(Terminal::Published(p)) => match p.status {
+                Status::Succeeded => "succeeded",
+                Status::Failed => "failed",
+                Status::TimedOut => "timed_out",
+                Status::Canceled => "canceled",
+            },
+            None if task.claim.is_some() => "running",
+            None => match self.standing(task) {
+                Standing::Queued => "queued",
+                Standing::Waiting(_) => "waiting",
+                Standing::Blocked(_) => "blocked",
+            },
+        }
+    }
+}
+
 impl Task {
     fn finish(&mut self, revision: u64, result: Terminal) {
         self.finished_revision = revision;
         self.result = Some(result);
     }
 
+    /// No worker has it yet, whether or not it has to wait for other jobs.
     pub(crate) fn is_queued(&self) -> bool {
         self.claim.is_none() && self.result.is_none()
+    }
+
+    pub fn succeeded(&self) -> bool {
+        matches!(&self.result, Some(Terminal::Published(p)) if p.status == Status::Succeeded)
+    }
+
+    /// Success is final, and a running job could still succeed. A job and its
+    /// replacement must never both succeed.
+    fn replaceable(&self) -> bool {
+        self.heir.is_none() && (self.is_queued() || (self.result.is_some() && !self.succeeded()))
     }
 }

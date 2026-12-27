@@ -34,6 +34,8 @@ fn job(j: &str) -> Submission {
         ram_gb: 1,
         disk_gb: 1,
         gpus: 0,
+        after: Default::default(),
+        replaces: None,
     }
 }
 
@@ -106,6 +108,7 @@ fn projection(state: &State) -> Vec<u64> {
                 Some(Terminal::Published(_)) => 2,
                 Some(Terminal::CanceledQueued) => 3,
                 Some(Terminal::Crashed) => 4,
+                Some(Terminal::Replaced) => panic!("the trace replaces no job"),
             },
             u64::from(t.devices.first().copied().unwrap_or_default()),
         ]);

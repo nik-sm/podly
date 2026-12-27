@@ -78,7 +78,16 @@ pub fn save_attempt(path: &Path, bytes: &[u8], #[cfg(test)] fault: Option<Fault>
 }
 
 fn read_at(dir: impl AsFd, path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let file = match fs::openat(dir, path, READ | OFlags::NONBLOCK, Mode::empty()) {
+    let open = |flags| fs::openat(&dir, path, READ | flags, Mode::empty());
+    // Do not wait for a writer if this is a FIFO.
+    let opened = match open(OFlags::NONBLOCK) {
+        // Someone holds a lease on this file. On an NFS server that is a client
+        // with a write delegation. Only regular files have leases, so it is
+        // safe to wait here until the kernel gets it back.
+        Err(rustix::io::Errno::AGAIN) => open(OFlags::empty()),
+        result => result,
+    };
+    let file = match opened {
         Ok(fd) => File::from(fd),
         Err(rustix::io::Errno::NOENT) => return Ok(None),
         Err(e) => return Err(e.into()),

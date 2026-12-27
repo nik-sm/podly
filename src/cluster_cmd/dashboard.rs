@@ -2,7 +2,7 @@
 //! job. A thread reads the mailbox, so a slow share never blocks the keys.
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -15,11 +15,11 @@ use anyhow::{Context, Result, bail};
 use parking_lot::{Condvar, Mutex};
 
 use super::{
-    Hidden, Owner, Scheduling, TaskRow, describe, lost_advice, open_log, output_directory, task_argument, task_row,
-    task_rows,
+    Hidden, Links, Owner, Scheduling, TaskRow, UNSTARTED, describe, lost_advice, open_log, output_directory, some_ids,
+    task_argument, task_row, task_rows,
 };
 use crate::{
-    mailbox::{LoadHistory, Mailbox, NodeStatus, TaskResources, effective_node_state},
+    mailbox::{LoadHistory, Mailbox, TaskResources, WorkerStatus, effective_worker_state},
     output::{plain, screen},
     scheduler::Terminal,
     terminal::{FullScreen, Key},
@@ -30,15 +30,19 @@ mod view;
 
 use log::{Log, Span, Update};
 
-/// Finished and queued jobs in the lists. `podly cluster status --all` shows all.
+/// Finished jobs in the lists at first, and how many more each request loads.
+/// They never change, so each is read only once.
 const FINISHED: usize = 50;
+/// Queued jobs to load with each update, until all of them are listed.
 const QUEUED: usize = 100;
 
 #[derive(Default)]
 struct Data {
-    nodes: Vec<NodeStatus>,
+    workers: Vec<WorkerStatus>,
     jobs: Vec<TaskRow>,
     hidden: Hidden,
+    /// Finished jobs that were loaded on request.
+    older: usize,
     /// By execution.
     loads: BTreeMap<String, LoadHistory>,
     /// The job on screen, if it has been read already.
@@ -87,6 +91,13 @@ struct Wanted {
     lines: usize,
 }
 
+/// What the reading thread should read besides the machines and latest jobs.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Request {
+    job: Option<Wanted>,
+    older: usize,
+}
+
 /// Load in percent, now and over the last minutes, and what 100% stands for.
 struct Chart<'a> {
     label: String,
@@ -101,24 +112,24 @@ struct Past<'a> {
     series: &'a str,
 }
 
-fn live(n: &NodeStatus) -> bool {
-    matches!(effective_node_state(n), "online" | "stopping" | "draining")
+fn live(n: &WorkerStatus) -> bool {
+    matches!(effective_worker_state(n), "online" | "stopping" | "draining")
 }
 
 impl Data {
-    fn past(&self, n: &NodeStatus, series: &str) -> Option<Past<'_>> {
+    fn past(&self, n: &WorkerStatus, series: &str) -> Option<Past<'_>> {
         let load = self.loads.get(&n.instance_id).filter(|_| live(n))?;
         Some(Past { load, series: load.series.get(series)? })
     }
 
-    fn charts(&self, n: &NodeStatus) -> Vec<Chart<'_>> {
+    fn charts(&self, n: &WorkerStatus) -> Vec<Chart<'_>> {
         let chart = |label: String, percent: Option<u64>, detail| {
             let past = self.past(n, &label);
             Chart { percent: percent.filter(|_| live(n)), past, label, detail }
         };
         let mut charts = vec![
-            chart("CPU".into(), n.cpu_percent, format!("of {} CPUs", n.cpus_total)),
-            chart("RAM".into(), n.ram_percent, format!("of {} GB", n.ram_gb_total)),
+            chart("CPU".into(), n.cpu_percent(), format!("of {} CPUs", n.cpus_total)),
+            chart("RAM".into(), n.ram_percent(), format!("of {} GB", n.ram_gb_total)),
         ];
         for (id, gpu) in &n.gpu_usage {
             let gib = |mib: Option<u64>| mib.map_or_else(|| "?".into(), |m| format!("{:.1}", m as f64 / 1024.0));
@@ -129,53 +140,57 @@ impl Data {
     }
 
     fn refresh(&mut self, new: Reading) {
-        let Reading { mut nodes, loads, jobs, hidden } = new;
+        let Reading { mut workers, loads, jobs, hidden, older } = new;
         // Keep the last report of a worker whose heartbeat is briefly
         // invisible and let its age show the delay.
-        for old in std::mem::take(&mut self.nodes) {
-            if !nodes.iter().any(|n| n.node == old.node) {
-                nodes.push(old);
+        for old in std::mem::take(&mut self.workers) {
+            if !workers.iter().any(|n| n.worker == old.worker) {
+                workers.push(old);
             }
         }
-        nodes.sort_by(|a, b| (!live(a), &a.node).cmp(&(!live(b), &b.node)));
-        (self.nodes, self.jobs, self.hidden) = (nodes, jobs, hidden);
-        self.loads.retain(|execution, _| self.nodes.iter().any(|n| n.instance_id == *execution));
+        workers.sort_by(|a, b| (!live(a), &a.worker).cmp(&(!live(b), &b.worker)));
+        (self.workers, self.jobs, self.hidden, self.older) = (workers, jobs, hidden, older);
+        self.loads.retain(|execution, _| self.workers.iter().any(|n| n.instance_id == *execution));
         self.loads.extend(loads);
     }
 }
 
 struct Reading {
-    nodes: Vec<NodeStatus>,
+    workers: Vec<WorkerStatus>,
     loads: BTreeMap<String, LoadHistory>,
     jobs: Vec<TaskRow>,
     hidden: Hidden,
+    older: usize,
 }
 
-fn read_all(mailbox: &Mailbox, known: Vec<TaskRow>) -> Result<Reading> {
-    let nodes = mailbox.scan_nodes()?;
+fn read_all(mailbox: &Mailbox, known: Vec<TaskRow>, older: usize) -> Result<Reading> {
+    let workers = mailbox.scan_workers()?;
     // A missing chart is no reason to hide everything else.
-    let load = |n: &NodeStatus| Some((n.instance_id.clone(), mailbox.read_load(&n.instance_id).ok()??));
-    let loads = nodes.iter().filter(|n| live(n)).filter_map(load).collect();
-    let (jobs, hidden) = task_rows(mailbox, (QUEUED, FINISHED), known)?;
-    Ok(Reading { nodes, loads, jobs, hidden })
+    let load = |n: &WorkerStatus| Some((n.instance_id.clone(), mailbox.read_load(&n.instance_id).ok()??));
+    let loads = workers.iter().filter(|n| live(n)).filter_map(load).collect();
+    // A long queue must not delay everything else.
+    let queued = known.iter().filter(|job| UNSTARTED.contains(&job.state.as_str())).count() + QUEUED;
+    let (jobs, hidden) = task_rows(mailbox, (queued, FINISHED + older), known)?;
+    Ok(Reading { workers, loads, jobs, hidden, older })
 }
 
 /// What the reading thread and the screen share.
 #[derive(Default)]
 struct Shared {
     data: Mutex<Data>,
-    wanted: Mutex<Option<Wanted>>,
+    request: Mutex<Request>,
     changed: Condvar,
 }
 
 /// Runs until the program ends. It may hang for as long as the share does.
 fn keep_reading(mailbox: &Mailbox, interval: Duration, shared: &Shared) {
     let mut last: Option<Instant> = None;
+    let mut last_older = 0;
     loop {
-        let wanted = shared.wanted.lock().clone();
+        let request = shared.request.lock().clone();
         // Show a newly opened job first, then update everything else.
         let mut more = false;
-        if let Some(wanted) = &wanted {
+        if let Some(wanted) = &request.job {
             let same = |open: &OpenJob| open.id == wanted.id && open.stderr == wanted.stderr;
             let known = {
                 let data = shared.data.lock();
@@ -197,10 +212,10 @@ fn keep_reading(mailbox: &Mailbox, interval: Duration, shared: &Shared) {
             }
             data.changes += 1;
         }
-        if last.is_none_or(|at| at.elapsed() >= interval) {
-            last = Some(Instant::now());
+        if request.older != last_older || last.is_none_or(|at| at.elapsed() >= interval) {
+            (last, last_older) = (Some(Instant::now()), request.older);
             let known = shared.data.lock().jobs.clone();
-            let result = read_all(mailbox, known);
+            let result = read_all(mailbox, known, request.older);
             let mut data = shared.data.lock();
             match result {
                 Ok(new) => {
@@ -211,13 +226,13 @@ fn keep_reading(mailbox: &Mailbox, interval: Duration, shared: &Shared) {
             }
             data.changes += 1;
         }
-        let mut now_wanted = shared.wanted.lock();
-        if *now_wanted == wanted && !more {
+        let mut now = shared.request.lock();
+        if *now == request && !more {
             let mut left = interval.saturating_sub(last.map(|at| at.elapsed()).unwrap_or_default());
-            if wanted.is_some() {
+            if request.job.is_some() {
                 left = left.min(Duration::from_secs(1)); // Workers copy logs this often.
             }
-            shared.changed.wait_for(&mut now_wanted, left.max(Duration::from_millis(50)));
+            shared.changed.wait_for(&mut now, left.max(Duration::from_millis(50)));
         }
     }
 }
@@ -234,18 +249,35 @@ fn read_job(mailbox: &Mailbox, wanted: &Wanted, known: Option<Known>) -> Result<
     };
     let mut notes = Vec::new();
     let mut gpus = mailbox.read_task_status(id)?.map(|s| s.gpus_assigned).unwrap_or_default();
-    if task.is_queued()
+    let links = Links::of(mailbox, id)?;
+    if !links.needed_by.is_empty() {
+        notes.push(format!("Needed by {}", some_ids(&links.needed_by)));
+    }
+    if row.state == "waiting" || row.state == "blocked" {
+        let open = links.needs.iter().filter(|need| need.state != "succeeded");
+        let open: Vec<_> = open.map(|need| format!("{} ({})", need.task_id, need.state)).collect();
+        let todo = if row.state == "blocked" {
+            ". Resubmit the upstream jobs that did not succeed, or cancel this job"
+        } else {
+            ""
+        };
+        notes.push(format!("Needs {}{todo}", some_ids(&open)));
+    } else if task.is_queued()
         && let Some(spec) = mailbox.read_task_spec(id)?
     {
         notes.push(format!("Waiting for a worker ({})", Scheduling::snapshot(mailbox, &spec)?.waiting_for()));
     }
     if let Some(result) = mailbox.read_task_result(id)? {
         notes.extend(result.error.as_ref().map(plain));
+        // The first pane is stdout, where a failed script often says nothing.
+        if result.exit_code.is_some_and(|code| code != 0) && result.error.as_ref() != Some(&row.summary) {
+            notes.push(format!("Last line of stderr: {}", row.summary));
+        }
         notes.extend(result.output_error.as_ref().filter(|e| result.error.as_ref() != Some(*e)).map(plain));
         if let Some(folder) = &result.local_artifacts_dir {
-            notes.push(format!("Its files are still on {} in {}", result.node, plain(folder)));
+            notes.push(format!("Its files are still on {} in {}", result.worker, plain(folder)));
         }
-        if row.state == "crashed" {
+        if row.state == "crashed" && task.heir.is_none() {
             notes.push(format!("Submit it again with `podly cluster resubmit {}`", task_argument(id)));
         }
         if outputs.is_none() {
@@ -258,8 +290,8 @@ fn read_job(mailbox: &Mailbox, wanted: &Wanted, known: Option<Known>) -> Result<
     } else if row.state == "lost"
         && let Some(claim) = mailbox.read_claim(id)?
     {
-        notes.push(format!("Lost contact: {}", Owner::of(mailbox, &claim).describe(&claim.node)));
-        notes.push(lost_advice(&claim.node));
+        notes.push(format!("Lost contact: {}", Owner::of(mailbox, &claim).describe(&claim.worker)));
+        notes.push(lost_advice(&claim.worker));
     }
     let name = if stderr { "stderr.log" } else { "stdout.log" };
     let published = matches!(task.result, Some(Terminal::Published(_)));
@@ -279,7 +311,7 @@ fn read_given(mailbox: &Mailbox, id: &str) -> Result<Given> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Item {
-    Node(String),
+    Worker(String),
     Job(String),
 }
 
@@ -302,28 +334,43 @@ struct Ui {
     levels: Vec<Level>,
     /// Which of PANES a job shows.
     pane: usize,
+    /// How many finished jobs to load besides the latest ones.
+    older: usize,
+    /// Workers whose charts are open in the overview.
+    expanded: BTreeSet<String>,
     quit: bool,
     /// The scroll position that shows the first line, noted while drawing.
     log_top: Cell<usize>,
+    /// Lines to scroll for one page up and one page down, noted while drawing.
+    log_page: Cell<(usize, usize)>,
     /// Lines of the open log that this view has taken into account.
     seen: Option<(String, bool, u64)>,
 }
 
 impl Default for Ui {
     fn default() -> Self {
-        Self { levels: vec![Level::default()], pane: 0, quit: false, log_top: Cell::new(0), seen: None }
+        Self {
+            levels: vec![Level::default()],
+            pane: 0,
+            older: 0,
+            expanded: BTreeSet::new(),
+            quit: false,
+            log_top: Cell::new(0),
+            log_page: Cell::new((1, 1)),
+            seen: None,
+        }
     }
 }
 
 impl Ui {
     fn items(data: &Data, item: Option<&Item>) -> Vec<Item> {
-        let jobs = |node: Option<&String>| {
-            let here = data.jobs.iter().filter(move |j| node.is_none_or(|n| *n == j.node));
+        let jobs = |worker: Option<&String>| {
+            let here = data.jobs.iter().filter(move |j| worker.is_none_or(|n| *n == j.worker));
             here.map(|j| Item::Job(j.task_id.clone())).collect::<Vec<_>>()
         };
         match item {
-            None => data.nodes.iter().map(|n| Item::Node(n.node.clone())).chain(jobs(None)).collect(),
-            Some(Item::Node(node)) => jobs(Some(node)),
+            None => data.workers.iter().map(|n| Item::Worker(n.worker.clone())).chain(jobs(None)).collect(),
+            Some(Item::Worker(worker)) => jobs(Some(worker)),
             Some(Item::Job(_)) => Vec::new(),
         }
     }
@@ -358,9 +405,23 @@ impl Ui {
             }
             Key::Back if self.levels.len() > 1 => drop(self.levels.pop()),
             Key::Back => {}
+            Key::Expand | Key::ExpandAll => self.expand(key == Key::ExpandAll, data),
             _ => self.move_or_open(key, data, page),
         }
         self.follow(data);
+    }
+
+    /// Open or close the charts of the selected worker or of all, in the overview.
+    fn expand(&mut self, all: bool, data: &Data) {
+        let Some(Level { item: None, selected, .. }) = self.levels.last() else { return };
+        if all {
+            let names: BTreeSet<_> = data.workers.iter().map(|n| n.worker.clone()).collect();
+            self.expanded = if names.is_subset(&self.expanded) { BTreeSet::new() } else { names };
+        } else if let Some(Item::Worker(name)) = selected
+            && !self.expanded.remove(name)
+        {
+            self.expanded.insert(name.clone());
+        }
     }
 
     fn move_or_open(&mut self, key: Key, data: &Data, page: usize) {
@@ -368,49 +429,68 @@ impl Ui {
         if matches!(level.item, Some(Item::Job(_))) {
             let top = self.log_top.get();
             let now = level.scroll.min(top);
+            let (up, down) = self.log_page.get();
             level.scroll = match key {
                 Key::Up => now + 1,
                 Key::Down => now.saturating_sub(1),
-                Key::PageUp => now + page,
-                Key::PageDown => now.saturating_sub(page),
+                Key::PageUp => now + up,
+                Key::PageDown => now.saturating_sub(down),
+                Key::HalfUp => now + up.div_ceil(2),
+                // The same distance back, unless longer lines follow.
+                Key::HalfDown => now.saturating_sub(up.div_ceil(2).min(down)),
                 Key::Top => usize::MAX,
                 Key::Bottom => 0,
                 Key::Open => {
                     level.full = true;
                     now
                 }
-                Key::Tab => {
-                    self.pane = (self.pane + 1) % PANES.len();
+                Key::Tab | Key::Right | Key::BackTab | Key::Left => {
+                    let next = matches!(key, Key::Tab | Key::Right);
+                    let step = if next { 1 } else { PANES.len() - 1 };
+                    self.pane = (self.pane + step) % PANES.len();
                     // Logs open at their end and the others at their start.
                     if self.pane < FILES { 0 } else { usize::MAX }
                 }
                 _ => now,
             };
-            if !matches!(key, Key::Top | Key::Tab) {
+            if level.scroll != usize::MAX {
                 level.scroll = level.scroll.min(top);
             }
             return;
         }
         let items = Self::items(data, level.item.as_ref());
         let jobs_start = items.iter().position(|i| matches!(i, Item::Job(_))).unwrap_or(0);
+        let down = matches!(key, Key::Down | Key::PageDown | Key::HalfDown | Key::Bottom);
+        // Wait for an earlier request, so that a held key does not load everything.
+        if down && level.index + 1 >= items.len() && data.hidden.finished > 0 && self.older == data.older {
+            self.older += FINISHED;
+        }
         level.index = match key {
             Key::Up => level.index.saturating_sub(1),
             Key::Down => level.index + 1,
             Key::PageUp => level.index.saturating_sub(page),
             Key::PageDown => level.index + page,
+            Key::HalfUp => level.index.saturating_sub(page.div_ceil(2)),
+            Key::HalfDown => level.index + page.div_ceil(2),
             Key::Top => 0,
             Key::Bottom => usize::MAX,
-            Key::Tab => jobs_start * usize::from(level.index < jobs_start),
-            _ => {
+            // With two lists, both directions lead to the other one.
+            Key::Tab | Key::BackTab => jobs_start * usize::from(level.index < jobs_start),
+            Key::Open => {
                 if let Some(item) = level.selected.clone() {
                     self.pane = 0;
                     self.levels.push(Level { item: Some(item), ..Level::default() });
                 }
                 return;
             }
+            Key::Left | Key::Right | Key::Back | Key::Quit | Key::Expand | Key::ExpandAll => return,
         }
         .min(items.len().saturating_sub(1));
         level.selected = items.get(level.index).cloned();
+    }
+
+    fn request(&self) -> Request {
+        Request { job: self.wanted(), older: self.older }
     }
 
     fn wanted(&self) -> Option<Wanted> {
@@ -459,9 +539,9 @@ pub fn cluster_dashboard(mailbox: Mailbox, interval: u64, stop: &AtomicBool) -> 
             }
             drawn = None;
         }
-        let mut wanted = shared.wanted.lock();
-        if *wanted != ui.wanted() {
-            *wanted = ui.wanted();
+        let mut request = shared.request.lock();
+        if *request != ui.request() {
+            *request = ui.request();
             shared.changed.notify_one();
         }
     }
@@ -471,46 +551,49 @@ pub fn cluster_dashboard(mailbox: Mailbox, interval: u64, stop: &AtomicBool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mailbox::{GpuUsage, TaskUsage, now_utc_rfc3339};
+    use crate::mailbox::{GpuUsage, TaskSpec, TaskUsage, now_utc_rfc3339};
 
-    fn job(id: usize, node: &str, state: &str) -> TaskRow {
+    fn job(id: usize, worker: &str, state: &str) -> TaskRow {
         TaskRow {
             task_id: format!("job{id}"),
             name: "train".into(),
             state: state.into(),
-            node: node.into(),
+            worker: worker.into(),
             elapsed_sec: 5,
             exit_code: None,
             summary: "ok".into(),
+            submitted_utc: "2026-01-02T03:04:05Z".into(),
+            started_utc: "2026-01-02T03:05:06Z".into(),
+            finished_utc: String::new(),
         }
     }
 
-    fn machine(name: &str, gpus: u32) -> NodeStatus {
+    fn machine(name: &str, gpus: u32) -> WorkerStatus {
         let gpu = GpuUsage { sm_percent: Some(100), vram_mib: Some(2048), vram_total_mib: None };
-        NodeStatus {
-            node: name.into(),
+        WorkerStatus {
+            worker: name.into(),
             instance_id: name.into(),
             state: "online".into(),
             heartbeat_utc: now_utc_rfc3339(),
             cpus_total: 8,
-            cpu_percent: Some(50),
+            cpus_used: Some(4.0),
             gpus_total: gpus,
             gpu_usage: (0..gpus).map(|id| (id, gpu.clone())).collect(),
             task_usage: BTreeMap::from([("job0".into(), TaskUsage { gpus: vec![0], ..TaskUsage::default() })]),
-            ..NodeStatus::default()
+            ..WorkerStatus::default()
         }
     }
 
     fn data(machines: usize, jobs: usize, gpus: u32) -> Data {
         let mut data = Data { read_at: Some(Instant::now()), ..Data::default() };
-        let nodes: Vec<_> = (0..machines).map(|i| machine(&format!("oak{i:03}"), gpus)).collect();
+        let workers: Vec<_> = (0..machines).map(|i| machine(&format!("oak{i:03}"), gpus)).collect();
         let mut load = LoadHistory { count: 1000, interval_ms: 2000, ..LoadHistory::default() };
         load.series.insert("CPU".into(), "I".repeat(200)); // 50%
         load.series.insert("GPU0".into(), format!("{}{}", " ".repeat(100), "b".repeat(200)));
         load.series.insert("job0/CPU".into(), "0".repeat(20));
-        let loads = nodes.iter().map(|n| (n.instance_id.clone(), load.clone())).collect();
+        let loads = workers.iter().map(|n| (n.instance_id.clone(), load.clone())).collect();
         let jobs = (0..jobs).map(|i| job(i, "oak000", "running")).collect();
-        data.refresh(Reading { nodes, loads, jobs, hidden: Hidden { queued: 0, finished: 7 } });
+        data.refresh(Reading { workers, loads, jobs, hidden: Hidden { queued: 0, finished: 7 }, older: 0 });
         let mut log = Log::default();
         log.lines = (0..500).map(|i| format!("line {i} {}", "x".repeat(i % 300))).collect();
         let settings = (0..12).map(|i| ("Name", format!("setting {i} {}", "y".repeat(i * 9)))).collect();
@@ -541,19 +624,28 @@ mod tests {
                 let mut ui = Ui::default();
                 ui.follow(&data);
                 assert!(text(&data, &ui, size).contains("› oak000"));
+                let whole_frames = |shown: &str| shown.matches('╭').count() == shown.matches('╰').count();
+                assert!(whole_frames(&text(&data, &ui, size)));
                 ui.press(Key::Tab, &data, 10);
                 assert!(text(&data, &ui, size).contains("› job0"));
+                ui.press(Key::BackTab, &data, 10);
+                assert!(text(&data, &ui, size).contains("› oak000"));
+                ui.press(Key::BackTab, &data, 10);
                 ui.press(Key::Bottom, &data, 10);
                 let last = format!("› job{} ", jobs - 1);
                 assert!(text(&data, &ui, size).contains(&last));
                 ui.press(Key::Top, &data, 10);
                 ui.press(Key::Open, &data, 10);
                 assert!(text(&data, &ui, size).contains("› job0"), "{}", text(&data, &ui, size));
+                assert!(whole_frames(&text(&data, &ui, size)), "{}", text(&data, &ui, size));
+                assert!(text(&data, &ui, size).contains("01-02 03:05"));
                 ui.press(Key::Open, &data, 10);
                 assert!(ui.wanted().is_some_and(|w| w.id == "job0" && !w.stderr));
+                let times = ["2026-01-02 03:04:05 UTC", "2026-01-02 03:05:06 UTC"];
+                assert!(times.iter().all(|time| text(&data, &ui, size).contains(time)));
                 assert!(text(&data, &ui, size).contains("line 499"));
                 ui.press(Key::PageUp, &data, 10);
-                assert!(text(&data, &ui, size).contains("10 newer lines"));
+                assert!(text(&data, &ui, size).contains(" newer lines below"));
                 ui.press(Key::Top, &data, 10);
                 assert!(text(&data, &ui, size).contains("line 0 "));
                 assert_eq!(ui.wanted().unwrap().lines, usize::MAX);
@@ -570,11 +662,73 @@ mod tests {
                 assert!(text(&data, &ui, size).contains("file 199"));
                 ui.press(Key::Tab, &data, 10);
                 assert!(text(&data, &ui, size).contains("command 0"));
+                ui.press(Key::BackTab, &data, 10);
+                assert!(text(&data, &ui, size).contains("In /mb"));
+                ui.press(Key::Left, &data, 10);
+                assert_eq!(ui.pane, STDERR);
+                (0..2).for_each(|_| ui.press(Key::BackTab, &data, 10));
+                assert!(text(&data, &ui, size).contains("command 0"));
                 (0..4).for_each(|_| ui.press(Key::Back, &data, 10));
                 assert!(ui.levels.len() == 1 && ui.wanted().is_none() && !ui.quit);
             }
         }
-        assert!(text(&data(1, 1, 0), &Ui::default(), (80, 24)).contains("Zoom out"));
+        let small = view::frame(&data(1, 1, 0), &Ui::default(), (80, 24), Duration::ZERO);
+        // Nothing of a larger screen may stay below it.
+        assert!(small[0].contains("Zoom out") && small.len() == 24);
+    }
+
+    #[test]
+    fn a_narrow_screen_still_says_why_a_job_failed() {
+        let mut data = data(1, 2, 0);
+        for job in &mut data.jobs {
+            job.task_id = "turquoise-cactus-1".into();
+            job.name = "a-long-name-for-a-training-run".into();
+            job.summary = "cannot find crate foo".into();
+        }
+        for (size, started) in [((100, 30), false), ((160, 40), true)] {
+            let shown = text(&data, &Ui::default(), size);
+            assert!(shown.contains("cannot find crate foo"), "{shown}");
+            assert_eq!(shown.contains("STARTED UTC"), started, "{shown}");
+        }
+        // Without long reasons there is room for everything.
+        data.jobs.iter_mut().for_each(|job| (job.name, job.summary) = ("build".into(), "ok".into()));
+        assert!(text(&data, &Ui::default(), (100, 30)).contains("STARTED UTC"));
+    }
+
+    #[test]
+    fn charts_open_below_workers_and_leave_room_for_jobs() {
+        for size in [(100, 30), (120, 40), (300, 90)] {
+            for (workers, jobs, gpus) in [(1, 1, 0), (2, 70, 1), (3, 5, 2), (40, 70, 0), (2, 70, 16)] {
+                let data = data(workers, jobs, gpus);
+                let mut ui = Ui::default();
+                ui.follow(&data);
+                let closed = text(&data, &ui, size);
+                assert!(!closed.contains("now ─╯"));
+                ui.press(Key::Expand, &data, 10);
+                let one = text(&data, &ui, size);
+                // The selected worker and at least one job stay on the screen.
+                assert!(
+                    one.contains("› oak000") && one.contains("job0") && one.contains(" CPU 50% of 8 CPUs"),
+                    "{one}"
+                );
+                assert!(one.lines().count() <= size.1);
+                ui.press(Key::Expand, &data, 10);
+                assert_eq!(text(&data, &ui, size), closed);
+                ui.press(Key::ExpandAll, &data, 10);
+                let all = text(&data, &ui, size);
+                assert!(all.contains("› oak000") && all.contains("job0") && all.contains("now ─╯"), "{all}");
+                (1..workers).for_each(|_| ui.press(Key::Down, &data, 10));
+                let last = format!("› oak{:03}", workers - 1);
+                assert!(text(&data, &ui, size).contains(&last), "{}", text(&data, &ui, size));
+                // On a job, Space has nothing to open, and the other key still works.
+                ui.press(Key::Tab, &data, 10);
+                let before = text(&data, &ui, size);
+                ui.press(Key::Expand, &data, 10);
+                assert_eq!(text(&data, &ui, size), before);
+                ui.press(Key::ExpandAll, &data, 10);
+                assert!(!text(&data, &ui, size).contains("now ─╯"));
+            }
+        }
     }
 
     #[test]
@@ -596,7 +750,7 @@ mod tests {
     #[test]
     fn old_or_missing_readings_are_not_shown_as_idle() {
         let mut data = data(2, 1, 1);
-        let shown = text(&data, &Ui::default(), (100, 30));
+        let shown = text(&data, &Ui::default(), (104, 30));
         assert!(shown.contains("━╾────  50%"), "{shown}");
         assert!(shown.contains("━━ 100%  0 CPUs 0 GB 0 GPUs"), "{shown}");
         let mut ui = Ui::default();
@@ -608,7 +762,7 @@ mod tests {
         assert!(!machine.contains("│100 ⣿"), "{machine}");
         // RAM was never reported.
         assert!(shown.contains("         -  "), "{shown}");
-        data.nodes.iter_mut().for_each(|n| n.state = "offline".into());
+        data.workers.iter_mut().for_each(|n| n.state = "offline".into());
         assert!(!text(&data, &Ui::default(), (100, 30)).contains("50%"));
         data.read_at = Instant::now().checked_sub(Duration::from_secs(60));
         assert!(text(&data, &Ui::default(), (100, 30)).contains("data from 1m00s ago (no answer)"));
@@ -630,7 +784,7 @@ mod tests {
         };
         add(&mut data, 0);
         assert!(shown(&data, &mut ui).contains("new 0"));
-        ui.press(Key::PageUp, &data, 10);
+        (0..10).for_each(|_| ui.press(Key::Up, &data, 10));
         let before = shown(&data, &mut ui);
         (1..5).for_each(|i| add(&mut data, i));
         let after = shown(&data, &mut ui);
@@ -638,5 +792,134 @@ mod tests {
         assert!(!text(&before).is_empty() && text(&before) == text(&after) && after.contains("14 newer lines"));
         ui.press(Key::Bottom, &data, 10);
         assert!(shown(&data, &mut ui).contains("new 4"));
+    }
+
+    #[test]
+    fn going_down_from_the_last_job_loads_older_ones() {
+        let mut data = data(1, 3, 0);
+        let mut ui = Ui::default();
+        let shown = |data: &Data, ui: &Ui| text(data, ui, (100, 30));
+        ui.press(Key::Bottom, &data, 10);
+        assert_eq!(ui.request().older, 0);
+        assert!(shown(&data, &ui).contains("7 older jobs. ↓ on the last job loads more"), "{}", shown(&data, &ui));
+        // A held key asks once.
+        (0..3).for_each(|_| ui.press(Key::Down, &data, 10));
+        assert_eq!(ui.request().older, FINISHED);
+        assert!(shown(&data, &ui).contains("Loading older jobs"));
+        data.jobs.push(job(3, "oak001", "succeeded"));
+        data.older = FINISHED;
+        ui.follow(&data);
+        assert!(shown(&data, &ui).contains("› job2") && !shown(&data, &ui).contains("Loading"));
+        ui.press(Key::Down, &data, 10);
+        assert!(shown(&data, &ui).contains("› job3"));
+        ui.press(Key::PageDown, &data, 10);
+        assert_eq!(ui.request().older, 2 * FINISHED);
+        data.older = 2 * FINISHED;
+        data.hidden = Hidden::default();
+        ui.press(Key::Down, &data, 10);
+        assert_eq!(ui.request().older, 2 * FINISHED);
+        assert!(!shown(&data, &ui).contains("older"));
+        // A machine without recent jobs can have older ones.
+        data.hidden.finished = 1;
+        data.jobs.clear();
+        ui.follow(&data);
+        ui.press(Key::Open, &data, 10);
+        ui.press(Key::Down, &data, 10);
+        assert_eq!(ui.request().older, 3 * FINISHED);
+    }
+
+    #[test]
+    fn older_jobs_are_read_on_request() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mailbox = Mailbox::new(tmp.path());
+        let ids: Vec<_> = (0..FINISHED + 3).map(|i| format!("job{i}")).collect();
+        for id in &ids {
+            mailbox.submit_task(&TaskSpec { task_id: id.clone(), ..TaskSpec::default() }, b"true", &[])?;
+            mailbox.cancel_task(id)?;
+        }
+        let listed = |reading: &Reading| reading.jobs.iter().map(|j| j.task_id.clone()).rev().collect::<Vec<_>>();
+        let latest = read_all(&mailbox, Vec::new(), 0)?;
+        assert_eq!(listed(&latest), ids[3..]);
+        assert_eq!(latest.hidden.finished, 3);
+        let all = read_all(&mailbox, latest.jobs, FINISHED)?;
+        assert_eq!(listed(&all), ids);
+        assert!(!all.hidden.any());
+        Ok(())
+    }
+
+    #[test]
+    fn all_queued_jobs_appear_step_by_step_and_each_is_read_once() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mailbox = Mailbox::new(tmp.path());
+        let ids: Vec<_> = (0..QUEUED + 3).map(|i| format!("job{i}")).collect();
+        for id in &ids {
+            mailbox.submit_task(&TaskSpec { task_id: id.clone(), ..TaskSpec::default() }, b"true", &[])?;
+        }
+        let listed = |reading: &Reading| reading.jobs.iter().map(|j| j.task_id.clone()).collect::<Vec<_>>();
+        let first = read_all(&mailbox, Vec::new(), 0)?;
+        assert_eq!((listed(&first).as_slice(), first.hidden.queued), (&ids[..QUEUED], 3));
+        // Without their files, only what is known already can be shown.
+        for id in &ids[..QUEUED] {
+            std::fs::remove_file(mailbox.bundle_dir(id)?.join("task.json"))?;
+        }
+        let mut known = first.jobs;
+        known[0].submitted_utc = "2026-01-01T00:00:00Z".into();
+        let all = read_all(&mailbox, known, 0)?;
+        assert_eq!((listed(&all), all.hidden.any()), (ids.clone(), false));
+        assert!(all.jobs.iter().all(|j| j.state == "queued") && all.jobs[0].elapsed_sec > 3600);
+        // A job that has moved on is read again.
+        mailbox.cancel_task(&ids[QUEUED])?;
+        let later = read_all(&mailbox, all.jobs, 0)?;
+        assert_eq!(later.jobs.last().map(|j| (j.task_id.as_str(), j.state.as_str())), Some(("job100", "canceled")));
+        assert_eq!(later.jobs.len(), ids.len());
+        Ok(())
+    }
+
+    #[test]
+    fn half_a_page_up_and_down_returns_to_the_same_place() {
+        let mut data = data(1, 1, 0);
+        data.open.as_mut().unwrap().log.lines = (0..100).map(|i| format!("short {i}")).collect();
+        let mut ui = Ui::default();
+        [Key::Down, Key::Open].into_iter().for_each(|key| ui.press(key, &data, 10));
+        let end = text(&data, &ui, (100, 30));
+        ui.press(Key::HalfUp, &data, 10);
+        assert_ne!(text(&data, &ui, (100, 30)), end);
+        ui.press(Key::HalfDown, &data, 10);
+        assert_eq!(text(&data, &ui, (100, 30)), end);
+    }
+
+    #[test]
+    fn pages_of_a_log_skip_no_line_even_if_lines_wrap() {
+        let data = data(1, 1, 0);
+        for size in [(100, 30), (120, 40), (300, 90)] {
+            let mut ui = Ui::default();
+            [Key::Down, Key::Open].into_iter().for_each(|key| ui.press(key, &data, 10));
+            // The first and the last line that are completely on the screen.
+            let shown = |ui: &Ui| {
+                let text = text(&data, ui, size);
+                let number = |line: &str| line.strip_prefix("line ")?.split(' ').next()?.parse::<usize>().ok();
+                let numbers: Vec<_> = text.lines().filter_map(number).collect();
+                (numbers[0], numbers[numbers.len() - 1])
+            };
+            let mut now = shown(&ui);
+            assert_eq!(now.1, 499);
+            while now.0 > 0 {
+                ui.press(Key::HalfUp, &data, 10);
+                let half = shown(&ui);
+                assert!(half.1 < now.1 && half.1 >= now.0, "{size:?} {now:?} {half:?}");
+                ui.press(Key::HalfDown, &data, 10);
+                now = shown(&ui);
+                ui.press(Key::PageUp, &data, 10);
+                let above = shown(&ui);
+                assert!(above.0 < now.0 && above.1 + 1 >= now.0, "{size:?} {now:?} {above:?}");
+                now = above;
+            }
+            while now.1 < 499 {
+                ui.press(Key::PageDown, &data, 10);
+                let below = shown(&ui);
+                assert!(below.1 > now.1 && below.0 <= now.1 + 1, "{size:?} {now:?} {below:?}");
+                now = below;
+            }
+        }
     }
 }

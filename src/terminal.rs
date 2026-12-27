@@ -9,12 +9,19 @@ use crate::output::interactive;
 pub(crate) enum Key {
     Up,
     Down,
+    Left,
+    Right,
     PageUp,
     PageDown,
+    HalfUp,
+    HalfDown,
     Top,
     Bottom,
     Tab,
+    BackTab,
     Open,
+    Expand,
+    ExpandAll,
     Back,
     Quit,
 }
@@ -28,7 +35,7 @@ impl FullScreen {
     pub(crate) fn open() -> Result<Self> {
         ensure!(
             interactive(io::stdin()) && interactive(io::stdout()),
-            "the dashboard needs a terminal. Use `podly cluster nodes` and `podly cluster status` instead, with --json in scripts"
+            "the dashboard needs a terminal. Use `podly cluster workers` and `podly cluster status` instead, with --json in scripts"
         );
         // SAFETY: plain C structures, filled in by the first call.
         let (before, set) = unsafe {
@@ -103,17 +110,22 @@ fn parse(mut bytes: &[u8]) -> Vec<Key> {
         (b"j", Key::Down),
         (b"\x1b[5~", Key::PageUp),
         (b"\x1b[6~", Key::PageDown),
+        (b"u", Key::HalfUp),
+        (b"d", Key::HalfDown),
         (b"\x1b[H", Key::Top),
         (b"g", Key::Top),
         (b"\x1b[F", Key::Bottom),
         (b"G", Key::Bottom),
         (b"\t", Key::Tab),
+        (b"\x1b[Z", Key::BackTab),
+        (b" ", Key::Expand),
+        (b"e", Key::ExpandAll),
         (b"\r", Key::Open),
         (b"\n", Key::Open),
-        (b"\x1b[C", Key::Open),
-        (b"\x1bOC", Key::Open),
-        (b"\x1b[D", Key::Back),
-        (b"\x1bOD", Key::Back),
+        (b"\x1b[C", Key::Right),
+        (b"\x1bOC", Key::Right),
+        (b"\x1b[D", Key::Left),
+        (b"\x1bOD", Key::Left),
         (b"\x7f", Key::Back),
         (b"q", Key::Quit),
     ];
@@ -145,6 +157,8 @@ fn parse(mut bytes: &[u8]) -> Vec<Key> {
 fn keys_survive_unknown_sequences() {
     assert_eq!(parse(b"\x1b[A\x1bOBj\r"), [Key::Up, Key::Down, Key::Down, Key::Open]);
     assert_eq!(parse(b"\x1b"), [Key::Back]);
+    assert_eq!(parse(b"\t\x1b[Z"), [Key::Tab, Key::BackTab]);
+    assert_eq!(parse(b" e"), [Key::Expand, Key::ExpandAll]);
     // Delete, Shift-F5 and a letter without a meaning.
     assert_eq!(parse(b"\x1b[3~\x1b[15;2~xq"), [Key::Quit]);
 }

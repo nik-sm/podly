@@ -32,7 +32,7 @@ nvidia-smi -L >/dev/null 2>&1 && gpus=auto
 worker oak --cpus 6 --ram-gb 8 --gpus "$gpus"
 worker elm --cpus 2 --ram-gb 4 --gpus none
 worker ash --cpus 2 --ram-gb 4 --gpus none
-until (($("$podly" cluster nodes --json 2>/dev/null | grep -c '"effective_state": "online"') == 3)); do sleep 0.1; done
+until (($("$podly" cluster workers --json 2>/dev/null | grep -c '"effective_state": "online"') == 3)); do sleep 0.1; done
 
 # Load and memory that rise and fall, to give the charts something to show.
 cat >train.sh <<'JOB'
@@ -56,15 +56,15 @@ JOB
 echo '{"batch_size": 32}' >config.json
 # Several jobs share one machine.
 for seed in 7 8; do
-    submit --name "train-seed-$seed" --node oak --ram-gb 1 --input config.json --env "SEED=$seed" --time-limit 1h train.sh
+    submit --name "train-seed-$seed" --worker oak --ram-gb 1 --input config.json --env "SEED=$seed" --time-limit 1h train.sh
 done
-submit --name evaluate --node oak --cpus 2 --ram-gb 2 --cmd 'for i in $(seq 1000); do echo "batch $i ok"; for ((k = 0; k < 90000; k++)); do :; done; [ $((i % 10)) != 0 ] || echo "batch $i was slow" >&2; sleep 0.5; done'
-submit --name download --node oak --ram-gb 1 --cmd 'for i in $(seq 1000); do printf "\r%d%%" $((i / 10)); sleep 2; done; echo'
-submit --name prepare-data --node elm --cmd 'for i in $(seq 1000); do echo "chunk $i"; sleep 1; done'
+submit --name evaluate --worker oak --cpus 2 --ram-gb 2 --cmd 'for i in $(seq 1000); do echo "batch $i ok"; for ((k = 0; k < 90000; k++)); do :; done; [ $((i % 10)) != 0 ] || echo "batch $i was slow" >&2; sleep 0.5; done'
+submit --name download --worker oak --ram-gb 1 --cmd 'for i in $(seq 1000); do printf "\r%d%%" $((i / 10)); sleep 2; done; echo'
+submit --name prepare-data --worker elm --cmd 'for i in $(seq 1000); do echo "chunk $i"; sleep 1; done'
 submit --name bad-input --cmd 'echo "missing column: price" >&2; exit 7'
 submit --name needs-64-cpus --cpus 64 --cmd true
 sleep 2
-submit --name whole-machine --node elm --exclusive --cmd true
+submit --name whole-machine --worker elm --exclusive --cmd true
 # Keep something happening.
 n=0
 while sleep 6; do

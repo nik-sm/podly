@@ -6,7 +6,7 @@ They cover small configurations exhaustively. **They do not prove the properties
 | Check | Coverage |
 |---|---|
 | Models in TLA+, checked with TLC | Every order of crashes, delays and lost replies, for a few workers and jobs |
-| [One test of the real scheduling rules](../tests/scheduler_rules.rs) | Every order of every request for two jobs and three workers, in the Rust code that podly runs |
+| [Tests of the real scheduling rules](../tests/scheduler_rules.rs) | Every order of every request for two jobs and three workers, and for dependent jobs with resubmission, in the Rust code that podly runs |
 | Other tests | The rest of the Rust code, traces replayed against the models, real processes and real Podman |
 
 The models describe the rules, not the Rust code. We compare the two by review and with replayed traces.
@@ -42,6 +42,7 @@ The `.sh` file in each folder lists all cases. Some cases are expected to fail: 
 | [Rules](scheduler/Rules.tla), [Scheduler](scheduler/Scheduler.tla) | Can two workers own one name? Can a job be claimed or authorized twice? Do reservations fit? |
 | [Client](scheduler/Client.tla) | Can a late or repeated request take effect twice, or bypass a newer decision? |
 | [Replay](scheduler/Replay.tla) | Prints a trace that the Rust tests must reproduce |
+| [Depends](scheduler/Depends.tla), [DependsReplay](scheduler/DependsReplay.tla) | Can a job start before all upstream jobs have succeeded? Can a job wait forever? Can a job miss that an upstream job was resubmitted? The model also prints a trace for the Rust tests |
 
 **Workers and jobs.** Compare with [worker.rs](../src/worker.rs), [supervisor.rs](../src/worker/supervisor.rs) and [place.rs](../src/worker_cmd/place.rs).
 
