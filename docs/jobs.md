@@ -62,6 +62,7 @@ podly cluster submit --worktree . --wait \
 - **Not included:** deleted files, ignored files, `.git`, and other git repositories inside the folder. `submit` lists the skipped repositories.
 - To send an ignored file, such as a dataset, use `--input`.
 - `submit` does not stage or change anything in your repository.
+- **Incremental builds** need the same path in every job, but every job has its own folder. Move the files to a fixed path first: `mv worktree /tmp/src && cd /tmp/src`. `/tmp` is private to the job. For Cargo, also set `CARGO_TARGET_DIR` to a folder on a [volume of the worker](workers.md#2-start).
 - Check that new files contain no secrets. `--dry-run` shows the number of files and their total size.
 - The worker's image must contain your build tools. Add them in [`.podly/Containerfile`](sandbox.md#6-settings-for-a-project) of the worker's project.
 

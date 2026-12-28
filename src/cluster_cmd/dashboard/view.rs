@@ -8,7 +8,7 @@ use super::{Chart, Data, FILES, Item, Level, OpenJob, PANES, Past, STDERR, TaskR
 use crate::{
     cluster_cmd::{TASK_COLUMNS, count, describe, task_cells},
     mailbox::{LoadHistory, TerminalStatus, WorkerStatus, effective_worker_state, heartbeat_age_sec, join_u32},
-    output::{format_duration, heading, hint, ink, shorten, state, table},
+    output::{escape_end, format_duration, heading, hint, ink, shorten, state, table, without_styles},
 };
 
 const SMALLEST: (usize, usize) = (100, 30);
@@ -109,31 +109,6 @@ fn fit(line: &str, columns: usize) -> String {
         }
         used += c.width().unwrap_or(0);
         if used <= columns {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// The rest of an escape sequence, up to the letter that ends it.
-fn escape_end(chars: &mut std::str::Chars<'_>) -> String {
-    let mut rest = String::new();
-    for c in chars {
-        rest.push(c);
-        if c.is_ascii_alphabetic() {
-            break;
-        }
-    }
-    rest
-}
-
-pub(super) fn without_styles(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            escape_end(&mut chars);
-        } else {
             out.push(c);
         }
     }

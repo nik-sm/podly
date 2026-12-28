@@ -106,7 +106,7 @@ pub fn cluster_cancel(mailbox: &Mailbox, ids: &[String], json: bool) -> Result<i
     if !left.is_empty() {
         let left: Vec<_> = left.iter().map(|id| task_argument(id)).collect();
         notice(format_args!(
-            "{} can no longer start, because an upstream job was canceled. To cancel the downstream jobs too, run `podly cluster cancel {}`",
+            "{} can no longer start, because an upstream job was canceled. Resubmit the canceled job, or cancel the downstream jobs too with `podly cluster cancel {}`",
             count(left.len() as u64, "downstream job"),
             left.join(" ")
         ));

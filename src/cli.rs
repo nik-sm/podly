@@ -293,7 +293,9 @@ pub enum ClusterSubcommand {
     },
     /// Cancel one or more queued or running jobs
     ///
-    /// Try each ID independently. Exit 1 if any request fails.
+    /// Try each ID independently. Exit 1 if any request fails. To change a
+    /// queued job, use `podly cluster resubmit ID` instead: the new job keeps
+    /// the place in the queue.
     Cancel {
         /// One or more job IDs to cancel
         #[arg(required = true, value_name = "ID")]
@@ -567,6 +569,13 @@ pub(crate) fn install_stop_flag() -> Arc<AtomicBool> {
     stop
 }
 
+/// The other pages are not part of the program, so link to those of this version.
+#[cfg(target_os = "linux")]
+fn spec_text() -> String {
+    let docs = concat!("](", env!("CARGO_PKG_REPOSITORY"), "/blob/v", env!("CARGO_PKG_VERSION"), "/docs/");
+    TASK_SPEC_MD.replace("](", docs)
+}
+
 #[cfg(target_os = "linux")]
 fn dispatch_cluster(cmd: ClusterSubcommand, mailbox: Option<&Path>, env: &dyn HostEnv, cwd: &Path) -> Result<i32> {
     let mb = || {
@@ -585,7 +594,7 @@ fn dispatch_cluster(cmd: ClusterSubcommand, mailbox: Option<&Path>, env: &dyn Ho
         anyhow::Ok(mailbox)
     };
     match cmd {
-        ClusterSubcommand::Spec => print!("{TASK_SPEC_MD}"),
+        ClusterSubcommand::Spec => print!("{}", spec_text()),
         ClusterSubcommand::Workers { json } => cluster_workers(&used()?, json)?,
         ClusterSubcommand::Submit(sub) => return cluster_submit(&mb()?, cwd, *sub),
         ClusterSubcommand::Status { task_id, all, json } => cluster_status(&used()?, task_id.as_deref(), all, json)?,

@@ -1491,6 +1491,12 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
     let active_mailbox = mounts.mailbox.or_else(|| resolve_optional_mailbox(None, &worker_cfg, env, true));
     let shared_data = if cluster_mounted { mounts.shared_data } else { worker_cfg.shared_data };
     let blocked = (up && settings.uses_proxy).then(|| blocked_list(runner, &names.proxy, 10)).filter(|s| !s.is_empty());
+    let inside = env.env_var("PODLY_SANDBOX").as_deref() == Some("1");
+    if inside {
+        notice(
+            "you are inside a sandbox. This describes a new sandbox that `podly run` would start here. For the sandbox you are in, run `podly info` on the host",
+        );
+    }
     if json {
         #[derive(Serialize)]
         struct Description<'a> {
@@ -1517,6 +1523,7 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
             mailbox: Option<&'a Path>,
             shared_data: Option<&'a Path>,
             cluster_defaults: Option<&'a Path>,
+            inside_sandbox: bool,
         }
         return print_json(&Description {
             name: &loc.name,
@@ -1542,6 +1549,7 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
             mailbox: active_mailbox.as_deref(),
             shared_data: shared_data.as_deref(),
             cluster_defaults: project_cluster_cfg.as_deref(),
+            inside_sandbox: inside,
         });
     }
 

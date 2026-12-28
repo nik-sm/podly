@@ -27,6 +27,8 @@
   - `podly commands --json` describes every argument and option. `podly commands cluster submit --json` describes one command. The field `flags` is now `options`.
 - **`wait`.** The exit code is 5 for a blocked job, and 3 if the mailbox folder does not exist. While a worker is silent, `wait` reports its jobs as `lost`, like `status`.
 - **Stopping.** `podly stop` and `podly worker stop` finish even if Podman reports an error after it has removed a container. On Ubuntu 26.04, Podman reports `kill network process: permission denied` when the last container stops.
+- **Job output.** `status`, `wait` and the job list remove color codes from the last lines of a job. Previously, they showed codes such as `[31m`. `GPU IDs` replaces `GPUs` for the numbers of the assigned GPUs.
+- **Inside a sandbox.** `podly info` says that it describes a new sandbox, not the current one. In JSON, `inside_sandbox` is true. `podly cluster spec` links to the pages on GitHub.
 - **Error checks.**
   - `submit --dry-run` refuses inputs that `submit` would refuse, such as unreadable files.
   - `status`, `logs`, `cancel` and `cleanup` refuse an empty mailbox folder, such as a share that is not mounted. Previously, these commands reported that there were no jobs.

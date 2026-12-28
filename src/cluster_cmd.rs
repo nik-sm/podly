@@ -17,7 +17,7 @@ use crate::{
         is_not_found, join_u32, validate_id, worker_matches_static, worker_or_null,
     },
     output::{
-        error, format_duration, heading, hint, kv, kv_join, kv_opt, notice, plain, plain_lines, print_json,
+        error, format_duration, heading, hint, kv, kv_join, kv_opt, log_line, log_lines, notice, plain, print_json,
         print_table, shorten, state,
     },
     scheduler::{Standing, State, Task, Terminal},
@@ -84,7 +84,7 @@ fn print_result(result: &TaskResult, output: Option<&Path>) {
     kv("Worker", &result.worker);
     kv("Exit code", fmt_exit_code(result.exit_code));
     kv("Time", fmt_elapsed(result.status.as_str(), result.elapsed_sec));
-    kv_opt("GPUs", (!result.gpus_assigned.is_empty()).then(|| join_u32(&result.gpus_assigned)));
+    kv_opt("GPU IDs", (!result.gpus_assigned.is_empty()).then(|| join_u32(&result.gpus_assigned)));
     kv_opt("Error", result.error.as_ref().map(plain));
     if result.output_error != result.error {
         kv_opt("Output error", result.output_error.as_ref().map(plain));
@@ -117,7 +117,7 @@ fn print_result(result: &TaskResult, output: Option<&Path>) {
         }
     }
     if !result.status.is_ok() && !result.stderr_tail.is_empty() {
-        println!("  stderr tail:\n{}", plain_lines(&result.stderr_tail));
+        println!("  stderr tail:\n{}", log_lines(&result.stderr_tail));
     }
 }
 
@@ -569,7 +569,7 @@ fn task_rows(
 
 fn task_row(mailbox: &Mailbox, id: &str) -> Result<TaskRow> {
     if let Some(res) = mailbox.read_task_result(id)? {
-        let said = res.stderr_tail.lines().rev().map(plain).find(|line| !line.trim().is_empty());
+        let said = res.stderr_tail.lines().rev().map(log_line).find(|line| !line.trim().is_empty());
         let summary = if res.status.is_ok() {
             count(res.output_files.len() as u64, "output file")
         } else if let Some(said) = said.filter(|_| res.exit_code.is_some() && res.output_error.is_none()) {
@@ -743,7 +743,7 @@ fn show_task_detail(mailbox: &Mailbox, id: &str, as_json: bool) -> Result<()> {
             }
             kv("Last update", describe::time(&st.updated_utc));
             kv("Elapsed then", format_duration(st.elapsed_sec));
-            kv_opt("GPUs", (!st.gpus_assigned.is_empty()).then(|| join_u32(&st.gpus_assigned)));
+            kv_opt("GPU IDs", (!st.gpus_assigned.is_empty()).then(|| join_u32(&st.gpus_assigned)));
         }
     } else if let Some(snapshot) = scheduling {
         snapshot.print();
@@ -1090,7 +1090,7 @@ fn print_wait_results(results: &[&Finished], single_task: bool, as_json: bool) -
         print_result(r, output_directory.as_deref());
         print_next(id, r, resubmitted_as.is_some());
         if !r.stdout_tail.is_empty() {
-            println!("  last lines of output:\n{}", plain_lines(&r.stdout_tail));
+            println!("  last lines of output:\n{}", log_lines(&r.stdout_tail));
         }
     }
     Ok(())

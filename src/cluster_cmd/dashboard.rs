@@ -611,9 +611,9 @@ mod tests {
         let lines = view::frame(data, ui, size, Duration::from_secs(2));
         assert!(lines.len() <= size.1, "{size:?}");
         for line in &lines {
-            assert!(size.0 < 100 || view::without_styles(line).chars().count() <= size.0, "{size:?} {line}");
+            assert!(size.0 < 100 || crate::output::without_styles(line).chars().count() <= size.0, "{size:?} {line}");
         }
-        view::without_styles(&lines.join("\n"))
+        crate::output::without_styles(&lines.join("\n"))
     }
 
     #[test]

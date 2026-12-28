@@ -1145,6 +1145,21 @@ fn an_older_mailbox_is_refused_and_left_alone() {
 }
 
 #[test]
+fn info_and_the_job_reference_make_sense_inside_a_sandbox() {
+    let tmp = tempfile::tempdir().unwrap();
+    let info = |inside: &str| {
+        let out = host_cli(tmp.path()).env("PODLY_SANDBOX", inside).args(["info", "--json"]).output().unwrap();
+        let told = String::from_utf8(out.stderr.clone()).unwrap();
+        (json(out, 0)["inside_sandbox"].as_bool().unwrap(), told.contains("run `podly info` on the host"))
+    };
+    assert_eq!((info("1"), info("")), ((true, true), (false, false)));
+    // Whoever reads this has no other page at hand.
+    let spec = String::from_utf8(host_cli(tmp.path()).args(["cluster", "spec"]).output().unwrap().stdout).unwrap();
+    let links: Vec<_> = spec.split("](").skip(1).collect();
+    assert!(!links.is_empty() && links.iter().all(|link| link.starts_with("https://github.com/")), "{links:?}");
+}
+
+#[test]
 fn an_empty_folder_does_not_look_like_a_mailbox_without_jobs() {
     let tmp = tempfile::tempdir().unwrap();
     let empty = tmp.path().join("mb");
@@ -1429,7 +1444,7 @@ fn the_list_shows_the_last_error_line_of_a_failed_script() {
         fail("warning: x\nversion.txt must start with a number\n\n", Some(1), None),
         "version.txt must start with a number"
     );
-    assert!(!fail("\x1b[31merror\x1b[0m\n", Some(1), None).contains('\x1b'));
+    assert_eq!(fail("\x1b[31merror\x1b[0m\n", Some(1), None), "error");
     assert!(fail(&"long ".repeat(100), Some(1), None).chars().count() <= 100);
     for summary in [fail("\n", Some(1), None), fail("noise", None, None), fail("noise", Some(0), Some("disk full"))] {
         assert_eq!(summary, "the script exited with code 1");

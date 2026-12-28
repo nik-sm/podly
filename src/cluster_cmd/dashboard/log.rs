@@ -8,8 +8,7 @@ use std::{
 
 use anyhow::Result;
 
-use super::view::without_styles;
-use crate::output::plain;
+use crate::output::log_line;
 
 const FIRST: u64 = 128 * 1024;
 /// More than anybody reads here. `podly cluster logs` has the rest.
@@ -135,13 +134,8 @@ impl Log {
     }
 }
 
-/// A line as a terminal shows it once it is complete.
 fn clean(line: &[u8]) -> String {
-    let line = String::from_utf8_lossy(line);
-    // A progress bar rewrites its line. Only the last state counts.
-    let line = line.trim_end_matches(['\n', '\r']);
-    let line = line.rsplit('\r').next().unwrap_or_default();
-    plain(without_styles(line).replace('\t', "    "))
+    log_line(&String::from_utf8_lossy(line))
 }
 
 #[cfg(test)]

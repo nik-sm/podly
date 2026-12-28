@@ -72,6 +72,7 @@ With `--require-output FILE`, the job fails if that file is missing.
 **Files of upstream jobs.** `--after ID/FILE` copies the file or folder `FILE` from the `output/` of job `ID` to `input/`. `FILE` is relative to `output/`, as in `output_files`. If job `ID` succeeded without writing `FILE`, the downstream job fails.
 
 **Your project.** A job cannot access the folder from which you submitted it. `--worktree DIR` copies a folder of a git repository, as it is on disk, to `worktree/`. The copy includes uncommitted and new files. The copy excludes deleted files, ignored files and `.git`. Links are copied as links. All files get new modification times.
+The path of `worktree/` is different in every job. Some build caches, such as incremental builds of Cargo, only work if the path stays the same. Use a fixed path for them: `mv worktree /tmp/src && cd /tmp/src`.
 
 **Inputs.** `--input PATH` copies a file or folder to `input/`. Links are replaced by the files they point to. Each input needs a different name.
 

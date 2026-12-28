@@ -134,6 +134,43 @@ pub(crate) fn plain(text: impl Display) -> String {
     text.to_string().replace(|c: char| c.is_control() || turns(c), " ")
 }
 
+/// The rest of an escape sequence, up to the letter that ends it.
+pub(crate) fn escape_end(chars: &mut std::str::Chars<'_>) -> String {
+    let mut rest = String::new();
+    for c in chars {
+        rest.push(c);
+        if c.is_ascii_alphabetic() {
+            break;
+        }
+    }
+    rest
+}
+
+pub(crate) fn without_styles(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            escape_end(&mut chars);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A line of a log as a terminal shows it once it is complete, without colors.
+pub(crate) fn log_line(line: &str) -> String {
+    // A progress bar rewrites its line. Only the last state counts.
+    let line = line.trim_end_matches(['\n', '\r']);
+    let line = line.rsplit('\r').next().unwrap_or_default();
+    plain(without_styles(line).replace('\t', "    "))
+}
+
+pub(crate) fn log_lines(text: &str) -> String {
+    text.split('\n').map(log_line).collect::<Vec<_>>().join("\n")
+}
+
 pub(crate) fn plain_lines(text: &str) -> String {
     text.split('\n').map(plain).collect::<Vec<_>>().join("\n")
 }
@@ -187,4 +224,5 @@ fn names_cannot_break_the_layout() {
     // Headings can contain terminal styling. Check the sanitized data row.
     assert_eq!(out.lines().nth(1), Some("a [31m b  1"));
     assert_eq!(plain("a\u{202e}b\u{2066}é"), "a b é");
+    assert_eq!(log_lines("\u{1b}[2mdim\u{1b}[0m text\n10%\r20%\n\u{1b}["), "dim text\n20%\n");
 }
