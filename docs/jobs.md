@@ -237,7 +237,7 @@ podly cluster cleanup brisk-fern-482           # a single job
 `podly cluster dashboard` shows all machines and jobs. The bottom line lists the keys. The terminal must be at least 100x30 characters.
 
 - The job list contains all running and queued jobs and the latest 50 finished jobs. Press ↓ on the last job to load 50 more finished jobs. A long queue takes a moment to load.
-- Space shows or hides the charts of the selected worker. `e` shows or hides the charts of all workers.
+- Space shows or hides the charts of the selected worker. `e` shows or hides the charts of all workers. In the overview, all charts have the same size and time axis, so you can compare workers.
 - The page of a worker shows its load, its jobs and its resources.
 - A job shows its settings, load, output and files, and why it is waiting or failed.
 - 100% is what the worker offers or the job reserved. Usage can exceed that.

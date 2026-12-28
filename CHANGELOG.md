@@ -14,7 +14,7 @@
 - **Base image.** New tools include `make`, `patch`, `rsync`, `sqlite3`, `unzip`, `xz` and `zstd`, and Python's pip, venv and YAML. tmux now comes from Debian backports, so that pasting several lines into Claude Code no longer inserts `[27;5;106~`. Run `podly build` to update the image. The sandbox guide and `podly init` show how to add compilers and Node.js to a project.
 - **Dashboard.**
   - A colored frame marks the active list. Shift+Tab selects the previous list. Only Enter opens an item, and only Esc or Backspace goes back.
-  - Space shows or hides the charts of the selected worker in the overview. `e` shows or hides the charts of all workers.
+  - Space shows or hides the charts of the selected worker in the overview. `e` shows or hides the charts of all workers. All charts in the overview have the same size and time axis.
   - The job list contains all queued jobs. ↓ on the last job loads older finished jobs. The list shows when each job started and the last error line of failed scripts.
   - On a job page, ← and → switch between logs, files and script, and `d` and `u` scroll by half a page. Page Up and Page Down no longer skip lines. The page shows when the job was submitted, started and finished, in UTC.
 - **JSON.**

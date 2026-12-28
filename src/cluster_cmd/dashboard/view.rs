@@ -1,5 +1,5 @@
 //! Turn the current data into the lines of one screen.
-use std::{io, time::Duration};
+use std::{io, slice, time::Duration};
 
 use clap::builder::styling::{Ansi256Color, AnsiColor, Style};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -212,7 +212,6 @@ fn overview(data: &Data, ui: &Ui, level: Option<&Level>, columns: usize, space: 
     let open = data.workers.iter().filter(|n| ui.expanded.contains(&n.worker)).count();
     // Charts may take most of the screen, but not all of it.
     let most = if open > 0 { room - jobs.min(room / 3) } else { (room / 3).max(room.saturating_sub(jobs)) };
-    let for_charts = most.saturating_sub(workers).checked_div(open).unwrap_or(0).clamp(3, 10);
 
     let table = |meter| {
         let rows: Vec<_> = data.workers.iter().map(|n| worker_cells(data, n, meter)).collect();
@@ -226,10 +225,12 @@ fn overview(data: &Data, ui: &Ui, level: Option<&Level>, columns: usize, space: 
     let mut lines = lines.into_iter();
     let header = lines.next();
     let charts = |n: &WorkerStatus| match ui.expanded.contains(&n.worker) {
-        true => panels(&worker_charts(data, n), columns.saturating_sub(LIST_MARGIN), for_charts),
+        true => worker_charts(data, n),
         false => Vec::new(),
     };
-    let items: Vec<_> = lines.zip(data.workers.iter().map(charts)).collect();
+    let charts: Vec<_> = data.workers.iter().map(charts).collect();
+    let grid = Grid::new(&charts, columns.saturating_sub(LIST_MARGIN), most.saturating_sub(workers));
+    let items: Vec<_> = lines.zip(charts.iter().map(|charts| panels(charts, &grid))).collect();
     let height = items.iter().map(|(_, charts)| 1 + charts.len()).sum::<usize>().min(most) + LIST_EDGES;
     let selected_worker = Some(selected).filter(|i| *i < workers);
     let mut out = list_with_details("WORKERS", header, items, selected_worker, columns, height);
@@ -358,7 +359,7 @@ fn worker(data: &Data, name: &str, ui: &Ui, level: Option<&Level>, columns: usiz
         String::new(),
     ];
     let charts = worker_charts(data, n);
-    out.extend(panels(&charts, columns, space / 2));
+    out.extend(panels(&charts, &Grid::new(slice::from_ref(&charts), columns, space / 2)));
     out.push(String::new());
     let height = space.saturating_sub(out.len());
     let jobs = data.jobs.iter().filter(|j| j.worker == n.worker);
@@ -400,7 +401,7 @@ fn job(data: &Data, id: &str, ui: &Ui, level: Option<&Level>, columns: usize, sp
             ];
             let mine = |c: &Chart<'_>| usage.gpus.iter().any(|gpu| c.label == format!("GPU{gpu}"));
             charts.extend(data.charts(n).into_iter().filter(mine));
-            out.extend(panels(&charts, columns, left));
+            out.extend(panels(&charts, &Grid::new(slice::from_ref(&charts), columns, left)));
         }
     }
     let height = space.saturating_sub(out.len() + 1);
@@ -552,16 +553,36 @@ fn wrap(line: &str, columns: usize) -> Vec<String> {
     rows
 }
 
-/// Framed charts side by side, in at most `budget` lines if they can be that small.
-fn panels(charts: &[Chart<'_>], columns: usize, budget: usize) -> Vec<String> {
-    let across = |width: usize| (columns / width).clamp(1, charts.len().max(1));
-    // Narrow charts are better than none at all for a machine with many GPUs.
-    let fits = |n: &usize| charts.len().div_ceil(*n) * 3 <= budget;
-    let across = (across(50)..=across(25)).find(fits).unwrap_or(across(25));
-    let height = (budget / charts.len().div_ceil(across).max(1)).saturating_sub(2).clamp(1, 8);
-    // All charts share the time axis of the first. It covers the whole past,
-    // so it shows a new job in detail and shrinks as the job goes on.
-    let recorded = charts.first().and_then(|c| c.past).map_or(0, |p| p.series.len());
+/// The size of all charts on a page. The charts of several machines line up, and
+/// a moment is at the same place in all of them.
+struct Grid {
+    columns: usize,
+    across: usize,
+    height: usize,
+    recorded: usize,
+}
+
+impl Grid {
+    /// The machine with the most charts sets the number of columns. Together the
+    /// charts take at most `budget` lines, if they can be that small.
+    fn new(machines: &[Vec<Chart<'_>>], columns: usize, budget: usize) -> Self {
+        let most = machines.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        let across = |width: usize| (columns / width).clamp(1, most);
+        let rows = |across: usize| machines.iter().map(|charts| charts.len().div_ceil(across)).sum::<usize>().max(1);
+        // Narrow charts are better than none at all for a machine with many GPUs.
+        let across = (across(50)..=across(25)).find(|n| rows(*n) * 3 <= budget).unwrap_or(across(25));
+        let height = (budget / rows(across)).saturating_sub(2).clamp(1, 8);
+        // The time axis covers the whole past, so it shows a new job in detail
+        // and shrinks as the job goes on.
+        let recorded = |charts: &Vec<Chart<'_>>| Some(charts.first()?.past?.series.len());
+        let recorded = machines.iter().filter_map(recorded).max().unwrap_or(0);
+        Self { columns, across, height, recorded }
+    }
+}
+
+/// Framed charts side by side. Those that do not fit go below.
+fn panels(charts: &[Chart<'_>], grid: &Grid) -> Vec<String> {
+    let Grid { columns, across, height, recorded } = *grid;
     let mut out = Vec::new();
     for group in charts.chunks(across) {
         let mut lines = vec![String::new(); height + 2];

@@ -697,6 +697,8 @@ mod tests {
 
     #[test]
     fn charts_open_below_workers_and_leave_room_for_jobs() {
+        // A second can pass between two screens.
+        let text = |data: &Data, ui: &Ui, size| text(data, ui, size).replace("1s ago", "0s ago");
         for size in [(100, 30), (120, 40), (300, 90)] {
             for (workers, jobs, gpus) in [(1, 1, 0), (2, 70, 1), (3, 5, 2), (40, 70, 0), (2, 70, 16)] {
                 let data = data(workers, jobs, gpus);
@@ -728,6 +730,34 @@ mod tests {
                 ui.press(Key::ExpandAll, &data, 10);
                 assert!(!text(&data, &ui, size).contains("now ─╯"));
             }
+        }
+    }
+
+    #[test]
+    fn charts_of_different_machines_line_up() {
+        for size in [(100, 30), (120, 40), (170, 45), (220, 60), (300, 90)] {
+            let mut data = data(4, 20, 1);
+            // No GPU, one, and more than fit into a row.
+            data.workers[1].gpu_usage.clear();
+            let many = (0..8).map(|id| (id, GpuUsage::default())).collect();
+            data.workers[3].gpu_usage = many;
+            // A worker that has just started has a shorter past.
+            let new = data.workers[1].instance_id.clone();
+            data.loads.get_mut(&new).unwrap().series.insert("CPU".into(), "I".repeat(8));
+            let mut ui = Ui::default();
+            ui.follow(&data);
+            ui.press(Key::ExpandAll, &data, 10);
+            let shown = text(&data, &ui, size);
+            let column =
+                |line: &str, title: &str| line.find(title).map(|at| line.get(..at).unwrap_or_default().chars().count());
+            let places = |title: &str| shown.lines().filter_map(|line| column(line, title)).collect::<BTreeSet<_>>();
+            for title in ["╭─ CPU", "╭─ RAM", "╭─ GPU0"] {
+                assert_eq!(places(title).len(), 1, "{size:?} {title}\n{shown}");
+            }
+            // Same width and time axis, except where nothing was measured.
+            let first = |line: &str| Some(line.split_once("╰─")?.1.split_once('╯')?.0.to_owned());
+            let axes: BTreeSet<_> = shown.lines().filter_map(first).filter(|axis| axis.contains("ago")).collect();
+            assert_eq!(axes.len(), 1, "{size:?} {axes:?}\n{shown}");
         }
     }
 
