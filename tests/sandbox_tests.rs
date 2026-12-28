@@ -45,6 +45,8 @@ struct FakePodmanState {
     fail_worker: bool,
     fail_inspect: bool,
     fail_remove: bool,
+    /// Removes the container, but still reports an error.
+    fail_cleanup: bool,
     replaced_recipe: bool,
     containers: BTreeMap<String, Container>,
     volumes: BTreeMap<String, String>,
@@ -270,7 +272,7 @@ impl Podman for FakePodman {
             ["rm", .., _] if st.fail_remove => status(false),
             ["rm", "-f", .., name] | ["rm", name] => {
                 st.containers.remove(*name);
-                ok(String::new())
+                status(!st.fail_cleanup)
             }
             _ => ok(String::new()),
         }
@@ -1560,6 +1562,32 @@ fn reentry_rejects_retargeted_links_and_writable_shared_data() {
         shared["RW"] = true.into();
     }
     assert_error(ctx.cli(&project, &cluster), "podly stop");
+}
+
+#[test]
+fn a_removed_container_counts_even_if_podman_could_not_clean_up_after_it() {
+    let ctx = TestCtx::new();
+    let project = ctx.dir("demo");
+    let names = podly::sandbox::SessionNames::new(&ctx.paths.state_dir, &WorkspaceLocation::locate(&project).name);
+    ctx.cli(&project, &["run"]).unwrap();
+    assert_eq!(ctx.runner.state.lock().containers.len(), 2);
+    ctx.runner.state.lock().fail_cleanup = true;
+    ctx.cli(&project, &["stop"]).unwrap();
+    // Nothing is left for a second try.
+    let state = ctx.runner.state.lock();
+    assert!(state.containers.is_empty() && state.networks.is_empty() && !names.session_dir.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_stops_even_if_podman_could_not_clean_up_after_it() {
+    let ctx = TestCtx::with_mailbox();
+    let online: Vec<_> = REGISTER.iter().copied().filter(|arg| *arg != "--offline").collect();
+    ctx.run(&online).unwrap();
+    ctx.runner.state.lock().fail_cleanup = true;
+    ctx.run(&["worker", "stop"]).unwrap();
+    let state = ctx.runner.state.lock();
+    assert!(state.containers.is_empty() && state.networks.is_empty());
 }
 
 #[test]

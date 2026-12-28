@@ -10,6 +10,8 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::output::notice;
+
 /// Fluent builder for subprocess argument lists.
 #[derive(Debug, Clone, Default)]
 pub struct ArgList(Vec<String>);
@@ -58,6 +60,12 @@ impl CmdOutput {
         self.code == 0
     }
 
+    /// Podman logs its own cleanup before it says what went wrong.
+    fn reason(&self) -> &str {
+        let start = if self.stderr.starts_with("Error: ") { 0 } else { self.stderr.find("\nError: ").unwrap_or(0) };
+        self.stderr.get(start..).unwrap_or_default().trim()
+    }
+
     pub fn nonempty_lines(&self) -> Vec<String> {
         self.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).map(ToOwned::to_owned).collect()
     }
@@ -98,11 +106,21 @@ pub trait Podman: Send + Sync {
         } else {
             ""
         };
-        // Podman logs its own cleanup before it says what went wrong.
-        let start = if out.stderr.starts_with("Error: ") { 0 } else { out.stderr.find("\nError: ").unwrap_or(0) };
-        let reason = out.stderr.get(start..).unwrap_or_default().trim();
-        ensure!(out.success(), "{context}: {reason}{fix}");
+        ensure!(out.success(), "{context}: {}{fix}", out.reason());
         Ok(out)
+    }
+
+    /// Remove a container for good. Podman also fails if it did remove the
+    /// container and only its own cleanup went wrong. On Ubuntu 26.04, AppArmor
+    /// keeps Podman from ending the network process of the last container.
+    fn remove(&self, args: &[&str], id: &str, context: &str) -> Result<()> {
+        let out = self.output(&[&["rm", "-f"], args, &[id]].concat())?;
+        if !out.success() {
+            let gone = self.output(&["container", "exists", id])?.code == 1;
+            ensure!(gone, "{context}: {}", out.reason());
+            notice(format_args!("the container is removed, but Podman could not clean up after it. {}", out.reason()));
+        }
+        Ok(())
     }
 
     fn inspect(&self, kind: &str, fmt: &str, name: &str) -> Option<String> {

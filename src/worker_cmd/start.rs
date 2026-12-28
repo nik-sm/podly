@@ -291,8 +291,9 @@ pub(super) fn finish(runner: &dyn Podman, names: &SessionNames, name: &str, c: &
             mb.root().display()
         )
     })?;
-    runner.checked(
-        &["rm", "-f", &c.id],
+    runner.remove(
+        &[],
+        &c.id,
         &format!("cannot remove the stopped container. Run `podman rm -f {}`, then repeat this", names.agent),
     )?;
     cleanup_session(runner, names, SessionOwner::Worker(name))

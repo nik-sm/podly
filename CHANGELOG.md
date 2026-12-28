@@ -26,6 +26,7 @@
   - `cpus_used` and `ram_gb_used` replace the percentages, for each worker and for each job. While an exclusive job runs, its worker reports no free CPUs, RAM or GPUs.
   - `podly commands --json` describes every argument and option. `podly commands cluster submit --json` describes one command. The field `flags` is now `options`.
 - **`wait`.** The exit code is 5 for a blocked job, and 3 if the mailbox folder does not exist. While a worker is silent, `wait` reports its jobs as `lost`, like `status`.
+- **Stopping.** `podly stop` and `podly worker stop` finish even if Podman reports an error after it has removed a container. On Ubuntu 26.04, Podman reports `kill network process: permission denied` when the last container stops.
 - **Error checks.**
   - `submit --dry-run` refuses inputs that `submit` would refuse, such as unreadable files.
   - `status`, `logs`, `cancel` and `cleanup` refuse an empty mailbox folder, such as a share that is not mounted. Previously, these commands reported that there were no jobs.

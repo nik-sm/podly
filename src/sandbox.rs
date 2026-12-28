@@ -175,8 +175,7 @@ impl Container {
     }
 
     fn remove(&self, runner: &dyn Podman, timeout: &str) -> Result<()> {
-        runner.checked(&["rm", "-f", "-t", timeout, &self.id], &format!("cannot remove {}", self.id))?;
-        Ok(())
+        runner.remove(&["-t", timeout], &self.id, &format!("cannot remove {}", self.id))
     }
 }
 
