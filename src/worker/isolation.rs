@@ -5,6 +5,10 @@ use std::{ffi::CString, fs, io, os::unix::ffi::OsStrExt, path::Path, ptr};
 
 use anyhow::{Context, Result, ensure};
 
+/// Where every ordinary job of a registered worker finds its folder. Build
+/// tools such as Cargo, CMake and ccache reuse earlier work only at the same path.
+const JOB: &str = "/podly-scratch/job";
+
 fn success(rc: libc::c_int) -> io::Result<()> {
     if rc == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
@@ -93,6 +97,15 @@ pub(super) fn enter(mailbox: &Path, registered: bool, nested: bool) -> Result<bo
         // SAFETY: constant paths. The helper runs in the job's folder.
         success(unsafe { libc::mount(c"tmp".as_ptr(), c"/tmp".as_ptr(), ptr::null(), libc::MS_BIND, ptr::null()) })
             .context("give the job its own /tmp")?;
+    }
+    // Nested Podman gets paths of the worker, which does not see this mount.
+    if registered && !nested {
+        fs::create_dir_all(JOB)?;
+        let path = CString::new(JOB)?;
+        // SAFETY: both strings are NUL terminated. The helper runs in the job's folder.
+        success(unsafe { libc::mount(c".".as_ptr(), path.as_ptr(), ptr::null(), libc::MS_BIND, ptr::null()) })
+            .context("give the job folder its usual path")?;
+        std::env::set_current_dir(JOB)?;
     }
     hide(mailbox)?;
     Ok(!nested)

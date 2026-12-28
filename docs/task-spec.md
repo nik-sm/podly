@@ -35,7 +35,7 @@ After an error, look at `podly cluster status ID --json` before you submit again
 Any script works if its first line names a program in the worker's image, such as `#!/usr/bin/env python3`.
 Without a shebang line, it runs in Bash. `--cmd` takes a Bash command instead of a script, and runs it with `set -euo pipefail`.
 
-It starts in a new folder on the worker's local disk:
+It starts in a new folder on the worker's local disk. Every job sees its own folder as `/podly-scratch/job`, so that build tools can reuse earlier work. With `--nested-podman`, the path is different in every job.
 
 ```text
 run.sh        your script, always under this name
@@ -72,7 +72,6 @@ With `--require-output FILE`, the job fails if that file is missing.
 **Files of upstream jobs.** `--after ID/FILE` copies the file or folder `FILE` from the `output/` of job `ID` to `input/`. `FILE` is relative to `output/`, as in `output_files`. If job `ID` succeeded without writing `FILE`, the downstream job fails.
 
 **Your project.** A job cannot access the folder from which you submitted it. `--worktree DIR` copies a folder of a git repository, as it is on disk, to `worktree/`. The copy includes uncommitted and new files. The copy excludes deleted files, ignored files, `.git` and every `--exclude PATH`. Links are copied as links. All files get new modification times.
-The path of `worktree/` is different in every job. Some build caches, such as incremental builds of Cargo, only work if the path stays the same. Use a fixed path for them: `mv worktree /tmp/src && cd /tmp/src`.
 
 **Inputs.** `--input PATH` copies a file or folder to `input/`. Links are replaced by the files they point to. Each input needs a different name.
 
@@ -87,6 +86,34 @@ To read a large dataset without copying it, use the path `/shared-data`, and sel
 **Limits.** Reservations decide which jobs fit on a machine. They are not enforced. A job that uses more RAM than it reserved can cause other jobs to fail.
 
 **Isolation.** Jobs on a machine can read each other's files in the scratch folder. They cannot access the mailbox. They cannot access each other's processes, except with `--nested-podman`.
+
+### Share a build cache
+
+Jobs can share a folder on a volume of the worker, such as the target folder of Cargo. Create `.podly/volumes.txt` with `target:/home/dev/target` and `.podly/env.txt` with `CARGO_TARGET_DIR=/home/dev/target` in the project of the worker, then restart the worker.
+
+**Jobs that build at the same time can get the program of another job, without an error.** Cargo compares file times. If job B is unpacked before job A builds, Cargo treats the files of job B as already built and keeps the program of job A. Another job can also replace a program in the shared folder before you run it. Therefore take a lock, make your files newer than the last build, and copy the program before you release the lock:
+
+```sh
+cd worktree
+exec 9>"$CARGO_TARGET_DIR/lock" && flock 9     # one build at a time on this worker
+find . -type f -exec touch {} +                # newer than the last build
+cargo build
+cp "$CARGO_TARGET_DIR/debug/app" ../output/
+flock -u 9                                     # other jobs can build now
+../output/app --selftest
+```
+
+All jobs that use the folder must do this. A job that waits for the lock keeps its reservation. If the job ends or is canceled, the lock is released.
+
+## Which option do I need?
+
+| Situation | Use |
+|---|---|
+| A job needs the result or a file of another job, such as testing a build | `--after ID/FILE`. The downstream job starts only if the upstream job succeeds |
+| A job needs the whole machine, such as a benchmark | `--exclusive`. No other job runs on the worker at the same time, not even one that needs only the GPU |
+| A heavy job should run next to light jobs, but not next to other heavy jobs | `--cpus` and `--ram-gb`. A job starts only if its reservation fits |
+| Two jobs must not use the same folder at the same time, such as a shared build cache | [`flock` in the script](#share-a-build-cache) |
+| A queued job needs a change, or a failed job needs another try | `podly cluster resubmit ID` |
 
 ## Submitting
 

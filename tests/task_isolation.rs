@@ -149,6 +149,7 @@ fn registered_task_cannot_write_scheduler_or_result_files() -> Result<()> {
     let root = dir.path();
     let scratch = root.join("scratch");
     fs::create_dir_all(scratch.join("tmp"))?;
+    fs::create_dir(root.join("podly-scratch"))?;
     let files = ["mailbox/schedule-v2/1", "mailbox/delivery/job/result.json"];
     for name in files {
         let path = root.join(name);
@@ -165,6 +166,8 @@ fn registered_task_cannot_write_scheduler_or_result_files() -> Result<()> {
         if [[ -e /proc/self/fd/9 ]]; then exit 15; fi
         echo private >/tmp/note
         grep -qx private tmp/note
+        test "$PWD" = /podly-scratch/job
+        test run.sh -ef /scratch/run.sh
         echo isolated
     "#,
     )?;
@@ -185,7 +188,7 @@ fn registered_task_cannot_write_scheduler_or_result_files() -> Result<()> {
         "-w",
         "/scratch",
     ]);
-    for name in ["mailbox", "scratch"] {
+    for name in ["mailbox", "scratch", "podly-scratch"] {
         cmd.arg("-v").arg(format!("{}/{name}:/{name}:rw", root.display()));
     }
     cmd.arg("-v").arg(format!("{}:/usr/local/bin/podly:ro", env!("CARGO_BIN_EXE_podly"))).args([

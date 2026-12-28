@@ -63,7 +63,7 @@ podly cluster submit --worktree . --wait \
 - To leave out more, use `--exclude PATH`, such as `--worktree . --exclude assets --exclude docs/video.mp4`. `PATH` is a file or folder relative to the `--worktree` folder. Repeat the option for several paths. Every job copies its files again, so leave out large folders that the job does not need.
 - To send an ignored file, such as a dataset, use `--input`.
 - `submit` does not stage or change anything in your repository.
-- **Incremental builds** need the same path in every job, but every job has its own folder. Move the files to a fixed path first: `mv worktree /tmp/src && cd /tmp/src`. `/tmp` is private to the job. For Cargo, also set `CARGO_TARGET_DIR` to a folder on a [volume of the worker](workers.md#2-start).
+- **Builds in several jobs** can [share a build cache](task-spec.md#share-a-build-cache). Follow the example there. Otherwise, a job can silently get the program of another job.
 - Check that new files contain no secrets. `--dry-run` shows the number of files and their total size.
 - The worker's image must contain your build tools. Add them in [`.podly/Containerfile`](sandbox.md#6-settings-for-a-project) of the worker's project.
 
@@ -95,6 +95,8 @@ podly cluster submit --gpus 1 train.py
 ```sh
 podly cluster submit --dry-run --cpus 64 ./run.sh
 ```
+
+**Which option do I need?** The reference compares [`--after`, `--exclusive`, reservations and locks](task-spec.md#which-option-do-i-need).
 
 The [job script reference](task-spec.md) lists everything else. `podly cluster spec` prints the same text. Project defaults go in `.podly/cluster_config.toml`.
 
