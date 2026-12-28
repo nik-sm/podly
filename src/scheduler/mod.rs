@@ -53,6 +53,9 @@ pub struct Submission {
     pub after: BTreeMap<String, bool>,
     /// The job that this one replaces.
     pub replaces: Option<TaskId>,
+    /// Who submitted it, for display. No rule reads this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 /// The nonce identifies the single original continuation for this task.
@@ -219,6 +222,23 @@ impl State {
     /// Includes retired grants, so callers can name the exact predecessor.
     pub fn last(&self, name: &str) -> Option<&Worker> {
         self.workers.get(self.last.get(name)?)
+    }
+
+    /// The queued jobs before this one that compete with it for a worker, in
+    /// order. Smaller ones may still start first. None if it is not queued, or
+    /// if no worker can run it.
+    pub fn ahead(&self, id: &str) -> Option<Vec<String>> {
+        let queued = |t: &&Task| t.is_queued() && self.ready(&t.submission);
+        let able = |t: &Task| -> BTreeSet<&str> {
+            let open = self.workers.values().filter(|w| !w.stopped && !w.retired).map(|w| &w.registration);
+            open.filter(|r| r.matches(&t.submission)).map(|r| r.name.as_str()).collect()
+        };
+        let task = self.tasks.get(id).filter(queued)?;
+        let mine = Some(able(task)).filter(|workers| !workers.is_empty())?;
+        let mut ahead: Vec<_> = self.tasks.values().filter(queued).filter(|t| t.place < task.place).collect();
+        ahead.retain(|t| !able(t).is_disjoint(&mine));
+        ahead.sort_by_key(|t| t.place);
+        Some(ahead.into_iter().map(|t| t.submission.id.task.clone()).collect())
     }
 
     /// Tasks this execution has claimed and not finished, in ID order.

@@ -268,6 +268,9 @@ pub enum ClusterSubcommand {
         /// Show every job, not just the next 20 queued and the latest 10 finished
         #[arg(long)]
         all: bool,
+        /// Show only jobs submitted from this project folder
+        #[arg(long, conflicts_with = "task_id")]
+        mine: bool,
         /// Emit job status as JSON
         #[arg(long)]
         json: bool,
@@ -597,7 +600,9 @@ fn dispatch_cluster(cmd: ClusterSubcommand, mailbox: Option<&Path>, env: &dyn Ho
         ClusterSubcommand::Spec => print!("{}", spec_text()),
         ClusterSubcommand::Workers { json } => cluster_workers(&used()?, json)?,
         ClusterSubcommand::Submit(sub) => return cluster_submit(&mb()?, cwd, *sub),
-        ClusterSubcommand::Status { task_id, all, json } => cluster_status(&used()?, task_id.as_deref(), all, json)?,
+        ClusterSubcommand::Status { task_id, all, mine, json } => {
+            cluster_status(&used()?, task_id.as_deref(), all, mine.then_some(cwd), json)?
+        }
         ClusterSubcommand::Wait { task_ids, any, timeout, json } => {
             let opts = WaitOptions { any, timeout_sec: timeout, json, ..WaitOptions::default() };
             // Exit code 1 would say that the job failed.
@@ -606,7 +611,7 @@ fn dispatch_cluster(cmd: ClusterSubcommand, mailbox: Option<&Path>, env: &dyn Ho
                 Err(e) => no_mailbox_to_wait_for(&e, json),
             };
         }
-        ClusterSubcommand::Resubmit(args) => return cluster_resubmit(&used()?, *args),
+        ClusterSubcommand::Resubmit(args) => return cluster_resubmit(&used()?, cwd, *args),
         ClusterSubcommand::Cancel { task_ids, json } => return cluster_cancel(&used()?, &task_ids, json),
         ClusterSubcommand::Cleanup { task_ids, older_than, logs, dry_run, yes, json } => {
             return match older_than {

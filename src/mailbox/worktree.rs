@@ -6,7 +6,7 @@ use std::{
     fs::{self, File},
     io::{self, BufWriter, Read, Write},
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Command,
 };
 
@@ -25,9 +25,25 @@ pub(crate) struct Worktree {
 }
 
 impl Worktree {
-    pub(crate) fn read(dir: &Path, mailbox: &Path) -> Result<Self> {
+    pub(crate) fn read(dir: &Path, exclude: &[PathBuf], mailbox: &Path) -> Result<Self> {
         let (mut entries, mut skipped) = (BTreeMap::new(), Vec::new());
         list(dir, Path::new(""), &mut entries, &mut skipped)?;
+        for path in exclude {
+            // Like `./assets/`.
+            let path: PathBuf = path.components().filter(|part| *part != Component::CurDir).collect();
+            // A typo would send what somebody meant to leave out. A folder that
+            // git ignores is fine.
+            ensure!(
+                path.components().all(|part| matches!(part, Component::Normal(_)))
+                    && dir.join(&path).symlink_metadata().is_ok(),
+                "there is no `{}` in {} to exclude. Name a file or folder relative to that folder",
+                path.display(),
+                dir.display()
+            );
+            entries.retain(|entry, _| !entry.starts_with(&path));
+            skipped.retain(|entry| !entry.starts_with(&path));
+        }
+        ensure!(exclude.is_empty() || !entries.is_empty(), "--exclude leaves no files to send");
         // A folder can have become a link since its files were added.
         let hidden = |path: &Path| path.ancestors().skip(1).any(|parent| entries.contains_key(parent));
         let gone: Vec<_> = entries.keys().filter(|path| hidden(path)).cloned().collect();
@@ -213,7 +229,7 @@ mod tests {
         let index = || fs::read(main.join(".git/worktrees/tree/index")).unwrap();
         let before = (status(), index());
 
-        let found = Worktree::read(&tree, tmp.path()).unwrap();
+        let found = Worktree::read(&tree, &[], tmp.path()).unwrap();
         let deep = long.replace("//", "/");
         let expected = [".gitignore", "dangling", &deep, "kept.log", "run", "src/a", "src/b c", "src/dir", "was"]
             .map(ToOwned::to_owned);
@@ -239,8 +255,20 @@ mod tests {
         // Equal files give an equal archive, also from elsewhere and later.
         let again = archive(&found);
         File::open(tree.join("src/a")).unwrap().set_modified(start).unwrap();
-        assert_eq!(archive(&Worktree::read(&tree, tmp.path()).unwrap()), again);
-        assert_eq!(names(&Worktree::read(&tree.join("src"), tmp.path()).unwrap()), ["a", "b c", "dir"]);
+        assert_eq!(archive(&Worktree::read(&tree, &[], tmp.path()).unwrap()), again);
+        assert_eq!(names(&Worktree::read(&tree.join("src"), &[], tmp.path()).unwrap()), ["a", "b c", "dir"]);
+        let without = |paths: &[&str]| {
+            let paths: Vec<_> = paths.iter().map(PathBuf::from).collect();
+            Worktree::read(&tree, &paths, tmp.path()).map(|found| (names(&found).join(" "), found.skipped()))
+        };
+        let left = without(&["./src/", "deep", "nested", ".gitignore"]).unwrap();
+        assert_eq!(left, ("dangling kept.log run was".into(), vec![]));
+        assert_eq!(without(&["target", "src"]).unwrap().0, without(&["src"]).unwrap().0, "git ignores it anyway");
+        // Not `src/a` by the start of its name, and nothing outside.
+        for wrong in ["sr", "src/A", "../main", "/etc"] {
+            assert!(without(&[wrong]).unwrap_err().to_string().contains("to exclude"), "{wrong}");
+        }
+        assert!(without(&["."]).unwrap_err().to_string().contains("leaves no files"));
         fs::write(tree.join("src/a"), "shorter than before? no, longer").unwrap();
         fs::write(tree.join("run"), "").unwrap();
         let error = found.pack(io::sink()).unwrap_err();
@@ -260,20 +288,20 @@ mod tests {
         git(&main, &["submodule", "--quiet", "add", library.to_str().unwrap(), "vendor/library"]);
         write(&main, &[("vendor/library/junk", "x"), ("vendor/library/new", "x")]);
         let expected = [".gitmodules", "a", "vendor/library/.gitignore", "vendor/library/code", "vendor/library/new"];
-        assert_eq!(names(&Worktree::read(&main, tmp.path()).unwrap()), expected);
+        assert_eq!(names(&Worktree::read(&main, &[], tmp.path()).unwrap()), expected);
         git(&main, &["submodule", "--quiet", "deinit", "--force", "--all"]);
-        assert_eq!(names(&Worktree::read(&main, tmp.path()).unwrap()), [".gitmodules", "a"]);
+        assert_eq!(names(&Worktree::read(&main, &[], tmp.path()).unwrap()), [".gitmodules", "a"]);
     }
 
     #[test]
     fn folders_that_would_arrive_empty_or_endless_are_refused() {
         let tmp = tempfile::tempdir().unwrap();
-        let error = |dir: &Path, mailbox: &Path| format!("{:#}", Worktree::read(dir, mailbox).err().unwrap());
+        let error = |dir: &Path, mailbox: &Path| format!("{:#}", Worktree::read(dir, &[], mailbox).err().unwrap());
         assert!(error(tmp.path(), Path::new("/mb")).contains("needs a folder in a git repository. Use --input"));
         git(tmp.path(), &["init", "-q"]);
         write(tmp.path(), &[(".gitignore", "data/\n"), ("data/set", "x"), ("mb/bundles/x", "x")]);
         assert!(error(&tmp.path().join("data"), Path::new("/mb")).contains("lists no files"));
         assert!(error(tmp.path(), &tmp.path().join("mb")).contains("contains the mailbox"));
-        assert!(Worktree::read(tmp.path(), &tmp.path().join("data")).is_ok());
+        assert!(Worktree::read(tmp.path(), &[], &tmp.path().join("data")).is_ok());
     }
 }

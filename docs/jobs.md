@@ -60,6 +60,7 @@ podly cluster submit --worktree . --wait \
 
 - **Included:** all tracked files and all new files that git does not ignore, with uncommitted changes. Submodules are included if they are checked out.
 - **Not included:** deleted files, ignored files, `.git`, and other git repositories inside the folder. `submit` lists the skipped repositories.
+- To leave out more, use `--exclude PATH`, such as `--worktree . --exclude assets --exclude docs/video.mp4`. `PATH` is a file or folder relative to the `--worktree` folder. Repeat the option for several paths. Every job copies its files again, so leave out large folders that the job does not need.
 - To send an ignored file, such as a dataset, use `--input`.
 - `submit` does not stage or change anything in your repository.
 - **Incremental builds** need the same path in every job, but every job has its own folder. Move the files to a fixed path first: `mv worktree /tmp/src && cd /tmp/src`. `/tmp` is private to the job. For Cargo, also set `CARGO_TARGET_DIR` to a folder on a [volume of the worker](workers.md#2-start).
@@ -103,7 +104,9 @@ Jobs start in submission order when they fit. A smaller job can start before a l
 
 ```sh
 podly cluster status                           # running, queued and recent jobs
-podly cluster status brisk-fern-482            # one job, including why it is waiting
+podly cluster status --all                     # every job. Queued jobs are in the order in which they start
+podly cluster status --mine                    # only jobs submitted from this project folder
+podly cluster status brisk-fern-482            # one job, with its queue position and why it is waiting
 podly cluster logs -f brisk-fern-482           # follow its output
 podly cluster dashboard                        # live view of machines and jobs
 ```

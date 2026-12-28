@@ -80,10 +80,27 @@ fn age_u64(utc: &str) -> u64 {
 /// What precedes a command given with --cmd.
 const INLINE: &str = "#!/usr/bin/env bash\nset -euo pipefail\n";
 
+/// Copying can take longer than the script, which would otherwise look slow.
+fn time_parts(r: &TaskResult) -> String {
+    let (Some(copy_in), Some(script), Some(copy_out)) = (r.copy_in_sec, r.script_sec, r.copy_out_sec) else {
+        return String::new();
+    };
+    if copy_in + copy_out == 0 {
+        return String::new();
+    }
+    let [copy_in, script, copy_out] = [copy_in, script, copy_out].map(format_duration);
+    format!(" (copy inputs {copy_in}, script {script}, copy outputs {copy_out})")
+}
+
+fn queue_position(ahead: &[String]) -> String {
+    let behind = if ahead.is_empty() { String::new() } else { format!(", behind {}", some_ids(ahead)) };
+    format!("{}{behind}", ahead.len() + 1)
+}
+
 fn print_result(result: &TaskResult, output: Option<&Path>) {
     kv("Worker", &result.worker);
     kv("Exit code", fmt_exit_code(result.exit_code));
-    kv("Time", fmt_elapsed(result.status.as_str(), result.elapsed_sec));
+    kv("Time", fmt_elapsed(result.status.as_str(), result.elapsed_sec) + &time_parts(result));
     kv_opt("GPU IDs", (!result.gpus_assigned.is_empty()).then(|| join_u32(&result.gpus_assigned)));
     kv_opt("Error", result.error.as_ref().map(plain));
     if result.output_error != result.error {
@@ -341,6 +358,7 @@ struct TaskRow {
     /// Empty until then.
     started_utc: String,
     finished_utc: String,
+    submitted_from: Option<String>,
 }
 
 /// States of a job that no worker has yet.
@@ -407,18 +425,31 @@ fn fmt_elapsed(state: &str, sec: u64) -> String {
     if state == TerminalStatus::Crashed.as_str() { "-".into() } else { format_duration(sec) }
 }
 
-pub fn cluster_status(mailbox: &Mailbox, task_id: Option<&str>, show_all: bool, as_json: bool) -> Result<()> {
+pub fn cluster_status(
+    mailbox: &Mailbox,
+    task_id: Option<&str>,
+    show_all: bool,
+    mine: Option<&Path>,
+    as_json: bool,
+) -> Result<()> {
     if let Some(id) = task_id {
         return show_task_detail(mailbox, id, as_json);
     }
 
     let limits = if show_all { (usize::MAX, usize::MAX) } else { (20, 10) };
-    let (active, hidden) = task_rows(mailbox, limits, Vec::new())?;
+    let from = mine.map(submit::submitted_from);
+    let (active, hidden) = task_rows(mailbox, limits, from.as_deref(), Vec::new())?;
     if as_json {
         if hidden.queued > 0 {
             notice(hidden.hint("`podly cluster status --all`"));
         }
         return print_json(&active);
+    }
+    if active.is_empty()
+        && let Some(from) = &from
+    {
+        println!("no jobs submitted from {from}");
+        return Ok(());
     }
     if active.is_empty() {
         println!("no jobs in {}", mailbox.root().display());
@@ -522,13 +553,15 @@ fn output_directory(mailbox: &Mailbox, id: &str) -> Option<PathBuf> {
 fn task_rows(
     mailbox: &Mailbox,
     (queued, finished): (usize, usize),
+    from: Option<&str>,
     known: Vec<TaskRow>,
 ) -> Result<(Vec<TaskRow>, Hidden)> {
     // Order by ledger revision, independent of worker clocks. Select
     // jobs before opening any of their files on the shared filesystem.
     let (ids, hidden) = mailbox.view(|state| {
         let (mut open, mut waiting, mut done) = (Vec::new(), Vec::new(), Vec::new());
-        for (id, t) in state.tasks() {
+        let wanted = |t: &Task| from.is_none() || t.submission.from.as_deref() == from;
+        for (id, t) in state.tasks().iter().filter(|(_, t)| wanted(t)) {
             match (t.finished_revision, t.is_queued()) {
                 (0, true) => waiting.push((t.place, id)),
                 (0, false) => open.push((t.submitted_revision, id)),
@@ -562,12 +595,14 @@ fn task_rows(
             submitted_utc: String::new(),
             started_utc: String::new(),
             finished_utc: String::new(),
+            submitted_from: None,
         })
     });
     Ok((rows.collect(), hidden))
 }
 
 fn task_row(mailbox: &Mailbox, id: &str) -> Result<TaskRow> {
+    let submitted_from = mailbox.task(id)?.and_then(|t| t.submission.from);
     if let Some(res) = mailbox.read_task_result(id)? {
         let said = res.stderr_tail.lines().rev().map(log_line).find(|line| !line.trim().is_empty());
         let summary = if res.status.is_ok() {
@@ -589,6 +624,7 @@ fn task_row(mailbox: &Mailbox, id: &str) -> Result<TaskRow> {
             submitted_utc: res.submitted_utc,
             started_utc: res.started_utc,
             finished_utc: res.finished_utc,
+            submitted_from,
         });
     }
     let spec = mailbox.read_task_spec(id)?.context("task.json is not visible yet")?;
@@ -628,6 +664,7 @@ fn task_row(mailbox: &Mailbox, id: &str) -> Result<TaskRow> {
         submitted_utc: spec.submitted_utc,
         started_utc,
         finished_utc: String::new(),
+        submitted_from,
     })
 }
 
@@ -649,6 +686,7 @@ fn show_task_detail(mailbox: &Mailbox, id: &str, as_json: bool) -> Result<()> {
     let links = Links::of(mailbox, id)?;
     let queued = task.is_queued() && links.state == "queued";
     let scheduling = spec.as_ref().filter(|_| queued).map(|s| Scheduling::snapshot(mailbox, s)).transpose()?;
+    let ahead = mailbox.view(|s| s.ahead(id))?;
     let owner = claim.as_ref().filter(|_| result.is_none()).map(|c| (c, Owner::of(mailbox, c)));
     let cancel_requested = result.is_none() && task.canceled;
     let output_directory = result.as_ref().and_then(|_| output_directory(mailbox, id));
@@ -677,6 +715,11 @@ fn show_task_detail(mailbox: &Mailbox, id: &str, as_json: bool) -> Result<()> {
             links: Links,
             #[serde(skip_serializing_if = "Option::is_none")]
             scheduling: Option<Scheduling>,
+            /// While it is queued: 1 is next, and these jobs come first.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            queue_position: Option<usize>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            ahead: Option<Vec<String>>,
             claim: Option<TaskClaim>,
             /// Null for a script, and like the inputs if it cannot be read.
             command: Option<String>,
@@ -702,6 +745,8 @@ fn show_task_detail(mailbox: &Mailbox, id: &str, as_json: bool) -> Result<()> {
             task_id: id.into(),
             links,
             scheduling,
+            queue_position: ahead.as_ref().map(|ahead| ahead.len() + 1),
+            ahead,
             claim,
             spec,
             status,
@@ -746,6 +791,7 @@ fn show_task_detail(mailbox: &Mailbox, id: &str, as_json: bool) -> Result<()> {
             kv_opt("GPU IDs", (!st.gpus_assigned.is_empty()).then(|| join_u32(&st.gpus_assigned)));
         }
     } else if let Some(snapshot) = scheduling {
+        kv_opt("Queue position", ahead.as_deref().map(queue_position));
         snapshot.print();
     }
     Ok(())
@@ -1354,4 +1400,17 @@ pub fn cluster_logs(mailbox: &Mailbox, task_id: &str, stderr: bool, tail: Option
         std::thread::sleep(Duration::from_millis(250));
     }
     Ok(())
+}
+
+#[test]
+fn times_and_places_in_the_queue_are_easy_to_read() {
+    let mut r = TaskResult::new(String::new(), String::new(), "oak".into(), TerminalStatus::Succeeded);
+    assert_eq!(time_parts(&r), "");
+    (r.copy_in_sec, r.script_sec, r.copy_out_sec) = (Some(63), Some(5), Some(0));
+    assert_eq!(time_parts(&r), " (copy inputs 1m03s, script 5s, copy outputs 0s)");
+    r.copy_in_sec = Some(0);
+    assert_eq!(time_parts(&r), "", "nothing to add to the total");
+    let ids = ["a", "b", "c", "d"].map(String::from);
+    assert_eq!(queue_position(&[]), "1");
+    assert_eq!(queue_position(&ids), "5, behind a, b, c and 1 more");
 }

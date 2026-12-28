@@ -20,6 +20,7 @@ pub(super) fn settings(spec: &TaskSpec, script: &str, (inputs, worktree): &Listi
             rows.push((name, plain(values.join(", "))));
         }
     };
+    add("Submitted from", Some(&spec.submitted_from).filter(|from| !from.is_empty()).cloned().into_iter().collect());
     add("Only on", spec.target_worker.iter().cloned().collect());
     add("Needs tags", spec.resources.require_tags.clone());
     let files = inputs.iter().filter_map(|(_, bytes)| *bytes);

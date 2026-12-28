@@ -16,6 +16,8 @@ Jobs (Linux):
 Database:
   podly db                 Keep keys and values in a shared folder, without a server
 
-Add --help to any command for its options and examples.
-`podly commands` lists every command. For scripts and agents, `podly commands --json`
-describes every option, and `podly commands cluster submit --json` describes one command.
+More information:
+  podly COMMAND --help     Options and examples of one command
+  podly commands           List every command
+  podly commands --json    Describe every command and option, for scripts and agents
+  podly cluster spec       Job scripts, task.json, JSON output and exit codes

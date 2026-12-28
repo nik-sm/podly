@@ -1283,6 +1283,9 @@ fn cli_stages_inputs_and_delivers_output_with_a_real_worker() {
     let result = cluster_json(root, &mb, &args);
     let id = result["task_id"].as_str().unwrap();
     assert_eq!(read_output(&mb, id, "reply"), "hello-cluster");
+    let seconds = |name: &str| result[name].as_u64().unwrap();
+    let parts = ["copy_in_sec", "script_sec", "copy_out_sec"].map(seconds);
+    assert_eq!(parts.iter().sum::<u64>(), seconds("elapsed_sec"));
     let logs = cluster_cmd(root, mb.root()).args(["logs", "-f", id]).output().unwrap();
     assert_eq!(String::from_utf8(logs.stdout).unwrap(), format!("ran:{id}:2\n"));
 }

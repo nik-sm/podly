@@ -1,6 +1,7 @@
 A job starts in a new folder on the worker. These options copy files to that folder:
   --worktree DIR   A git folder, to ./worktree/. Uncommitted and new files are
                    included. Files that git ignores are not
+  --exclude PATH   Leave out a file or folder of the git folder
   --input PATH     Any other file or folder, to ./input/
   --after ID/FILE  FILE from the ./output/ of job ID, to ./input/. The new job
                    starts after job ID has succeeded

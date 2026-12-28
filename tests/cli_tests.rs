@@ -1149,14 +1149,49 @@ fn info_and_the_job_reference_make_sense_inside_a_sandbox() {
     let tmp = tempfile::tempdir().unwrap();
     let info = |inside: &str| {
         let out = host_cli(tmp.path()).env("PODLY_SANDBOX", inside).args(["info", "--json"]).output().unwrap();
-        let told = String::from_utf8(out.stderr.clone()).unwrap();
-        (json(out, 0)["inside_sandbox"].as_bool().unwrap(), told.contains("run `podly info` on the host"))
+        let told = String::from_utf8(out.stderr.clone()).unwrap().contains("un `podly info` on the host");
+        (out.status.success(), told, serde_json::from_slice::<Value>(&out.stdout).ok())
     };
-    assert_eq!((info("1"), info("")), ((true, true), (false, false)));
+    assert!(matches!(info(""), (true, false, Some(shown)) if shown["inside_sandbox"] == false));
+    // Usually there is no Podman inside, and everything it could show is wrong.
+    assert!(matches!(info("1"), (false, true, None)));
+    write_program(&tmp.path().join("podman"), "#!/bin/sh\ntest $1 = version && echo 5.0.0\n");
+    assert!(matches!(info("1"), (true, true, Some(shown)) if shown["inside_sandbox"] == true));
     // Whoever reads this has no other page at hand.
     let spec = String::from_utf8(host_cli(tmp.path()).args(["cluster", "spec"]).output().unwrap().stdout).unwrap();
     let links: Vec<_> = spec.split("](").skip(1).collect();
     assert!(!links.is_empty() && links.iter().all(|link| link.starts_with("https://github.com/")), "{links:?}");
+}
+
+#[test]
+fn jobs_can_be_told_apart_by_the_project_they_came_from() {
+    let (tmp, mb) = temp_mailbox("mb");
+    mb.ensure_layout().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for dir in ["one/.git", "one/src", "two"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let run = |dir: &str, args: &[&str]| {
+        cluster_cmd(&root, mb.root()).current_dir(root.join(dir)).args(args).output().unwrap()
+    };
+    let submit = |dir: &str| {
+        let out = run(dir, &["submit", "--force", "-q", "--name", "build", "--cmd", "true"]);
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let (one, two) = (submit("one/src"), submit("two"));
+    let mine = |dir: &str| {
+        let rows = json(run(dir, &["status", "--mine", "--json"]), 0);
+        rows.as_array().unwrap().iter().map(|row| row["task_id"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!((mine("one"), mine("two"), mine(".")), (vec![one.clone()], vec![two.clone()], vec![]));
+    let detail = json(run(".", &["status", &one, "--json"]), 0);
+    assert_eq!(detail["spec"]["submitted_from"], root.join("one").to_str().unwrap());
+    // Whoever submits it again is the one to ask.
+    let new = json(run("two", &["resubmit", &one, "--json"]), 0)["task_id"].as_str().unwrap().to_owned();
+    mb.cancel_task(&two).unwrap();
+    assert_eq!(mine("two"), [new, two]);
+    let none = run(".", &["status", "--mine"]);
+    assert!(String::from_utf8_lossy(&none.stdout).contains("no jobs submitted from "), "{none:?}");
 }
 
 #[test]

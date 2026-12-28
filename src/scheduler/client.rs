@@ -25,7 +25,15 @@ struct Fact {
 
 impl Fact {
     fn decode(bytes: &[u8]) -> Result<Self> {
-        let fact: Self = serde_json::from_slice(bytes).context("invalid scheduler record")?;
+        let fact: Self = serde_json::from_slice(bytes).map_err(|e| {
+            let newer = e.to_string().starts_with("unknown ");
+            let why = if newer {
+                "written by a newer podly. Update podly on this machine"
+            } else {
+                "invalid scheduler record"
+            };
+            anyhow::Error::new(e).context(why)
+        })?;
         // Also reject ambiguous sets, missing optional fields and noncanonical numbers.
         ensure!(serde_json::to_vec(&fact)? == bytes, "noncanonical scheduler record");
         Ok(fact)
@@ -133,7 +141,7 @@ impl Client {
     ///     bundle: "sealed-input-42".into(),
     ///     cpus: 2, ram_gb: 4, disk_gb: 1, gpus: 1,
     ///     pin: None, tags: Default::default(), data: false, nested: false, exclusive: false,
-    ///     after: Default::default(), replaces: None,
+    ///     after: Default::default(), replaces: None, from: None,
     /// });
     /// let mut client = Client::new(Database::create(&path)?);
     /// let Plan::Pending(p) = client.plan(&request)? else { anyhow::bail!("expected a new submission") };

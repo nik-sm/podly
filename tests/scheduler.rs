@@ -36,6 +36,7 @@ fn job(j: &str) -> Submission {
         gpus: 0,
         after: Default::default(),
         replaces: None,
+        from: None,
     }
 }
 
@@ -216,6 +217,34 @@ fn resource_vectors_devices_and_capabilities() {
     }
     ready(&mut s, Claim(path("alone", "b")));
     assert_eq!(s.evaluate(&Claim(path("gpu", "b"))).unwrap(), Wait);
+}
+
+#[test]
+fn a_queued_job_knows_the_jobs_that_compete_with_it() {
+    let mut s = State::default();
+    let on = |name: &str| Submission { pin: Some(name.into()), ..job(name) };
+    ready(&mut s, Register(worker("1")));
+    ready(&mut s, Register(Registration { name: "elm".into(), nested: false, ..worker("2") }));
+    ready(&mut s, Submit(Submission { id: job("a").id, ..on("oak") }));
+    ready(&mut s, Submit(Submission { id: job("b").id, ..on("elm") }));
+    ready(&mut s, Submit(Submission { nested: true, ..job("c") }));
+    ready(&mut s, Submit(Submission { after: [("a".into(), false)].into(), ..job("d") }));
+    ready(&mut s, Submit(job("e")));
+    ready(&mut s, Submit(Submission { cpus: 99, ..job("f") }));
+    let ahead = |s: &State, id: &str| s.ahead(id);
+    assert_eq!(ahead(&s, "a"), Some(vec![]));
+    assert_eq!(ahead(&s, "b"), Some(vec![]), "a runs elsewhere");
+    assert_eq!(ahead(&s, "c"), Some(vec!["a".into()]), "only oak can run it");
+    assert_eq!(ahead(&s, "d"), None, "it waits for a job, not for a worker");
+    assert_eq!(ahead(&s, "e"), Some(vec!["a".into(), "b".into(), "c".into()]));
+    assert_eq!(ahead(&s, "f"), None, "no worker is large enough");
+    ready(&mut s, Claim(path("a", "1")));
+    assert_eq!((ahead(&s, "a"), ahead(&s, "c")), (None, Some(vec![])));
+    // Taking the place of a job also takes its position.
+    ready(&mut s, Submit(Submission { replaces: Some(job("b").id), ..job("g") }));
+    assert_eq!(ahead(&s, "e"), Some(vec!["g".into(), "c".into()]));
+    ready(&mut s, Retire(retire("1")));
+    assert_eq!(ahead(&s, "c"), None);
 }
 
 #[test]

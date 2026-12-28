@@ -41,6 +41,9 @@ pub struct JobArgs {
     /// Copy a git folder to ./worktree/, with uncommitted and new files, without ignored files
     #[arg(long, value_name = "DIR", help_heading = "Job Input")]
     pub worktree: Option<PathBuf>,
+    /// Leave out a file or folder of the --worktree folder (repeatable)
+    #[arg(long, value_name = "PATH", requires = "worktree", help_heading = "Job Input")]
+    pub exclude: Vec<PathBuf>,
     /// Copy a file or folder to ./input/<basename> (repeatable)
     #[arg(long = "input", value_name = "PATH", help_heading = "Job Input")]
     pub inputs: Vec<PathBuf>,
@@ -223,10 +226,21 @@ impl Draft {
             sources.inputs.push((src, name));
         }
         if let Some(dir) = args.worktree {
-            sources.worktree = Some(WorktreeSource::Folder(Worktree::read(&dir, mailbox.root())?));
+            sources.worktree = Some(WorktreeSource::Folder(Worktree::read(&dir, &args.exclude, mailbox.root())?));
         }
         Ok(())
     }
+}
+
+/// The project folder, with its path on the host. It tells the jobs of several
+/// people and agents apart.
+pub(super) fn submitted_from(cwd: &Path) -> String {
+    let here = cwd.canonicalize().unwrap_or_else(|_| cwd.into());
+    let project = here.ancestors().find(|dir| dir.join(".git").exists() || dir.join(".podly").exists());
+    let path = project.unwrap_or(&here);
+    let inside = std::env::var_os("PODLY_SANDBOX").is_some_and(|value| value == "1");
+    let path = path.strip_prefix("/workspaces").ok().filter(|_| inside).map_or(path.into(), |p| Path::new("/").join(p));
+    path.to_string_lossy().into_owned()
 }
 
 /// Such as `.`, which has a name of its own only as a full path.
@@ -241,6 +255,7 @@ pub fn cluster_submit(mailbox: &Mailbox, cwd: &Path, args: SubmitArgs) -> Result
     let mut spec = resolve_submit_defaults(cwd)?;
     spec.name = job.script.as_deref().and_then(Path::file_stem).unwrap_or_default().to_string_lossy().into_owned();
     ensure!(job.cmd.is_some() || job.script.is_some(), "provide a job script (`./run.sh`) or `--cmd '...'`");
+    spec.submitted_from = submitted_from(cwd);
     let mut draft = Draft { spec, script: Vec::new(), sources: Sources::default() };
     let command = job.cmd.clone();
     draft.apply(mailbox, job)?;
@@ -248,7 +263,7 @@ pub fn cluster_submit(mailbox: &Mailbox, cwd: &Path, args: SubmitArgs) -> Result
 }
 
 /// Submit a new job that replaces an earlier one.
-pub fn cluster_resubmit(mailbox: &Mailbox, args: ResubmitArgs) -> Result<i32> {
+pub fn cluster_resubmit(mailbox: &Mailbox, cwd: &Path, args: ResubmitArgs) -> Result<i32> {
     let ResubmitArgs { task_id: id, job, launch: options } = args;
     validate_id(&id)?;
     let mut spec = mailbox.read_task_spec(&id)?.with_context(|| format!("job `{id}` not found"))?;
@@ -258,6 +273,7 @@ pub fn cluster_resubmit(mailbox: &Mailbox, args: ResubmitArgs) -> Result<i32> {
     let (script, sources) = inputs::again(&mailbox.bundle_dir(&id)?, &names, job.worktree.is_some())?;
     spec.task_id.clear();
     spec.submitted_utc.clear();
+    spec.submitted_from = submitted_from(cwd);
     let mut draft = Draft { spec, script, sources };
     draft.apply(mailbox, job)?;
     mailbox.check_replaceable(&id, &draft.spec)?;

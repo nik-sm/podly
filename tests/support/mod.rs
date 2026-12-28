@@ -21,7 +21,9 @@ pub fn temp_mailbox(relative: &str) -> (tempfile::TempDir, Mailbox) {
 
 pub fn cli() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_podly"));
-    cmd.env_remove("PODLY_MAILBOX")
+    // These tests can run inside a sandbox themselves.
+    cmd.env_remove("PODLY_SANDBOX")
+        .env_remove("PODLY_MAILBOX")
         .env_remove("PODLY_STATE_DIR")
         .env_remove("PODLY_CONFIG_DIR")
         .env_remove("XDG_CONFIG_HOME")

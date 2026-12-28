@@ -854,9 +854,12 @@ impl TaskRun {
         let mut keep_work = created.is_err();
         match created.and_then(|()| self.launch(start, &mut result)) {
             Ok(mut child) => {
+                let copied = start.elapsed().as_secs();
                 let stopped = self.monitor(&mut child, start, &mut result).inspect_err(|_| {
                     self.publish("cleanup_unconfirmed", Some(start.elapsed()));
                 })?;
+                result.copy_in_sec = Some(copied);
+                result.script_sec = Some(start.elapsed().as_secs() - copied);
                 // A script that ended by itself gets its outputs copied, whatever
                 // its exit code. After a stop they wait here for whoever needs them.
                 if stopped {
@@ -896,6 +899,8 @@ impl TaskRun {
             result.cancel_observed_utc = Some(now_utc_rfc3339());
         }
         result.elapsed_sec = start.elapsed().as_secs();
+        result.copy_out_sec =
+            result.copy_in_sec.zip(result.script_sec).map(|(before, script)| result.elapsed_sec - before - script);
         result.submitted_utc = self.spec.submitted_utc.clone();
         result.finished_utc = now_utc_rfc3339();
         self.publish("publishing", Some(start.elapsed()));

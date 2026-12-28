@@ -39,6 +39,7 @@ fn job(task: &str, submission: &str, gpus: u32) -> Submission {
         gpus,
         after: Default::default(),
         replaces: None,
+        from: None,
     }
 }
 

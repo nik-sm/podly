@@ -15,8 +15,8 @@ use anyhow::{Context, Result, bail};
 use parking_lot::{Condvar, Mutex};
 
 use super::{
-    Hidden, Links, Owner, Scheduling, TaskRow, UNSTARTED, describe, lost_advice, open_log, output_directory, some_ids,
-    task_argument, task_row, task_rows,
+    Hidden, Links, Owner, Scheduling, TaskRow, UNSTARTED, describe, lost_advice, open_log, output_directory,
+    queue_position, some_ids, task_argument, task_row, task_rows,
 };
 use crate::{
     mailbox::{LoadHistory, Mailbox, TaskResources, WorkerStatus, effective_worker_state},
@@ -170,7 +170,7 @@ fn read_all(mailbox: &Mailbox, known: Vec<TaskRow>, older: usize) -> Result<Read
     let loads = workers.iter().filter(|n| live(n)).filter_map(load).collect();
     // A long queue must not delay everything else.
     let queued = known.iter().filter(|job| UNSTARTED.contains(&job.state.as_str())).count() + QUEUED;
-    let (jobs, hidden) = task_rows(mailbox, (queued, FINISHED + older), known)?;
+    let (jobs, hidden) = task_rows(mailbox, (queued, FINISHED + older), None, known)?;
     Ok(Reading { workers, loads, jobs, hidden, older })
 }
 
@@ -266,6 +266,7 @@ fn read_job(mailbox: &Mailbox, wanted: &Wanted, known: Option<Known>) -> Result<
         && let Some(spec) = mailbox.read_task_spec(id)?
     {
         notes.push(format!("Waiting for a worker ({})", Scheduling::snapshot(mailbox, &spec)?.waiting_for()));
+        notes.extend(mailbox.view(|s| s.ahead(id))?.map(|ahead| format!("Queue position {}", queue_position(&ahead))));
     }
     if let Some(result) = mailbox.read_task_result(id)? {
         notes.extend(result.error.as_ref().map(plain));
@@ -565,6 +566,7 @@ mod tests {
             submitted_utc: "2026-01-02T03:04:05Z".into(),
             started_utc: "2026-01-02T03:05:06Z".into(),
             finished_utc: String::new(),
+            submitted_from: None,
         }
     }
 

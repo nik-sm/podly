@@ -1458,7 +1458,13 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
     let App { runner, env, paths, cwd } = app;
     let loc = WorkspaceLocation::locate(cwd);
     let names = SessionNames::new(&paths.state_dir, &loc.name);
-    let (status, running) = if runner.check_available().is_err() {
+    let inside = env.env_var("PODLY_SANDBOX").as_deref() == Some("1");
+    let available = runner.check_available().is_ok();
+    ensure!(
+        available || !inside,
+        "you are inside a sandbox, and its settings are not visible here. Run `podly info` on the host"
+    );
+    let (status, running) = if !available {
         ("unknown (Podman unavailable)", None)
     } else {
         match Container::sandbox(runner, &names, Some(&loc.ws)) {
@@ -1491,10 +1497,9 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
     let active_mailbox = mounts.mailbox.or_else(|| resolve_optional_mailbox(None, &worker_cfg, env, true));
     let shared_data = if cluster_mounted { mounts.shared_data } else { worker_cfg.shared_data };
     let blocked = (up && settings.uses_proxy).then(|| blocked_list(runner, &names.proxy, 10)).filter(|s| !s.is_empty());
-    let inside = env.env_var("PODLY_SANDBOX").as_deref() == Some("1");
     if inside {
         notice(
-            "you are inside a sandbox. This describes a new sandbox that `podly run` would start here. For the sandbox you are in, run `podly info` on the host",
+            "you are inside a sandbox. This describes a nested sandbox that `podly run` would start here. For the sandbox you are in, run `podly info` on the host",
         );
     }
     if json {

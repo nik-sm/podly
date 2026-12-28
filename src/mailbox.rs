@@ -70,6 +70,9 @@ pub struct TaskSpec {
     /// out while empty, because `--spec` accepts only the fields it sees.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub script: String,
+    /// Project folder on the host of whoever submitted it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub submitted_from: String,
 }
 
 impl TaskSpec {
@@ -101,6 +104,7 @@ impl Default for TaskSpec {
             outputs: TaskOutputs::default(),
             env: BTreeMap::new(),
             script: String::new(),
+            submitted_from: String::new(),
         }
     }
 }
@@ -292,6 +296,13 @@ pub struct TaskResult {
     pub started_utc: String,
     pub finished_utc: String,
     pub elapsed_sec: u64,
+    /// The parts of `elapsed_sec`. Null if the script did not start.
+    #[serde(default)]
+    pub copy_in_sec: Option<u64>,
+    #[serde(default)]
+    pub script_sec: Option<u64>,
+    #[serde(default)]
+    pub copy_out_sec: Option<u64>,
     pub gpus_assigned: Vec<u32>,
     pub output_files: Vec<String>,
     /// Bytes of each of them, in the same order.
@@ -320,6 +331,9 @@ impl TaskResult {
             started_utc: String::new(),
             finished_utc: now_utc_rfc3339(),
             elapsed_sec: 0,
+            copy_in_sec: None,
+            script_sec: None,
+            copy_out_sec: None,
             gpus_assigned: Vec::new(),
             output_files: Vec::new(),
             output_sizes: Vec::new(),
@@ -641,6 +655,7 @@ impl TaskSpec {
             gpus: r.gpus,
             after: self.needed_jobs(),
             replaces: None,
+            from: Some(self.submitted_from.clone()).filter(|from| !from.is_empty()),
         }
     }
 }

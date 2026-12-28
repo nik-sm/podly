@@ -71,7 +71,7 @@ With `--require-output FILE`, the job fails if that file is missing.
 
 **Files of upstream jobs.** `--after ID/FILE` copies the file or folder `FILE` from the `output/` of job `ID` to `input/`. `FILE` is relative to `output/`, as in `output_files`. If job `ID` succeeded without writing `FILE`, the downstream job fails.
 
-**Your project.** A job cannot access the folder from which you submitted it. `--worktree DIR` copies a folder of a git repository, as it is on disk, to `worktree/`. The copy includes uncommitted and new files. The copy excludes deleted files, ignored files and `.git`. Links are copied as links. All files get new modification times.
+**Your project.** A job cannot access the folder from which you submitted it. `--worktree DIR` copies a folder of a git repository, as it is on disk, to `worktree/`. The copy includes uncommitted and new files. The copy excludes deleted files, ignored files, `.git` and every `--exclude PATH`. Links are copied as links. All files get new modification times.
 The path of `worktree/` is different in every job. Some build caches, such as incremental builds of Cargo, only work if the path stays the same. Use a fixed path for them: `mv worktree /tmp/src && cd /tmp/src`.
 
 **Inputs.** `--input PATH` copies a file or folder to `input/`. Links are replaced by the files they point to. Each input needs a different name.
@@ -158,6 +158,7 @@ The JSON of `submit`, `--dry-run` and, while the job is queued, `status` lists t
 | `mismatches` | Cannot run it, with the reason |
 
 In `status ID --json` these are under `scheduling`. These commands reserve nothing.
+While a job is queued, `status ID --json` also has `queue_position` and `ahead`, the IDs of the queued jobs that come first. Only jobs that compete for the same workers count. A smaller job behind this job can still start first.
 
 `workers --json` has these fields for the resources of a worker:
 
@@ -213,6 +214,7 @@ Once `result` is not null, it is final:
 | `local_artifacts_dir` | The folder on the worker with files that were not copied, or null. In the worker, `/podly-scratch` is the scratch folder |
 | `stdout_tail`, `stderr_tail` | The last lines of output |
 | `elapsed_sec`, `finished_utc` | Empty or zero for a crashed job |
+| `copy_in_sec`, `script_sec`, `copy_out_sec` | The parts of `elapsed_sec`: copying inputs to the worker, running the script, and copying outputs back. Null if the script did not start |
 
 `wait --json` prints one result for one ID, and a list of results for several IDs. Each result has an `output_directory`. `output_directory` is null if the job wrote no files or `cleanup` deleted the files. `status ID --json` has `output_directory` next to `result`.
 
@@ -229,7 +231,7 @@ If `wait --json` stops early, it prints an object with these fields:
 ## Other commands
 
 ```sh
-podly cluster status [--all]                 # running jobs, the next 20 queued and the latest 10 finished
+podly cluster status [--all] [--mine]        # running jobs, the next 20 queued and the latest 10 finished
 podly cluster logs ID [-f] [--stderr] [--tail 50]
 podly cluster wait ID1 ID2 --any             # returns when the first one finishes
 podly cluster cancel ID... --json
