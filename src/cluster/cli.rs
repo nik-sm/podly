@@ -151,9 +151,9 @@ fn start_server(folder: &Path, client: &Path, listen: &str, env: &dyn HostEnv) -
     server.add(&local.id(), "local", Role::Admin)?;
     save(client, &local)?;
     let addresses = if here.ip().is_unspecified() {
-        let mut names = vec![format!("{}:{}", env.hostname(), here.port())];
-        names.extend(own_address().map(|ip| format!("{ip}:{}", here.port())));
-        names.join(",")
+        // The name helps if the IP address changes. Not every network knows it, and asking for it can take long.
+        let hosts = own_address().map(|ip| ip.to_string()).into_iter().chain([env.hostname()]);
+        hosts.map(|host| format!("{host}:{}", here.port())).collect::<Vec<_>>().join(",")
     } else {
         here.to_string()
     };
@@ -216,9 +216,9 @@ fn ask_for_invitation(role: Role) -> Result<Invitation> {
 }
 
 /// Tell the server about the new member. It is fine to repeat this.
-fn enter(member: &Membership, invitation: Invitation, name: &str) -> Result<()> {
+fn enter(member: &mut Membership, invitation: Invitation, name: &str) -> Result<()> {
     let request = Request::Join { secret: invitation.secret, name: name.into() };
-    match ask(&member.addresses, &member.server, &member.token, &request, &[])?.0 {
+    match ask(member, &request, &[])?.0 {
         Reply::Done => Ok(()),
         Reply::Refused(why) => bail!("{why}"),
         _ => bail!("unexpected answer"),
@@ -228,8 +228,8 @@ fn enter(member: &Membership, invitation: Invitation, name: &str) -> Result<()> 
 fn join_as_worker(folder: &Path, name: &str) -> Result<()> {
     let invitation = ask_for_invitation(Role::Worker)?;
     let mut journal = Journal::open(&folder.join("journal.db"))?;
-    let member = journal.join(&invitation.server, &invitation.addresses)?;
-    enter(&member, invitation, name)?;
+    let mut member = journal.join(&invitation.server, &invitation.addresses)?;
+    enter(&mut member, invitation, name)?;
     journal.joined(&member)?;
     println!("{name} joined");
     Ok(())
@@ -238,8 +238,8 @@ fn join_as_worker(folder: &Path, name: &str) -> Result<()> {
 fn join_as_client(folder: &Path, name: &str) -> Result<()> {
     let invitation = ask_for_invitation(Role::Client)?;
     let (server, addresses) = (invitation.server.clone(), invitation.addresses.clone());
-    let member = Membership { token: secret()?, server, addresses };
-    enter(&member, invitation, name)?;
+    let mut member = Membership { token: secret()?, server, addresses };
+    enter(&mut member, invitation, name)?;
     save(folder, &member)?;
     println!("{name} joined");
     Ok(())
@@ -261,15 +261,14 @@ impl Client {
         Ok(Self(serde_json::from_slice(&text)?))
     }
 
-    fn ask(&self, request: &Request) -> Result<(Reply, Vec<u8>)> {
-        let Membership { token, server, addresses } = &self.0;
-        match ask(addresses, server, token, request, &[])? {
+    fn ask(&mut self, request: &Request) -> Result<(Reply, Vec<u8>)> {
+        match ask(&mut self.0, request, &[])? {
             (Reply::Refused(why), _) => bail!("{why}"),
             answer => Ok(answer),
         }
     }
 
-    fn run(&self, command: ClusterCommand) -> Result<()> {
+    fn run(&mut self, command: ClusterCommand) -> Result<()> {
         match command {
             ClusterCommand::Submit { cmd, time_limit, id } => {
                 let id = id.map_or_else(names::job_id, Ok)?;
@@ -318,7 +317,7 @@ impl Client {
         Ok(())
     }
 
-    fn status(&self) -> Result<Vec<Line>> {
+    fn status(&mut self) -> Result<Vec<Line>> {
         let (mut all, mut last) = (Vec::<Job>::new(), 0);
         loop {
             let Reply::List { jobs, seen, workers, names } = self.ask(&Request::List { seen: last })?.0 else {

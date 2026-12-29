@@ -1,8 +1,8 @@
 //! Records of jobs in a SQLite file. Every write is one statement. It happens
 //! completely or not at all, and is on disk before the call returns.
-use std::path::Path;
+use std::{ffi::CString, io, mem::MaybeUninit, os::unix::ffi::OsStrExt, path::Path};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Params, params};
 
 use super::Job;
@@ -26,6 +26,49 @@ WHEN (old.worker IS NOT NULL AND new.worker IS NOT old.worker)
 BEGIN SELECT raise(ABORT, 'a grant or an end never changes'); END;
 "#;
 
+/// From linux/magic.h and the sources of the file systems. FUSE can be anything,
+/// such as SSHFS.
+const NOT_LOCAL: &[(i64, &str)] = &[
+    (0x6969, "NFS"),
+    (0x517b, "SMB"),
+    (0xfe53_4d42, "SMB"),
+    (0xff53_4d42, "SMB"),
+    (0x6573_5546, "FUSE"),
+    (0x00c3_6400, "Ceph"),
+    (0x0bd0_0bd0, "Lustre"),
+    (0x4750_4653, "GPFS"),
+    (0x1983_0326, "BeeGFS"),
+    (0x5346_414f, "AFS"),
+    (0x6b41_4653, "AFS"),
+    (0x0102_1997, "9P"),
+    (0x0116_1970, "GFS2"),
+    (0x7461_636f, "OCFS2"),
+    (0x2003_0528, "OrangeFS"),
+    (0x786f_4256, "a VirtualBox share"),
+];
+
+/// SQLite does not support this kind of database on a network file system. And
+/// the locks that keep a job from starting twice can get lost there.
+fn check_disk(folder: &Path, refused: &[(i64, &str)]) -> Result<()> {
+    let path = CString::new(folder.as_os_str().as_bytes())?;
+    let mut found = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: both pointers are valid, and `found` is read only after success.
+    #[allow(unsafe_code)]
+    let kind = unsafe {
+        if libc::statfs(path.as_ptr(), found.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error()).with_context(|| format!("cannot look at {}", folder.display()));
+        }
+        found.assume_init().f_type
+    };
+    if let Some((_, name)) = refused.iter().find(|(magic, _)| i128::from(*magic) == i128::from(kind)) {
+        bail!(
+            "{} is on {name}, but the server and the workers need a local disk. Set PODLY_STATE_DIR to a folder on one",
+            folder.display()
+        );
+    }
+    Ok(())
+}
+
 /// Used by a server for its list, by a worker for its journal, and by a worker
 /// for its copy of the server's list.
 pub struct Store(pub(super) Connection);
@@ -39,6 +82,7 @@ fn job((id, server, spec, canceled, worker, end, _): Columns) -> Result<Job> {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
+        check_disk(path.parent().context("a database needs a folder")?, NOT_LOCAL)?;
         let store = Connection::open(path)
             .and_then(Self::set_up)
             .with_context(|| format!("cannot open {}. Is podly already running there?", path.display()))?;
@@ -133,4 +177,16 @@ pub(super) fn shorten(jobs: &mut Vec<Job>) {
     });
     let count = fits.count().max(1);
     jobs.truncate(count);
+}
+
+/// `verification/machines` tries this with real network file systems.
+#[test]
+fn a_file_system_is_refused_by_its_number() {
+    let proc = &[(1, "something else"), (0x9fa0, "the process list")];
+    let error = check_disk(Path::new("/proc"), proc).unwrap_err().to_string();
+    assert!(error.contains("/proc is on the process list") && error.contains("PODLY_STATE_DIR"), "{error}");
+    assert!(check_disk(Path::new("/proc"), NOT_LOCAL).is_ok());
+    assert!(check_disk(Path::new("/no/such/folder"), NOT_LOCAL).is_err());
+    let dir = tempfile::tempdir().unwrap();
+    assert!(Store::open(&dir.path().join("jobs.db")).is_ok());
 }

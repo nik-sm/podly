@@ -5,7 +5,7 @@
 
 ## Unreleased
 
-- **A new job queue replaces the old one.** One machine runs a server, and workers join it with an invitation. The machines no longer need a shared folder. A running job survives the loss of the server, and each job runs in a container of its own. The new job queue is not complete yet. The README says what is missing.
+- **A new job queue replaces the old one.** One machine runs a server, and workers join it with an invitation. The machines no longer need a shared folder, and need not know each other's names. A running job survives the loss of the server, and each job runs in a container of its own. The new job queue is not complete yet. The README says what is missing.
 - **Removed:** the mailbox, `podly db`, the Rust library `podly-db`, `podly run --cluster`, `.podly/cluster_config.toml` and `worker_config.toml`.
 - **Base image.** New tools include `make`, `patch`, `rsync`, `sqlite3`, `unzip`, `xz` and `zstd`, and Python's pip, venv and YAML. tmux now comes from Debian backports, so that pasting several lines into Claude Code no longer inserts `[27;5;106~`. Run `podly build` to update the image. The sandbox guide and `podly init` show how to add compilers and Node.js to a project.
 - **Stopping.** `podly stop` finishes even if Podman reports an error after it has removed a container. On Ubuntu 26.04, Podman reports `kill network process: permission denied` when the last container stops.

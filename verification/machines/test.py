@@ -1,0 +1,189 @@
+"""Podly on several virtual machines: network file systems, cut cables and power failures.
+
+python3 verification/machines/test.py PODLY [TEST...]
+"""
+import json
+import random
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from lab import Lab, build_disk
+
+IMAGE = "docker.io/library/debian:trixie-slim"
+
+
+def wait(what, ready, seconds=40):
+    end = time.monotonic() + seconds
+    while not (value := ready()):
+        assert time.monotonic() < end, f"waited too long: {what}"
+        time.sleep(0.1)
+    return value
+
+
+class Podly:
+    """What the user `dev` does on one machine."""
+
+    def __init__(self, machine):
+        self.machine = machine
+
+    def set_up(self):
+        # Each container gets a witness that Podly does not know. A job adds a line when it starts.
+        self.machine.do("""
+            loginctl enable-linger dev
+            cat >/usr/local/bin/podman <<'END'
+#!/bin/sh
+[ "$1" = run ] && shift && exec /usr/bin/podman run --volume=/home/dev/witness:/witness "$@"
+exec /usr/bin/podman "$@"
+END
+            chmod +x /usr/local/bin/podman
+            ln -s /lab/podly /usr/local/bin/podly""")
+        self.do("mkdir witness && podman load -q -i /lab/image.tar")
+
+    def do(self, script, **options):
+        return self.machine.do(script, user="dev", **options)
+
+    def start(self, command, log):
+        self.do(f"setsid {command} >>{log} 2>&1 </dev/null &")
+
+    def serve(self):
+        self.start("podly cluster serve", "server.log")
+        wait("the server answers", lambda: self.machine.ask("podly cluster status", user="dev")[0] == 0)
+
+    def work(self, slots=2):
+        ready = lambda: self.machine.ask("cat worker.log", user="dev")[1].count("ready for")
+        before = ready()
+        self.start(f"podly worker run --slots {slots} --image {IMAGE}", "worker.log")
+        try:
+            wait("the worker is ready", lambda: ready() > before)
+        except AssertionError as late:
+            raise AssertionError(f"{late}\n{self.do('tail -20 worker.log')}")
+
+    def join(self, server):
+        self.do("podly worker join", text=server.do("podly cluster invite") + "\n")
+
+    def submit(self, name, seconds):
+        script = f"echo {name} >>/witness/starts; sync; sleep {seconds}; echo {name} >>/witness/ends; sync"
+        return self.do(f"podly cluster submit --id {name} --cmd '{script}'")
+
+    def jobs(self):
+        return {job["id"]: job for job in json.loads(self.do("podly cluster status --json"))}
+
+    def state(self, name):
+        return self.jobs()[name]["state"]
+
+    def seen(self, what):
+        return self.do(f"touch witness/{what}; cat witness/{what}").split()
+
+
+def cluster(lab):
+    """A server on oak, and workers on elm and fir."""
+    oak, elm, fir = people = [Podly(machine) for machine in lab.machines("oak", "elm", "fir")]
+    with ThreadPoolExecutor() as at_once:
+        list(at_once.map(Podly.set_up, people))
+    oak.serve()
+    for worker in (elm, fir):
+        worker.join(oak)
+        worker.work()
+    return oak, elm, fir
+
+
+def network_file_systems(podly):
+    """The server and a worker refuse to keep their records on another machine."""
+    with Lab(podly) as lab:
+        oak, elm = lab.machines("oak", "elm")
+        for machine in (oak, elm):
+            machine.do(": >/etc/resolv.conf")  # No waiting for names.
+        oak.do("""mkdir -p /export/home && chown dev /export/home && systemctl start ssh
+            echo '/export 10.7.0.0/24(rw,sync,no_subtree_check,fsid=0)' >/etc/exports && systemctl start nfs-server""")
+        key = elm.do("mkdir -m 700 .ssh; ssh-keygen -q -t ed25519 -N '' -f .ssh/id_ed25519 </dev/null; cat .ssh/id_ed25519.pub", user="dev")
+        oak.do("mkdir -p .ssh && cat >>.ssh/authorized_keys", user="dev", text=key + "\n")
+        elm.do("""mkdir -p /mnt/nfs4 /mnt/nfs3 /mnt/memory && modprobe fuse
+            mount -t nfs4 10.7.0.1:/ /mnt/nfs4 && mount -t nfs -o vers=3,nolock 10.7.0.1:/export /mnt/nfs3
+            mount -t tmpfs none /mnt/memory && chmod 777 /mnt/memory""")
+        elm.do("mkdir sshfs && sshfs -o StrictHostKeyChecking=no 10.7.0.1:/export/home sshfs", user="dev")
+        print(elm.do("findmnt -rno TARGET,FSTYPE | grep -E 'mnt|sshfs'"))
+        invitation = "worker:" + "ab" * 16 + "-" + "cd" * 16 + "@127.0.0.1:1\n"
+        for folder, name in (("/mnt/nfs4/home", "NFS"), ("/mnt/nfs3/home", "NFS"), ("/home/dev/sshfs", "FUSE")):
+            for command in ("cluster serve", "worker join", "worker run"):
+                code, text = elm.ask(f"PODLY_STATE_DIR={folder}/x timeout 10 /lab/podly {command}", user="dev", text=invitation)
+                assert code == 1 and f"is on {name}, but the server and the workers need a local disk" in text, (folder, command, code, text)
+            assert elm.do(f"find {folder}/x -type f", user="dev") == "", "it wrote something there"
+        for folder in ("/home/dev/local", "/mnt/memory/x"):
+            code, text = elm.ask(f"PODLY_STATE_DIR={folder} timeout 3 /lab/podly cluster serve", user="dev")
+            assert code == 124 and "listening" in text, (folder, code, text)
+
+
+def cables(podly):
+    """Jobs go on without the network, and their results arrive later."""
+    with Lab(podly) as lab:
+        oak, elm, fir = cluster(lab)
+        for name in ("a", "b", "c", "d"):
+            oak.submit(name, 6)
+        wait("all jobs start", lambda: len(elm.seen("starts") + fir.seen("starts")) == 4)
+        elm.machine.cut_cable()
+        oak.submit("e", 0)
+        wait("the jobs of fir end", lambda: sum(job["state"] == "succeeded" for job in oak.jobs().values()) == 3)
+        wait("elm finishes alone", lambda: len(elm.seen("ends")) == 2)
+        there = {name: job for name, job in oak.jobs().items() if job["worker"] == "elm"}
+        assert len(there) == 2 and all(job["state"] == "running" for job in there.values()), there
+        elm.machine.mend_cable()
+        wait("the results of elm arrive", lambda: all(job["state"] == "succeeded" for job in oak.jobs().values()))
+        assert sorted(elm.seen("starts") + fir.seen("starts")) == ["a", "b", "c", "d", "e"]
+
+
+def power(podly):
+    """Cut the power of the server and of a worker at random moments."""
+    seed = random.randrange(10**6)
+    print("seed", seed, flush=True)
+    chance = random.Random(seed)
+    with Lab(podly) as lab:
+        oak, elm, fir = cluster(lab)
+        accepted, ends = [], {}
+        for cut in range(8):
+            for number in range(4):
+                accepted.append(oak.submit(f"job-{cut}-{number}", round(chance.uniform(0, 5), 1)))
+            victim = oak if cut % 2 else elm
+            time.sleep(chance.uniform(0, 2))
+            victim.machine.cut_power()
+            victim.machine.switch_on().wait()
+            if victim is oak:
+                oak.serve()
+            else:
+                elm.work()
+            jobs = oak.jobs()
+            assert set(accepted) == set(jobs), f"the server forgot {set(accepted) - set(jobs)}"
+            for name, end in ends.items():
+                assert jobs[name] == end, f"{name} changed from {end} to {jobs[name]}"
+            ends = {name: job for name, job in jobs.items() if job["state"] in ("succeeded", "failed", "not started")}
+        over = ("succeeded", "failed")
+        wait("all jobs end", lambda: all(job["state"] in over for job in oak.jobs().values()), 60)
+        starts, finished = elm.seen("starts") + fir.seen("starts"), elm.seen("ends") + fir.seen("ends")
+        assert len(starts) == len(set(starts)), f"started twice: {sorted(starts)}"
+        states = {name: job["state"] for name, job in oak.jobs().items()}
+        for name, state in states.items():
+            assert state != "succeeded" or name in finished, f"{name} did not succeed"
+        lost = [name for name in finished if states[name] != "succeeded"]
+        print(f"{len(states)} jobs, 8 power failures: {len(finished)} finished, {len(starts)} started, "
+              f"{list(states.values()).count('failed')} failed, {len(lost)} finished just before the power failed", flush=True)
+
+
+TESTS = {test.__name__: test for test in (network_file_systems, cables, power)}
+
+if __name__ == "__main__":
+    podly, names = sys.argv[1], sys.argv[2:]
+    if len(names) == 1:
+        TESTS[names[0]](podly)
+        sys.exit()
+    build_disk()  # Only once.
+    start = time.monotonic()
+    running = {name: subprocess.Popen([sys.executable, __file__, podly, name], stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True) for name in names or TESTS}
+    failed = []
+    for name, process in running.items():
+        text = process.communicate()[0]
+        failed += [name] if process.returncode else []
+        print(f"=== {name}: {'FAILED' if process.returncode else 'passed'}\n{text}", flush=True)
+    print(f"{len(running) - len(failed)} passed, {len(failed)} failed, {time.monotonic() - start:.0f} s")
+    sys.exit(bool(failed))

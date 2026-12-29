@@ -6,7 +6,7 @@
 //! this server before it sends the token. There are no certificates or names.
 use std::{
     io::{self, BufRead, BufReader, IoSlice, Read, Write},
-    net::{TcpStream, ToSocketAddrs},
+    net::{SocketAddr, TcpStream, ToSocketAddrs},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -32,7 +32,7 @@ use rustls::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::digest;
+use super::{Membership, digest};
 
 /// Change this with every change that another version would not understand.
 /// Different versions then refuse to talk to each other.
@@ -213,8 +213,7 @@ fn explain(error: io::Error) -> anyhow::Error {
     anyhow!(error).context(text)
 }
 
-fn connect(address: &str, server: &str, protocol: &[u8]) -> Result<Link> {
-    let target = address.to_socket_addrs()?.next().context("unknown host")?;
+fn connect(target: SocketAddr, server: &str, protocol: &[u8]) -> Result<Link> {
     let mut stream = Timed::new(TcpStream::connect_timeout(&target, Duration::from_secs(5))?)?;
     let crypto = default_provider();
     let mut config = ClientConfig::builder_with_provider(Arc::new(crypto.clone()))
@@ -232,26 +231,43 @@ fn connect(address: &str, server: &str, protocol: &[u8]) -> Result<Link> {
     Ok(BufReader::new(Box::new(StreamOwned::new(tls, stream))))
 }
 
-/// Ask the server with this ID, at the first of these addresses where it answers.
-pub fn ask<Q: Serialize, R: DeserializeOwned>(
-    addresses: &str,
-    server: &str,
-    token: &str,
-    request: &Q,
-    body: &[u8],
-) -> Result<(R, Vec<u8>)> {
+/// Find the server. The address where it answers comes first from then on, so
+/// that others, which may not even refuse a connection, cost time only once.
+fn reach(member: &mut Membership) -> Result<Link> {
     let mut problem = anyhow!("no address");
-    for address in addresses.split(',') {
-        match connect(address, server, PROTOCOL) {
-            Ok(mut link) => {
-                link.get_mut().write_all(format!("{token}\n").as_bytes())?;
-                send(&mut link, request, body)?;
-                return receive(&mut link, LONGEST);
+    for name in member.addresses.split(',') {
+        let targets = match name.to_socket_addrs() {
+            Ok(targets) => targets,
+            Err(error) => {
+                problem = anyhow!(error).context(format!("cannot find the address of the server, {name}"));
+                continue;
             }
-            Err(error) => problem = error.context(format!("cannot reach the server at {address}")),
+        };
+        for target in targets {
+            match connect(target, &member.server, PROTOCOL) {
+                Ok(link) => {
+                    let first = target.to_string();
+                    let others = member.addresses.split(',').filter(|other| *other != first);
+                    member.addresses = [first.as_str()].into_iter().chain(others).collect::<Vec<_>>().join(",");
+                    return Ok(link);
+                }
+                Err(error) => problem = error.context(format!("cannot reach the server at {name}")),
+            }
         }
     }
     Err(problem)
+}
+
+/// Ask the server that this machine belongs to.
+pub fn ask<Q: Serialize, R: DeserializeOwned>(
+    member: &mut Membership,
+    request: &Q,
+    body: &[u8],
+) -> Result<(R, Vec<u8>)> {
+    let mut link = reach(member)?;
+    link.get_mut().write_all(format!("{}\n", member.token).as_bytes())?;
+    send(&mut link, request, body)?;
+    receive(&mut link, LONGEST)
 }
 
 /// Somebody who connected to this server.
@@ -300,6 +316,14 @@ mod tests {
         Key::load(&Key::generate().unwrap()).unwrap()
     }
 
+    fn member(addresses: &str, server: &str, token: &str) -> Membership {
+        Membership { token: token.into(), server: server.into(), addresses: addresses.into() }
+    }
+
+    fn try_to_ask(addresses: &str, server: &str, token: &str, request: &str, body: &[u8]) -> Result<(String, Vec<u8>)> {
+        ask(&mut member(addresses, server, token), &request, body)
+    }
+
     /// Let `client` do something with a server that repeats what it hears.
     fn with_server<T>(known: bool, client: impl FnOnce(&str, &str) -> T) -> (T, Result<(String, String)>) {
         let key = key();
@@ -317,25 +341,48 @@ mod tests {
     #[test]
     fn a_request_and_its_bytes_arrive_unchanged() {
         let bytes: Vec<u8> = (0..=255).cycle().take(3 << 20).collect();
-        let (answer, seen) = with_server(true, |address, id| {
-            // Nobody listens at the first address.
-            ask::<_, String>(&format!("127.0.0.1:1,{address}"), id, "token", &"line\nbreak", &bytes).unwrap()
-        });
+        let (answer, seen) =
+            with_server(true, |address, id| try_to_ask(address, id, "token", "line\nbreak", &bytes).unwrap());
         assert_eq!((answer.0.as_str(), answer.1 == bytes), ("line\nbreak", true));
         assert_eq!(seen.unwrap(), ("token".into(), "line\nbreak".into()));
     }
 
     #[test]
+    fn the_address_that_works_comes_first_from_then_on() {
+        let (_, seen) = with_server(true, |address, id| {
+            let port = address.rsplit(':').next().unwrap();
+            // An unknown name, a closed port, and a name that may first lead to ::1.
+            let invited = format!("podly.invalid:1,127.0.0.1:1,localhost:{port}");
+            let mut member = member(&invited, id, "");
+            ask::<_, String>(&mut member, &"", &[]).unwrap();
+            assert_eq!(member.addresses, format!("{address},{invited}"));
+        });
+        seen.unwrap();
+        // Nothing is added twice, and a failure changes nothing.
+        let (_, seen) = with_server(true, |address, id| {
+            let mut member = member(&format!("127.0.0.1:1,{address}"), id, "");
+            ask::<_, String>(&mut member, &"", &[]).unwrap();
+            assert_eq!(member.addresses, format!("{address},127.0.0.1:1"));
+        });
+        seen.unwrap();
+        let mut nowhere = member("127.0.0.1:1,podly.invalid:1", "", "");
+        let error = ask::<_, String>(&mut nowhere, &"", &[]).unwrap_err();
+        assert!(format!("{error:#}").contains("cannot find the address of the server, podly.invalid:1"), "{error:#}");
+        assert_eq!(nowhere.addresses, "127.0.0.1:1,podly.invalid:1");
+    }
+
+    #[test]
     fn another_server_does_not_see_the_token() {
         let (error, seen) =
-            with_server(true, |address, _| ask::<_, String>(address, &key().id, "token", &"", &[]).unwrap_err());
+            with_server(true, |address, _| try_to_ask(address, &key().id, "token", "", &[]).unwrap_err());
         assert!(format!("{error:#}").contains("another server answered"), "{error:#}");
         assert!(seen.is_err());
     }
 
     #[test]
     fn another_version_says_so() {
-        let (error, seen) = with_server(true, |address, id| connect(address, id, b"podly/0").err().unwrap());
+        let (error, seen) =
+            with_server(true, |address, id| connect(address.parse().unwrap(), id, b"podly/0").err().unwrap());
         assert!(format!("{error:#}").contains("another version of podly"), "{error:#}");
         assert!(seen.is_err());
     }
@@ -346,7 +393,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (address, id) = (listener.local_addr().unwrap().to_string(), key.id.clone());
         let server = thread::spawn(move || drop(Caller::accept(listener.accept().unwrap().0, &key).unwrap()));
-        let error = ask::<_, String>(&address, &id, "", &"", &[]).unwrap_err();
+        let error = try_to_ask(&address, &id, "", "", &[]).unwrap_err();
         assert_eq!(format!("{error:#}"), "the other side went away");
         server.join().unwrap();
         assert_eq!(gone(io::ErrorKind::TimedOut.into()).to_string(), "the other side does not answer");
@@ -359,12 +406,11 @@ mod tests {
         });
         assert!(seen.is_err());
         let long = "x".repeat(5000);
-        let (_, seen) = with_server(false, |address, id| ask::<_, String>(address, id, "", &long, &[]).map(|_| ()));
+        let (_, seen) = with_server(false, |address, id| try_to_ask(address, id, "", &long, &[]).map(|_| ()));
         assert!(format!("{:#}", seen.unwrap_err()).contains("too much"));
-        let (_, seen) =
-            with_server(false, |address, id| ask::<_, String>(address, id, "", &"", long.as_bytes()).map(|_| ()));
+        let (_, seen) = with_server(false, |address, id| try_to_ask(address, id, "", "", long.as_bytes()).map(|_| ()));
         assert!(format!("{:#}", seen.unwrap_err()).contains("too much"));
-        let (_, seen) = with_server(true, |address, id| ask::<_, String>(address, id, &long, &"", &[]).map(|_| ()));
+        let (_, seen) = with_server(true, |address, id| try_to_ask(address, id, &long, "", &[]).map(|_| ()));
         assert!(format!("{:#}", seen.unwrap_err()).contains("too much"));
     }
 

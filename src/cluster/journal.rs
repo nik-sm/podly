@@ -28,7 +28,7 @@ pub struct Membership {
     /// Known only to this machine and its server.
     pub token: String,
     pub server: String,
-    /// Host names and ports, to be tried in this order.
+    /// Host names or IP addresses with ports, to be tried in this order.
     pub addresses: String,
 }
 

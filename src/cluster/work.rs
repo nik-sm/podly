@@ -160,9 +160,8 @@ impl Worker {
         Ok(problem)
     }
 
-    fn ask(&self, request: &Request, bytes: &[u8]) -> Result<Reply> {
-        let server = &self.server;
-        match ask(&server.addresses, &server.server, &server.token, request, bytes)?.0 {
+    fn ask(&mut self, request: &Request, bytes: &[u8]) -> Result<Reply> {
+        match ask(&mut self.server, request, bytes)?.0 {
             Reply::Refused(why) => bail!("{why}"),
             reply => Ok(reply),
         }

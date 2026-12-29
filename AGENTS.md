@@ -32,6 +32,7 @@ cargo test --locked --lib cluster::                 # the rules, in every state 
 cargo test --locked --test cluster -- --ignored     # crash tests with real containers
 ./verification/check.sh                             # the model
 cargo mutants -j 4                                  # does a test notice each small mistake?
+python3 verification/machines/test.py target/debug/podly    # virtual machines that lose power and network
 ```
 
 - Use a new temporary folder for each test.
@@ -45,7 +46,7 @@ This repository's [`.podly/`](.podly) has an image with Rust and Podman. Run `po
 To run containers inside it, for example to test `podly run`, stop the sandbox and start it on the host with these options.
 
 ```sh
-podly run --cap-add=SETUID --cap-add=SETGID --cap-add=SYS_CHROOT --device=/dev/net/tun
+podly run --cap-add=SETUID --cap-add=SETGID --cap-add=SYS_CHROOT --device=/dev/kvm
 ```
 
 Then test the new binary in a temporary folder. In the repository it would build the development image.
@@ -56,6 +57,6 @@ bin="$PWD/target/debug/podly"
 (cd "$(mktemp -d)" && "$bin" tmp --offline -- id)
 ```
 
-Sandboxes with network access may not start there, because the outer sandbox blocks network settings that they need. Test those on the host.
+`/dev/kvm` is for the virtual machines of `verification/machines`. Leave it out if the host has none. Sandboxes with network access do not start there, because the outer sandbox blocks network settings that they need. Test those on the host.
 
 `podly stop` deletes the inner `~/.config/podly`. To keep it, add the line `podly-config:/home/dev/.config/podly` to `.podly/volumes.txt` on the host before you start.

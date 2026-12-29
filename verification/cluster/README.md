@@ -48,7 +48,7 @@ If you change a rule, change the model first. TLC then reports the new number of
 ## Assumptions
 
 1. A folder of a server or worker can be lost at any time. **It never returns to an older state, and is never used twice.** A restored backup, a copied folder and a virtual machine snapshot all break this, and a job can then start twice (`oldServer`, `oldWorker`). For the same reason, cleanup deletes files but never the record of a job.
-2. What is committed survives a power failure.
+2. What is committed survives a power failure. So the server and the workers refuse to keep their records on a network file system.
 3. Random IDs and tokens are unique, and nobody can guess a token.
 4. One `podman run` starts at most one container, and Podman never restarts it.
 5. A lock is free only when all processes that inherited it have ended. After `podman rm --force`, `podman container exists` is right.
@@ -73,4 +73,4 @@ If you change a rule, change the model first. TLC then reports the new number of
 
 ## Not covered
 
-Capacity and placement, dependencies and resubmission, and input and output files. Not tested yet: a real power failure, a logout, systemd and several machines.
+Capacity and placement, dependencies and resubmission, and input and output files. Not tested yet: a logout, systemd services, and the power failure of a physical machine. [Virtual machines](../machines/test.py) cover several machines, reboots and lost power.

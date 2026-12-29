@@ -167,7 +167,7 @@ The proxy accepts a small typed protocol. The client inside the sandbox reads an
 
 ### Joining
 
-An invitation contains the server's addresses, the fingerprint of its public key and a random secret of 128 bits. `join` asks for it at a prompt, which keeps it out of the shell history and the process list.
+An invitation contains the server's IP address and name, the fingerprint of its public key and a random secret of 128 bits. `join` asks for it at a prompt, which keeps it out of the shell history and the process list.
 
 - An invitation works for ten minutes and for all machines that you want to add, either as workers or as clients.
 - Only the server has a key pair. A machine checks the server's key before it sends anything, so there are no certificates to renew.
@@ -236,7 +236,8 @@ Nobody should have to read the code to trust it. So the checks have to cover the
 | `cargo mutants` | A test fails for every small mistake put into the rules | Done |
 | [Crash tests](../tests/cluster.rs) | Real processes and containers, killed at each step and at random moments. A witness outside Podly counts the starts | Done |
 | Sandbox tests | A job cannot reach the network, host files, credentials, other jobs or Podman | Step 3 |
-| Several machines | Cut links, pull the power, log out, restart services, replace the server | Step 4 |
+| [Virtual machines](../verification/machines/test.py) | Three complete systems with real NFS. Cables are cut and the power fails at random moments | Started. Logout, services and replacing the server are missing |
+| Physical machines | The same on Odin and Mimir | Step 4 |
 | Long runs | 24 hours of mixed jobs through reconnects and full disks | Step 4 |
 
 Placement and dependencies get the same treatment when they move over: the test of every state for the real rules exists already in `tests/scheduler_rules.rs` on the archive branch.
@@ -275,7 +276,7 @@ Remove stale examples, packaging, CI and instructions together with each retired
 2. **Recovery demonstration.** A job survives the loss of its server, with real processes and containers. *Done.*
 3. **Replace the old cluster.** The standalone sandbox works at every step.
    1. Remove the old components, and give the new commands their final names. *Done.*
-   2. Refuse folders on network file systems. Remember which address of the server works.
+   2. Refuse folders on network file systems. Remember which address of the server works. *Done.*
    3. Files that travel with a job: `--input`, `--worktree`, `output/` and `--collect`.
    4. The shared volume.
    5. CPU, memory and GPU limits, placement and dependencies. Port the rules and their exhaustive test from the archive.
