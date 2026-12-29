@@ -1,0 +1,262 @@
+//! How a worker gets the files of its jobs and sends the results, while other
+//! jobs run. Nothing here decides whether a job starts.
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use parking_lot::Mutex;
+
+use super::{
+    Job, Membership,
+    container::{Containers, Prepared, Spec},
+    files::{Content, Files, Tree, Upload, download, remove_all, results},
+    serve::{Away, Moving, Reply, Request, call, have},
+    step,
+};
+
+/// Get all files of a job and put them into its folder.
+pub fn stage(
+    containers: &Containers,
+    files: &Files,
+    server: &mut Membership,
+    job: &Job,
+    canceled: &AtomicBool,
+) -> Result<Prepared> {
+    let Spec { input, .. } = serde_json::from_str(&job.spec).context("cannot understand the job")?;
+    let Some(input) = input else { return containers.prepare(job, None) };
+    let mut tries = 0;
+    loop {
+        ensure!(!canceled.load(Ordering::Relaxed), "canceled");
+        let error = match fetch(files, server, &input, canceled) {
+            Ok(tree) => match containers.prepare(job, Some((files, &tree))) {
+                Ok(prepared) => return Ok(prepared),
+                Err(error) => error,
+            },
+            // The job stays with this worker, so wait for the server.
+            Err(error) if error.is::<Away>() => {
+                thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+            Err(error) => error,
+        };
+        // A damaged copy is deleted now, and comes again.
+        tries += 1;
+        if tries == 3 {
+            return Err(error.context("cannot prepare the files of the job"));
+        }
+    }
+}
+
+fn fetch(files: &Files, server: &mut Membership, input: &Content, canceled: &AtomicBool) -> Result<Tree> {
+    let mut get = |wanted: Vec<(Content, u64)>| {
+        download(
+            wanted,
+            |parts| {
+                ensure!(!canceled.load(Ordering::Relaxed), "canceled");
+                Ok(call(server, &Request::Get(parts), &[])?.1)
+            },
+            |part, bytes| files.put(std::slice::from_ref(part), bytes).map(|_| ()),
+        )
+    };
+    get(files.missing([input])?)?;
+    let tree = files.tree(input)?;
+    get(files.missing(tree.contents())?)?;
+    Ok(tree)
+}
+
+/// Sends results in the background, those that are done first come first.
+pub struct Delivery {
+    shared: Arc<Mutex<Shared>>,
+}
+
+#[derive(Default)]
+struct Shared {
+    waiting: Vec<String>,
+    moving: Vec<Moving>,
+    trouble: Option<String>,
+}
+
+/// The results of one job.
+struct Parcel {
+    job: String,
+    list: Content,
+    problem: String,
+    upload: Upload,
+    /// Whether the server has said what it already has.
+    compared: bool,
+    paused: bool,
+}
+
+impl Delivery {
+    pub fn start(containers: Containers, server: Membership) -> Self {
+        let shared = Arc::<Mutex<Shared>>::default();
+        let own = shared.clone();
+        thread::spawn(move || deliver(&containers, server, &own));
+        Self { shared }
+    }
+
+    /// Send the results of a job, and then delete its folder. Nothing of the
+    /// job may be running, and its end must be in the journal.
+    pub fn push(&self, job: String) {
+        self.shared.lock().waiting.push(job);
+    }
+
+    /// All results that the server does not have yet.
+    pub fn moving(&self) -> Vec<Moving> {
+        let shared = self.shared.lock();
+        let waiting = shared.waiting.iter().map(|job| Moving::unknown(job));
+        shared.moving.iter().cloned().chain(waiting).collect()
+    }
+
+    pub fn trouble(&self) -> Result<()> {
+        self.shared.lock().trouble.as_ref().map_or(Ok(()), |trouble| Err(anyhow!("{trouble}")))
+    }
+}
+
+/// Runs until the process ends, which can happen at any moment. The folder of
+/// a job is there until the server has everything.
+fn deliver(containers: &Containers, mut server: Membership, shared: &Mutex<Shared>) {
+    let mut parcels: Vec<Parcel> = Vec::new();
+    let mut later = Vec::new();
+    loop {
+        let new = {
+            let mut shared = shared.lock();
+            let new = std::mem::take(&mut shared.waiting);
+            shared.moving.extend(new.iter().map(|job| Moving::unknown(job)));
+            new
+        };
+        for job in new {
+            match pack(&containers.job(&job)) {
+                Ok(Some(parcel)) => parcels.push(Parcel { job, ..parcel }),
+                Ok(None) => {}
+                Err(error) => {
+                    shared.lock().trouble = Some(format!("cannot read the results of job {job}: {error:#}"));
+                    later.push(job);
+                }
+            }
+        }
+        let moving = |parcel: &Parcel| Moving {
+            job: parcel.job.clone(),
+            bytes: parcel.upload.bytes,
+            sent: parcel.upload.bytes - parcel.upload.missing(),
+            paused: parcel.paused,
+        };
+        shared.lock().moving = parcels.iter().map(moving).collect();
+        // The one with the least to send. A huge result must not hold up small ones.
+        let next = parcels.iter().enumerate().min_by_key(|(_, parcel)| parcel.upload.missing()).map(|(place, _)| place);
+        let Some((place, parcel)) = next.and_then(|place| Some((place, parcels.get_mut(place)?))) else {
+            thread::sleep(Duration::from_millis(if later.is_empty() { 100 } else { 2000 }));
+            shared.lock().waiting.append(&mut later);
+            continue;
+        };
+        let was_paused = parcel.paused;
+        match parcel.advance(&mut server) {
+            Ok(false) if parcel.paused => {
+                // All have to wait. Small ones may fit when some space gets free.
+                parcels.iter_mut().for_each(|parcel| parcel.paused = true);
+                shared.lock().moving = parcels.iter().map(moving).collect();
+                thread::sleep(Duration::from_secs(3));
+            }
+            Ok(done) => {
+                if was_paused {
+                    parcels.iter_mut().for_each(|parcel| parcel.paused = false);
+                }
+                shared.lock().trouble = None;
+                if done {
+                    step("confirmed");
+                    let job = parcels.swap_remove(place).job;
+                    if let Err(error) = remove_all(&containers.job(&job)) {
+                        shared.lock().trouble = Some(format!("{error:#}"));
+                    }
+                }
+            }
+            Err(error) => {
+                parcel.compared = false;
+                shared.lock().trouble = Some(format!("cannot send the results of job {}: {error:#}", parcel.job));
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
+        shared.lock().waiting.append(&mut later);
+    }
+}
+
+fn pack(folder: &Path) -> Result<Option<Parcel>> {
+    if !folder.exists() {
+        return Ok(None);
+    }
+    let (mut capture, problems) = results(&folder.join("files/output"))?;
+    let list = capture.save(&folder.join("list"))?;
+    let problem = match problems.as_slice() {
+        [] => String::new(),
+        [one] => format!("not sent: {one}"),
+        [one, more @ ..] => format!("not sent: {one}, and {} more", more.len()),
+    };
+    let upload = Upload::new(capture);
+    Ok(Some(Parcel { job: String::new(), list, problem, upload, compared: false, paused: false }))
+}
+
+impl Parcel {
+    /// Send a bit more. Returns whether the server has everything and says so.
+    fn advance(&mut self, server: &mut Membership) -> Result<bool> {
+        if !self.compared {
+            self.upload.compare(|files| have(server, files))?;
+            self.compared = true;
+        }
+        if self.upload.is_done() {
+            let request =
+                Request::Deliver { job: self.job.clone(), list: self.list.clone(), problem: self.problem.clone() };
+            return match call(server, &request, &[])?.0 {
+                Reply::Done => Ok(true),
+                Reply::Missing => {
+                    self.compared = false;
+                    Ok(false)
+                }
+                _ => bail!("unexpected answer"),
+            };
+        }
+        self.paused = false;
+        let paused = &mut self.paused;
+        let sent = self.upload.step(|parts, bytes| match call(server, &Request::Put(parts), bytes)?.0 {
+            Reply::Have(sizes) => Ok(sizes),
+            Reply::Full => {
+                *paused = true;
+                bail!("the disk of the server is almost full")
+            }
+            _ => bail!("unexpected answer"),
+        });
+        if self.paused { Ok(false) } else { sent.map(|()| false) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_worker_waits_for_the_files_of_a_job_until_somebody_cancels_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let containers = Containers { folder: dir.path().into(), image: String::new(), podly: "podly".into() };
+        let files = Files::open(&dir.path().join("files"), false).unwrap();
+        let input = Some(Content { hash: "0".repeat(64), size: 1 });
+        let spec = serde_json::to_string(&Spec { script: String::new(), timeout: 1, input }).unwrap();
+        let job = Job { id: "job".into(), server: String::new(), spec, canceled: false, worker: None, end: None };
+        let canceled = AtomicBool::new(false);
+        // Nobody listens there.
+        let nowhere = || Membership { token: String::new(), server: String::new(), addresses: "127.0.0.1:1".into() };
+        thread::scope(|scope| {
+            let stage = scope.spawn(|| stage(&containers, &files, &mut nowhere(), &job, &canceled).map(|_| ()));
+            thread::sleep(Duration::from_millis(300));
+            assert!(!stage.is_finished(), "the server may come back");
+            canceled.store(true, Ordering::Relaxed);
+            assert_eq!(stage.join().unwrap().unwrap_err().to_string(), "canceled");
+        });
+        assert!(!containers.job("job").exists());
+    }
+}

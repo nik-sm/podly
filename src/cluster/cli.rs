@@ -1,23 +1,31 @@
 //! The commands `podly cluster` and `podly worker`.
 use std::{
+    collections::HashMap,
     fs,
-    io::{Write, stderr, stdin},
+    io::{IsTerminal, Write, stderr, stdin, stdout},
     net::{IpAddr, TcpListener, UdpSocket},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
 use super::{
-    Job, Journal, Membership, Outcome, Role, Server, container,
+    Job, Journal, Membership, Outcome, Results, Role, Server, container,
     container::{Spec, Stream},
+    files::{Capture, Content, Entry, Files, Upload, download, stays_inside},
     link::ask,
     names, secret,
-    serve::{Reply, Request, Worker, serve},
+    serve::{Reply, Request, Worker, call, have, serve},
+    sources,
 };
-use crate::{output::print_table, runner::HostEnv};
+use crate::{
+    output::{bytes as size, notice, print_table},
+    runner::HostEnv,
+};
 
 #[derive(Debug, clap::Subcommand)]
 pub enum ClusterCommand {
@@ -44,10 +52,25 @@ pub enum ClusterCommand {
         name: String,
     },
     /// Queue a command, and print the ID of the job
+    ///
+    /// The command runs in a folder of its own, with your files in `input/` and
+    /// `worktree/`. What it writes to `output/` comes back to the server.
     Submit {
         /// Shell command or script text
         #[arg(long, value_name = "COMMAND", allow_hyphen_values = true)]
         cmd: String,
+        /// Send a file or folder. The job finds it in `input/` (repeatable)
+        #[arg(long, value_name = "PATH")]
+        input: Vec<PathBuf>,
+        /// Send a git folder as it is on disk, without what git ignores, to `worktree/`
+        #[arg(long, value_name = "DIR")]
+        worktree: Option<PathBuf>,
+        /// Leave out a file or folder of the worktree (repeatable)
+        #[arg(long, value_name = "PATH", requires = "worktree")]
+        exclude: Vec<PathBuf>,
+        /// Wait for the end of the job, and put its results into this new folder
+        #[arg(long, value_name = "DIR")]
+        collect: Option<PathBuf>,
         /// End the job after this many seconds
         #[arg(long, value_name = "SECONDS", default_value_t = 86_400)]
         time_limit: u32,
@@ -66,6 +89,29 @@ pub enum ClusterCommand {
         /// ID of the job
         #[arg(value_name = "ID")]
         job: String,
+    },
+    /// Wait for the end of a job, and get what it wrote to `output/`
+    ///
+    /// Exit code 1 means that the job did not succeed. You still get the files
+    /// that it left.
+    Collect {
+        /// ID of the job
+        #[arg(value_name = "ID")]
+        job: String,
+        /// Folder to create (default: the ID)
+        #[arg(value_name = "DIR")]
+        folder: Option<PathBuf>,
+        /// Only this file or folder (repeatable)
+        #[arg(long, value_name = "PATH")]
+        only: Vec<String>,
+    },
+    /// Delete the inputs and results of jobs that are over, to free disk space
+    ///
+    /// The list of jobs and their output on the terminal stay.
+    Cleanup {
+        /// IDs of the jobs
+        #[arg(required = true, value_name = "ID")]
+        jobs: Vec<String>,
     },
     /// Print the output of a job
     Logs {
@@ -110,15 +156,16 @@ fn folder(state: &Path, name: &str) -> Result<PathBuf> {
     Ok(folder)
 }
 
-pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Result<()> {
+pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Result<i32> {
     let client = folder(state, "client")?;
     match command {
-        ClusterCommand::Serve { listen } => start_server(&folder(state, "server")?, &client, &listen, env),
+        ClusterCommand::Serve { listen } => start_server(&folder(state, "server")?, &client, &listen, env)?,
         ClusterCommand::Join { name } => {
-            join(&folder(state, "worker")?, &client, &name.unwrap_or_else(|| env.hostname()))
+            join(&folder(state, "worker")?, &client, &name.unwrap_or_else(|| env.hostname()))?;
         }
-        command => Client::open(&client)?.run(command),
+        command => return Client::open(&client)?.run(command),
     }
+    Ok(0)
 }
 
 pub fn worker(command: WorkerCommand, state: &Path) -> Result<()> {
@@ -215,6 +262,45 @@ struct Line {
     state: &'static str,
     worker: Option<String>,
     reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    results: Option<ResultsLine>,
+}
+
+/// Where the files are that a job left in `output/`.
+#[derive(Serialize)]
+struct ResultsLine {
+    /// `ready` on the server, `moving` or `paused` on their way there, `away`
+    /// on a worker that does not answer now, `deleted`, or `lost`.
+    state: &'static str,
+    files: Option<u64>,
+    bytes: Option<u64>,
+    sent: Option<u64>,
+    problem: String,
+}
+
+impl ResultsLine {
+    fn text(&self) -> String {
+        let size = size(self.bytes.unwrap_or_default());
+        let text = match self.state {
+            "ready" if self.files == Some(0) => String::new(),
+            "ready" if self.files == Some(1) => format!("1 file, {size}"),
+            "ready" => format!("{} files, {size}", self.files.unwrap_or_default()),
+            "moving" if self.bytes.is_none() => "results are on their way".into(),
+            "moving" => {
+                let part = self.sent.unwrap_or_default() as f64 / self.bytes.unwrap_or_default().max(1) as f64;
+                format!("results {size}, {:.0}% copied", (part * 100.0).floor())
+            }
+            "paused" => format!("results {size}, waiting: the server's disk is almost full"),
+            "away" => "results are on the worker".into(),
+            "deleted" => "files deleted".into(),
+            _ => "results are not on this server".into(),
+        };
+        [text.as_str(), self.problem.as_str()]
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 impl Client {
@@ -224,22 +310,41 @@ impl Client {
     }
 
     fn ask(&mut self, request: &Request) -> Result<(Reply, Vec<u8>)> {
-        match ask(&mut self.0, request, &[])? {
-            (Reply::Refused(why), _) => bail!("{why}"),
-            answer => Ok(answer),
-        }
+        call(&mut self.0, request, &[])
     }
 
-    fn run(&mut self, command: ClusterCommand) -> Result<()> {
+    fn run(&mut self, command: ClusterCommand) -> Result<i32> {
         match command {
-            ClusterCommand::Submit { cmd, time_limit, id } => {
+            ClusterCommand::Submit { cmd, input, worktree, exclude, collect, time_limit, id } => {
+                if let Some(folder) = &collect {
+                    is_new(folder)?;
+                }
+                let mut capture = Capture::default();
+                for path in &input {
+                    sources::input(path, &mut capture)?;
+                }
+                if let Some(dir) = &worktree {
+                    for path in sources::worktree(dir, &exclude, &mut capture)? {
+                        notice(format_args!("left out {path}, which is a repository of its own"));
+                    }
+                }
                 let id = id.map_or_else(names::job_id, Ok)?;
-                let spec = serde_json::to_string(&Spec { script: cmd, timeout: time_limit })?;
-                let request = Request::Submit { server: self.0.server.clone(), job: id.clone(), spec };
-                self.ask(&request).with_context(|| {
-                    format!("no answer, so job {id} may exist or not. Check the status, or repeat this with --id {id}")
-                })?;
+                self.submit(&id, cmd, time_limit, capture)?;
                 println!("{id}");
+                if let Some(folder) = collect {
+                    stdout().flush()?;
+                    return self.collect(&id, &folder, &[]);
+                }
+            }
+            ClusterCommand::Collect { job, folder, only } => {
+                let folder = folder.unwrap_or_else(|| PathBuf::from(&job));
+                is_new(&folder)?;
+                return self.collect(&job, &folder, &only);
+            }
+            ClusterCommand::Cleanup { jobs } => {
+                for job in jobs {
+                    self.ask(&Request::Clean { job })?;
+                }
             }
             ClusterCommand::Cancel { job } => drop(self.ask(&Request::Cancel { job })?),
             ClusterCommand::Remove { name } => drop(self.ask(&Request::Remove { name })?),
@@ -260,6 +365,16 @@ impl Client {
                     std::io::stdout().write_all(&bytes)?;
                     from += bytes.len() as u64;
                 }
+                // Nothing at all can also mean that it is lost.
+                let Reply::List { jobs, results, workers, names, .. } =
+                    self.ask(&Request::Look { job: job.clone() })?.0
+                else {
+                    bail!("unexpected answer")
+                };
+                let line =
+                    jobs.into_iter().next().map(|job| self.describe(job, results.into_iter().next(), &workers, &names));
+                let state = line.and_then(|line| line.results).map(|results| results.state);
+                ensure!(from > 0 || state != Some("lost"), "the output of job {job} is not on this server");
             }
             ClusterCommand::Status { json } => {
                 let lines = self.status()?;
@@ -268,25 +383,150 @@ impl Client {
                 } else {
                     let rows: Vec<_> = lines
                         .into_iter()
-                        .map(|line| [line.id, line.state.into(), line.worker.unwrap_or_default(), line.reason])
+                        .map(|line| {
+                            let results = line.results.map(|results| results.text()).unwrap_or_default();
+                            let details: Vec<_> =
+                                [line.reason, results].into_iter().filter(|text| !text.is_empty()).collect();
+                            [line.id, line.state.into(), line.worker.unwrap_or_default(), details.join(", ")]
+                        })
                         .collect();
                     print_table(["JOB", "STATE", "WORKER", "DETAILS"], &rows);
                 }
             }
             ClusterCommand::Serve { .. } | ClusterCommand::Join { .. } => bail!("not a request"),
         }
-        Ok(())
+        Ok(0)
+    }
+
+    /// Send what the server does not have, and then the job. The server only
+    /// accepts a job if it has all its files.
+    fn submit(&mut self, id: &str, script: String, timeout: u32, mut capture: Capture) -> Result<()> {
+        let list = tempfile::NamedTempFile::new()?;
+        let input = if capture.tree.0.is_empty() { None } else { Some(capture.save(list.path())?) };
+        let spec = serde_json::to_string(&Spec { script, timeout, input })?;
+        let request = Request::Submit { server: self.0.server.clone(), job: id.into(), spec };
+        let mut upload = Upload::new(capture);
+        for _ in 0..5 {
+            let answer = self.ask(&request).with_context(|| {
+                format!("job {id} may exist or not. Check the status, or repeat this with --id {id}")
+            })?;
+            match answer.0 {
+                Reply::Done => return Ok(()),
+                Reply::Missing => {}
+                _ => bail!("unexpected answer"),
+            }
+            upload.compare(|files| have(&mut self.0, files))?;
+            let mut progress = Progress::new("sending", upload.missing());
+            while !upload.is_done() {
+                upload.step(|parts, bytes| match call(&mut self.0, &Request::Put(parts), bytes)?.0 {
+                    Reply::Have(sizes) => Ok(sizes),
+                    Reply::Full => bail!(
+                        "the disk of the server is almost full. Free some space, for example with `podly cluster cleanup ID`"
+                    ),
+                    _ => bail!("unexpected answer"),
+                })?;
+                progress.left(upload.missing());
+            }
+        }
+        bail!("the server keeps losing the files of this job")
+    }
+
+    /// Returns the exit code of the program.
+    fn collect(&mut self, id: &str, folder: &Path, only: &[String]) -> Result<i32> {
+        let mut told = String::new();
+        let (outcome, results) = loop {
+            let Reply::List { jobs, results, workers, names, .. } = self.ask(&Request::Look { job: id.into() })?.0
+            else {
+                bail!("unexpected answer")
+            };
+            let (job, results) = (jobs.into_iter().next().context("unexpected answer")?, results.into_iter().next());
+            let outcome = job.end.as_ref().map(|end| end.outcome);
+            ensure!(outcome != Some(Outcome::NotStarted), "job {id} never started");
+            if let (Some(outcome), Some(results)) = (outcome, &results) {
+                break (outcome, results.clone());
+            }
+            let line = self.describe(job, results, &workers, &names);
+            ensure!(line.state != "lost", "job {id} is lost, {}", line.reason);
+            let state = line.results.as_ref().map(|results| results.state);
+            ensure!(state != Some("lost"), "the results of job {id} are not on this server");
+            // Only what is new, and no more than one line for each state.
+            let text = if state == Some("moving") { "copying the results to the server".into() } else { line.reason };
+            let text = if text.is_empty() { line.state.into() } else { text };
+            if text != told && stderr().is_terminal() {
+                notice(format_args!("job {id}: {text}"));
+                told = text;
+            }
+            thread::sleep(Duration::from_millis(500));
+        };
+        let list = results.list.with_context(|| format!("the files of job {id} are deleted"))?;
+        self.fetch(&list, folder, only)?;
+        if !results.problem.is_empty() {
+            notice(format_args!("job {id}: {}", results.problem));
+        }
+        if outcome != Outcome::Succeeded {
+            notice(format_args!("job {id} did not succeed"));
+        }
+        Ok(i32::from(outcome != Outcome::Succeeded))
+    }
+
+    /// Get files from the server into a new folder, which appears when it is complete.
+    fn fetch(&mut self, list: &Content, folder: &Path, only: &[String]) -> Result<()> {
+        let parent = folder.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        let new = tempfile::Builder::new().prefix(".podly-").tempdir_in(parent)?;
+        // The files go through a store of their own, which checks them.
+        let store = Files::open(&new.path().join("store"), false)?;
+        let mut get = |wanted: Vec<(Content, u64)>| {
+            let mut left = wanted.iter().map(|(content, _)| content.size).sum();
+            let mut progress = Progress::new("getting", left);
+            download(
+                wanted,
+                |parts| Ok(call(&mut self.0, &Request::Get(parts), &[])?.1),
+                |part, bytes| {
+                    left -= bytes.len() as u64;
+                    progress.left(left);
+                    store.put(std::slice::from_ref(part), bytes).map(|_| ())
+                },
+            )
+        };
+        get(vec![(list.clone(), 0)])?;
+        let mut tree = store.tree(list)?;
+        if !only.is_empty() {
+            let wanted = |path: &str, name: &str| {
+                path.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            };
+            for name in only {
+                ensure!(tree.0.contains_key(name.trim_end_matches('/')), "the job left no `{name}`");
+            }
+            let on_the_way: Vec<_> = only.iter().map(|name| name.trim_end_matches('/')).collect();
+            tree.0.retain(|path, _| on_the_way.iter().any(|name| wanted(path, name) || wanted(name, path)));
+        }
+        // A worker made this list. Do not follow it out of the folder.
+        let outside =
+            |entry: (&String, &Entry)| matches!(entry.1, Entry::Link(target) if !stays_inside(entry.0, target));
+        ensure!(!tree.0.iter().any(outside), "the results have a link to something outside");
+        get(store.missing(tree.contents())?)?;
+        let results = new.path().join("results");
+        fs::create_dir(&results)?;
+        store.move_out(&tree, &results)?;
+        is_new(folder)?;
+        fs::rename(&results, folder).with_context(|| format!("cannot create {}", folder.display()))
     }
 
     fn status(&mut self) -> Result<Vec<Line>> {
-        let (mut all, mut last) = (Vec::<Job>::new(), 0);
+        let (mut all, mut last, mut delivered) = (Vec::<Job>::new(), 0, HashMap::new());
         loop {
-            let Reply::List { jobs, seen, workers, names } = self.ask(&Request::List { seen: last })?.0 else {
+            let Reply::List { jobs, results, seen, workers, names } = self.ask(&Request::List { seen: last })?.0 else {
                 bail!("unexpected answer")
             };
             if seen == last {
-                return Ok(all.into_iter().map(|job| self.describe(job, &workers, &names)).collect());
+                let describe = |job: Job| {
+                    let results = delivered.remove(&job.id);
+                    self.describe(job, results, &workers, &names)
+                };
+                return Ok(all.into_iter().map(describe).collect());
             }
+            delivered.extend(results.into_iter().map(|results| (results.job.clone(), results)));
             // A job that changed in the meantime comes again.
             all.retain(|old| !jobs.iter().any(|job| job.id == old.id));
             all.extend(jobs);
@@ -294,7 +534,7 @@ impl Client {
         }
     }
 
-    fn describe(&self, job: Job, workers: &[Worker], names: &[(String, String)]) -> Line {
+    fn describe(&self, job: Job, results: Option<Results>, workers: &[Worker], names: &[(String, String)]) -> Line {
         let own = job.server == self.0.server;
         let holder = workers.iter().find(|worker| worker.open.contains(&job.id));
         let granted = names.iter().find(|(id, _)| Some(id) == job.worker.as_ref()).map(|(_, name)| name.clone());
@@ -318,6 +558,72 @@ impl Client {
             }
         };
         let worker = holder.map(|worker| worker.name.clone()).or(granted);
-        Line { id: job.id, state, worker, reason }
+        let ran = job.end.as_ref().is_some_and(|end| end.outcome != Outcome::NotStarted);
+        let results = ran.then(|| find_results(&job.id, results, workers, worker.as_deref()));
+        Line { id: job.id, state, worker, reason, results }
+    }
+}
+
+fn find_results(job: &str, results: Option<Results>, workers: &[Worker], had: Option<&str>) -> ResultsLine {
+    if let Some(Results { list, files, bytes, problem, .. }) = results {
+        let state = if list.is_some() { "ready" } else { "deleted" };
+        return ResultsLine { state, files: Some(files), bytes: Some(bytes), sent: Some(bytes), problem };
+    }
+    let worker = workers.iter().find(|worker| Some(worker.name.as_str()) == had);
+    let moving = worker.and_then(|worker| worker.moving.iter().find(|moving| moving.job == job));
+    let state = match (worker, moving) {
+        (Some(worker), Some(moving)) if worker.online => {
+            if moving.paused {
+                "paused"
+            } else {
+                "moving"
+            }
+        }
+        // They stayed with an earlier server.
+        (Some(worker), None) if worker.online => "lost",
+        (Some(_), _) => "away",
+        // After a restart of the server, nobody knows until the worker asks again.
+        (None, _) if had.is_some() => "away",
+        (None, _) => "lost",
+    };
+    // Without a size, nobody has looked at them yet.
+    let (bytes, sent) = moving.filter(|moving| moving.bytes > 0).map(|moving| (moving.bytes, moving.sent)).unzip();
+    ResultsLine { state, files: None, bytes, sent, problem: String::new() }
+}
+
+fn is_new(folder: &Path) -> Result<()> {
+    ensure!(folder.symlink_metadata().is_err(), "{} exists already. Name a new folder", folder.display());
+    Ok(())
+}
+
+/// Says on a terminal how much is left, if it takes long.
+struct Progress {
+    what: &'static str,
+    all: u64,
+    start: Instant,
+    told: Option<Instant>,
+}
+
+impl Progress {
+    fn new(what: &'static str, all: u64) -> Self {
+        Self { what, all, start: Instant::now(), told: None }
+    }
+
+    fn left(&mut self, left: u64) {
+        let due = self
+            .told
+            .map_or(self.start.elapsed() > Duration::from_secs(1), |told| told.elapsed() > Duration::from_millis(200));
+        if due && stderr().is_terminal() {
+            eprint!("\r\x1b[Kpodly: {} {} of {}", self.what, size(self.all - left), size(self.all));
+            self.told = Some(Instant::now());
+        }
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        if self.told.is_some() {
+            eprint!("\r\x1b[K");
+        }
     }
 }

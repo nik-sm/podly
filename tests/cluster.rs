@@ -305,7 +305,13 @@ fn a_job_survives_the_complete_loss_of_its_server() {
     lab.work("oak", 1, "");
     assert_eq!(wait("s2 hears of it", || lab.status("s2", "long")).state, "running");
     assert!(succeeded(&lab.end("s2", "long", 40)), "a running job goes on");
-    assert!(succeeded(&lab.end("s2", "early", 3)), "an old result is still there");
+    // The old server had the results of this one, so the worker has deleted its copy. Podly says so.
+    assert!(succeeded(&lab.status("s2", "early").unwrap()));
+    for command in ["collect", "logs"] {
+        let out = lab.ask("s2", &["cluster", command, &lab.id("early")]);
+        let text = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success() && text.contains("not on this server"), "{text}");
+    }
     let lost = lab.status("s2", "waiting").unwrap();
     assert!(lost.state == "lost" && lost.reason.contains("do not have it: oak"), "{lost:?}");
     assert_eq!(lab.seen("starts", "waiting"), 0);
@@ -580,6 +586,176 @@ fn wait_or_kill(process: &mut Child) -> bool {
     process.kill().unwrap();
     process.wait().unwrap();
     false
+}
+
+/// Files of a folder and their content.
+fn contents(folder: &Path) -> Vec<(String, String)> {
+    let mut files: Vec<_> = walkdir::WalkDir::new(folder)
+        .into_iter()
+        .map(|entry| entry.unwrap().into_path())
+        .filter(|path| path.is_file())
+        .map(|path| {
+            let name = path.strip_prefix(folder).unwrap().to_str().unwrap().to_owned();
+            (name, String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned())
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+impl Lab {
+    /// How many files a store of the server or a worker has.
+    fn stored(&self, machine: &str, part: &str) -> usize {
+        contents(&self.path(machine).join("cluster").join(part).join("files")).len()
+    }
+
+    fn jobs_left(&self, worker: &str) -> usize {
+        fs::read_dir(self.path(worker).join("cluster/worker/jobs")).unwrap().count()
+    }
+
+    fn collect(&self, machine: &str, id: &str, folder: &str) -> Output {
+        let folder = self.path(folder);
+        self.ask(machine, &["cluster", "collect", &self.id(id), folder.to_str().unwrap()])
+    }
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn files_travel_with_a_job_and_back() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.join("s1", "elm");
+    lab.work("oak", 1, "");
+    let project = lab.path("project");
+    fs::create_dir_all(project.join("src")).unwrap();
+    for (name, text) in
+        [("src/main", "first"), ("run.sh", "#!/bin/sh\ncat ../input/data/*"), ("junk", "x"), (".gitignore", "junk")]
+    {
+        fs::write(project.join(name), text).unwrap();
+    }
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    fs::set_permissions(project.join("run.sh"), mode).unwrap();
+    assert!(Command::new("git").args(["init", "-q"]).arg(&project).status().unwrap().success());
+    let data = lab.path("data");
+    fs::create_dir(&data).unwrap();
+    fs::write(data.join("a"), "one ").unwrap();
+    fs::write(data.join("b"), "two").unwrap();
+    let submit = |lab: &Lab, id: &str, script: &str| {
+        let (id, worktree) = (lab.id(id), project.to_str().unwrap());
+        let sources = ["--input", data.to_str().unwrap(), "--worktree", worktree];
+        lab.run("s1", &[&["cluster", "submit", "--id", &id, "--cmd", script], &sources[..]].concat());
+    };
+
+    submit(
+        &lab,
+        "first",
+        "cd worktree && ls -A >../output/names && ./run.sh >../output/data && mkdir -p ../output/deep/empty && cp src/main ../output/deep/ && echo changed >src/main; ln -s /etc/passwd ../output/link; chmod 500 ../output/deep",
+    );
+    // Waiting for the job is a part of getting its results.
+    let out = lab.collect("s1", "first", "got");
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8(out.stderr).unwrap().contains("link is a link to something outside"));
+    let expected = [("data", "one two"), ("deep/main", "first"), ("names", ".git\n.gitignore\nrun.sh\nsrc\n")];
+    let names =
+        |files: &[(&str, &str)]| files.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect::<Vec<_>>();
+    let mut got = contents(&lab.path("got"));
+    got[2].1 = got[2].1.replace(".gitignore", ".git\n.gitignore");
+    assert_eq!(got, names(&expected));
+    assert!(lab.path("got/deep/empty").is_dir());
+    assert!(!lab.collect("s1", "first", "got").status.success(), "nothing is overwritten");
+    wait("the worker deletes its copy", || (lab.jobs_left("oak") == 0).then_some(()));
+    // Any machine can get them, and only a part of them.
+    let part = lab.path("part");
+    lab.run("elm", &["cluster", "collect", &lab.id("first"), part.to_str().unwrap(), "--only", "deep/"]);
+    assert_eq!(contents(&part), names(&[("deep/main", "first")]));
+
+    // An edit travels alone. The job before it did not change what the next one gets.
+    let (server, worker) = (lab.stored("s1", "server"), lab.stored("oak", "worker"));
+    fs::write(project.join("src/main"), "SECON").unwrap();
+    submit(&lab, "second", "cp worktree/src/main output/");
+    fs::write(project.join("src/main"), "after").unwrap();
+    assert!(lab.collect("s1", "second", "again").status.success());
+    assert_eq!(contents(&lab.path("again")), names(&[("main", "SECON")]));
+    // The new file and two lists, and on the worker the file and one list.
+    assert_eq!((lab.stored("s1", "server"), lab.stored("oak", "worker")), (server + 3, worker + 2));
+
+    // A job that fails still gives back what it has.
+    submit(&lab, "failed", "echo log >output/log; exit 3");
+    assert_eq!(lab.collect("s1", "failed", "log").status.code(), Some(1));
+    assert_eq!(contents(&lab.path("log")), names(&[("log", "log\n")]));
+
+    // Cleaning up one job leaves the files of the others.
+    lab.run("s1", &["cluster", "cleanup", &lab.id("first"), &lab.id("failed")]);
+    wait("the files are deleted", || (lab.stored("s1", "server") < server).then_some(()));
+    let out = lab.collect("s1", "first", "gone");
+    assert!(String::from_utf8(out.stderr).unwrap().contains("are deleted"));
+    assert!(lab.collect("s1", "second", "still").status.success());
+}
+
+/// Every step after which a crash could lose files, or delete the only copy.
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn results_arrive_whatever_crashes() {
+    std::thread::scope(|scope| {
+        for (machine, crash) in
+            [("s1", "submitted"), ("oak", "prepared"), ("oak", "finished"), ("s1", "delivered"), ("oak", "confirmed")]
+        {
+            scope.spawn(move || {
+                let mut lab = Lab::new();
+                lab.serve("s1", if machine == "s1" { crash } else { "" });
+                lab.join("s1", "oak");
+                lab.work("oak", 1, if machine == "oak" { crash } else { "" });
+                let file = lab.path("file");
+                fs::write(&file, "content").unwrap();
+                let id = lab.id("job");
+                let script =
+                    "echo job >>/witness/starts; cat input/file input/file >output/twice; echo job >>/witness/ends";
+                let submit = ["cluster", "submit", "--id", &id, "--input", file.to_str().unwrap(), "--cmd", script];
+                let first = lab.ask("s1", &submit);
+                assert_eq!(first.status.success(), crash != "submitted", "{first:?}");
+                lab.crashed(machine);
+                if machine == "s1" {
+                    lab.serve("s1", "");
+                    lab.run("s1", &submit); // Nobody can tell whether it arrived.
+                } else {
+                    lab.work("oak", 1, "");
+                }
+                let out = lab.collect("s1", "job", "got");
+                assert!(out.status.success(), "{crash}: {out:?}");
+                assert_eq!(contents(&lab.path("got")), [("twice".to_owned(), "contentcontent".to_owned())], "{crash}");
+                assert_eq!((lab.seen("starts", "job"), lab.seen("ends", "job")), (1, 1), "{crash}");
+                wait("the worker deletes its copy", || (lab.jobs_left("oak") == 0).then_some(()));
+            });
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_job_without_its_files_never_starts() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    let file = lab.path("file");
+    fs::write(&file, "content").unwrap();
+    let submit = |lab: &Lab, id: &str| {
+        let script = format!("echo {id} >>/witness/starts; cat input/file >&2; echo {id} >>/witness/ends");
+        lab.run("s1", &["cluster", "submit", "--id", &lab.id(id), "--input", file.to_str().unwrap(), "--cmd", &script])
+    };
+    // The files of a job are not where they should be, as after a mistake of the user.
+    submit(&lab, "broken");
+    let store = lab.path("s1/cluster/server/files");
+    let hidden = lab.path("hidden");
+    fs::rename(&store, &hidden).unwrap();
+    lab.work("oak", 1, "");
+    let end = lab.end("s1", "broken", 0);
+    assert_eq!(end.state, "not started");
+    assert!(end.reason.contains("cannot prepare the files of the job"), "{end:?}");
+    assert!(!lab.collect("s1", "broken", "nothing").status.success());
+    fs::rename(&hidden, &store).unwrap();
+    submit(&lab, "fine");
+    wait("it succeeds", || lab.status("s1", "fine").filter(succeeded));
 }
 
 /// The one thing that nobody may do.

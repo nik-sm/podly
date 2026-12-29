@@ -22,7 +22,10 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::{End, Gone, Job, Outcome, Permit};
+use super::{
+    End, Gone, Job, Outcome, Permit,
+    files::{Content, Files, Tree, remove_all},
+};
 
 /// How much of its output a job can save, for each of the two streams.
 pub(super) const LONGEST_OUTPUT: usize = 64 << 20;
@@ -34,13 +37,18 @@ pub struct Spec {
     pub script: String,
     /// In seconds.
     pub timeout: u32,
+    /// The list of the files that the job needs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Content>,
 }
 
 /// The jobs of one worker on this machine.
+#[derive(Clone)]
 pub struct Containers {
     /// Has one folder for each job, with these entries.
     ///
-    /// - `files`: what the job sees as `/job`
+    /// - `files`: what the job sees as `/job`, with `input`, `worktree` and `output`
+    /// - `list`: the names and contents of what it left in `output`
     /// - `lock`: held while anything may start or run the container
     /// - `stdout`, `stderr`: the output of the job
     /// - `result`: how `podman run` ended
@@ -72,7 +80,7 @@ fn podman(args: &[&str]) -> Result<std::process::Output> {
 }
 
 impl Containers {
-    fn job(&self, id: &str) -> PathBuf {
+    pub fn job(&self, id: &str) -> PathBuf {
         self.folder.join(id)
     }
 
@@ -82,15 +90,17 @@ impl Containers {
 
     /// Write the files of a job. Do this before the worker accepts it, so that
     /// a full disk costs nothing.
-    pub fn prepare(&self, job: &Job) -> Result<Prepared> {
+    pub fn prepare(&self, job: &Job, input: Option<(&Files, &Tree)>) -> Result<Prepared> {
         let spec: Spec = serde_json::from_str(&job.spec).context("cannot understand the job")?;
         let folder = self.job(&job.id);
         // Left by a worker that ended before it accepted the job.
-        if folder.exists() {
-            fs::remove_dir_all(&folder)?;
-        }
+        remove_all(&folder)?;
         fs::create_dir_all(folder.join("files"))?;
+        if let Some((files, tree)) = input {
+            files.unpack(tree, &folder.join("files"))?;
+        }
         fs::write(folder.join("files/script"), &spec.script)?;
+        fs::create_dir(folder.join("files/output"))?;
         let mut lock = File::options().create_new(true).read(true).write(true).open(folder.join("lock"))?;
         lock.lock()?;
         write!(lock, "{}", uptime()?)?;
@@ -156,9 +166,9 @@ impl Containers {
     /// file expects. A new version of Podman or the kernel could change that.
     pub fn check(&self) -> Result<()> {
         let id = format!("check-{}", super::digest(super::secret()?.as_bytes()));
-        let spec = serde_json::to_string(&Spec { script: CHECK.into(), timeout: 60 })?;
+        let spec = serde_json::to_string(&Spec { script: CHECK.into(), timeout: 60, input: None })?;
         let job = Job { id: id.clone(), server: String::new(), spec, canceled: false, worker: None, end: None };
-        let mut helper = self.launch(Permit { job: id.clone() }, self.prepare(&job)?)?;
+        let mut helper = self.launch(Permit { job: id.clone() }, self.prepare(&job, None)?)?;
         let end = loop {
             thread::sleep(Duration::from_millis(20));
             if let Some(gone) = self.look(&id)? {

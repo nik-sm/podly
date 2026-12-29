@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use super::{End, Job, OLD_COPY, Store, check_id, digest, link::Key};
+use super::{End, Job, OLD_COPY, Store, check_id, container::Spec, digest, files::Content, link::Key};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -26,11 +26,27 @@ pub struct Member {
     pub role: Role,
 }
 
+/// The files that a job left in its folder `output`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Results {
+    pub job: String,
+    /// Names and contents of the files. `None` if somebody has deleted them.
+    pub list: Option<Content>,
+    pub files: u64,
+    pub bytes: u64,
+    /// What could not be sent.
+    pub problem: String,
+}
+
 /// A worker has one ID for each time it joined a server. They have one name.
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS server (key BLOB NOT NULL, forgot TEXT) STRICT;
 CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, role TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS former (id TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS results (
+    job TEXT PRIMARY KEY, list TEXT, files INTEGER NOT NULL, bytes INTEGER NOT NULL, problem TEXT NOT NULL
+) STRICT;
 CREATE TABLE IF NOT EXISTS invitations (secret TEXT PRIMARY KEY, until INTEGER NOT NULL) STRICT;
 ";
 /// Long enough to walk to the other machines.
@@ -170,6 +186,58 @@ impl Server {
         let mut job = known.unwrap_or_else(|| news.clone());
         job.learn(&news)?;
         self.store.put(&job)
+    }
+
+    /// Whether a member had a job, under any of its IDs.
+    pub fn had(&self, member: &Member, job: &str) -> Result<bool> {
+        let worker = self.store.get(job)?.and_then(|job| job.worker);
+        Ok(self.names()?.iter().any(|(id, name)| Some(id) == worker.as_ref() && *name == member.name))
+    }
+
+    /// Write down that the results of a job are here. The first list counts.
+    pub fn deliver(&mut self, results: &Results) -> Result<()> {
+        ensure!(self.is_over(&results.job)?, "job {} is not over", results.job);
+        let Results { job, list, files, bytes, problem } = results;
+        let list = list.as_ref().map(serde_json::to_string).transpose()?;
+        let row = params![job, list, i64::try_from(*files)?, i64::try_from(*bytes)?, problem];
+        self.store.0.execute("INSERT OR IGNORE INTO results VALUES (?, ?, ?, ?, ?)", row)?;
+        Ok(())
+    }
+
+    pub fn results(&self, job: &str) -> Result<Option<Results>> {
+        let mut query = self.store.0.prepare_cached("SELECT list, files, bytes, problem FROM results WHERE job = ?")?;
+        let row = query
+            .query_row([job], |row| {
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get(3)?))
+            })
+            .optional()?;
+        let Some((list, files, bytes, problem)) = row else { return Ok(None) };
+        let list = list.map(|list| serde_json::from_str(&list)).transpose()?;
+        let (files, bytes) = (files.try_into()?, bytes.try_into()?);
+        Ok(Some(Results { job: job.into(), list, files, bytes, problem }))
+    }
+
+    /// Nobody needs the files of a job any more. Its record stays.
+    pub fn clean(&mut self, job: &str) -> Result<()> {
+        ensure!(self.is_over(job)?, "job {job} is not over. Cancel it first");
+        let sql = "INSERT INTO results VALUES (?, NULL, 0, 0, '') ON CONFLICT (job) DO UPDATE SET list = NULL";
+        self.store.0.execute(sql, [job])?;
+        Ok(())
+    }
+
+    fn is_over(&self, job: &str) -> Result<bool> {
+        Ok(self.store.get(job)?.with_context(|| format!("there is no job {job}"))?.end.is_some())
+    }
+
+    /// The lists of all files that one job needs or has made, unless they are deleted.
+    pub fn lists(&self, job: &Job) -> Result<Vec<Content>> {
+        let results = self.results(&job.id)?;
+        if results.as_ref().is_some_and(|results| results.list.is_none()) {
+            return Ok(Vec::new());
+        }
+        // An earlier server may have forgotten the command of a job that is over.
+        let input = serde_json::from_str::<Spec>(&job.spec).ok().and_then(|spec| spec.input);
+        Ok(input.into_iter().chain(results.and_then(|results| results.list)).collect())
     }
 
     /// Let machines join for a while. Returns the secret that they need.

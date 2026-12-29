@@ -1,6 +1,6 @@
 //! The server process, and everything that somebody can ask it.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     net::{IpAddr, TcpListener, TcpStream},
@@ -11,16 +11,18 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Job, Member, Role, Server,
-    container::{LONGEST_OUTPUT, Stream},
+    Job, Member, Membership, Results, Role, Server,
+    container::{LONGEST_OUTPUT, Spec, Stream},
     digest,
-    link::{Caller, Key},
+    files::{Content, Files, Part, almost_full},
+    link::{Caller, Key, ask},
     step,
 };
+use crate::output::bytes;
 
 /// How many connections of unknown machines one address may have.
 const STRANGERS: usize = 64;
@@ -45,6 +47,18 @@ pub enum Request {
         stream: Stream,
         from: u64,
     },
+    /// How much of these files the server has.
+    Have(Vec<Content>),
+    /// Parts of files, which follow.
+    Put(Vec<Part>),
+    /// Ask for parts of files.
+    Get(Vec<Part>),
+    /// A worker says that the server has all results of a job now.
+    Deliver {
+        job: String,
+        list: Content,
+        problem: String,
+    },
     Submit {
         server: String,
         job: String,
@@ -56,6 +70,14 @@ pub enum Request {
     /// Jobs that changed after `seen`.
     List {
         seen: i64,
+    },
+    /// Only this job.
+    Look {
+        job: String,
+    },
+    /// Delete the inputs and results of a job that is over.
+    Clean {
+        job: String,
     },
     /// Output of a job from this byte on.
     Read {
@@ -81,6 +103,19 @@ pub struct Sync {
     pub slots: usize,
     /// How much of the list the worker has copied.
     pub seen: i64,
+    /// Results that are on their way.
+    pub moving: Vec<Moving>,
+}
+
+/// Results that a worker is sending.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Moving {
+    pub job: String,
+    pub bytes: u64,
+    pub sent: u64,
+    /// The disk of the server is almost full, so they wait.
+    pub paused: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -103,10 +138,17 @@ pub enum Reply {
     Saved(u64),
     List {
         jobs: Vec<Job>,
+        results: Vec<Results>,
         seen: i64,
         workers: Vec<Worker>,
         names: Vec<(String, String)>,
     },
+    /// How much of each file the server has.
+    Have(Vec<u64>),
+    /// The server needs files that it does not have yet.
+    Missing,
+    /// The disk of the server is almost full.
+    Full,
     /// The bytes follow.
     Output,
 }
@@ -117,6 +159,49 @@ pub struct Worker {
     pub name: String,
     pub online: bool,
     pub open: Vec<String>,
+    pub moving: Vec<Moving>,
+}
+
+impl Moving {
+    /// Nobody has looked at these results yet.
+    pub fn unknown(job: &str) -> Self {
+        Self { job: job.into(), bytes: 0, sent: 0, paused: false }
+    }
+}
+
+/// The server does not answer. This can pass.
+#[derive(Debug)]
+pub struct Away(String);
+
+impl std::fmt::Display for Away {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Away {}
+
+/// Ask a server. If it refuses, this is an error.
+pub fn call(server: &mut Membership, request: &Request, bytes: &[u8]) -> Result<(Reply, Vec<u8>)> {
+    match ask(server, request, bytes).map_err(|error| Away(format!("{error:#}")))? {
+        (Reply::Refused(why), _) => bail!("{why}"),
+        answer => Ok(answer),
+    }
+}
+
+/// `Have`, as a function.
+pub fn have(server: &mut Membership, files: Vec<Content>) -> Result<Vec<u64>> {
+    match call(server, &Request::Have(files), &[])?.0 {
+        Reply::Have(sizes) => Ok(sizes),
+        _ => bail!("unexpected answer"),
+    }
+}
+
+/// What a worker said when it last asked.
+struct Seen {
+    last: Instant,
+    open: Vec<String>,
+    moving: Vec<Moving>,
 }
 
 struct Service {
@@ -124,8 +209,10 @@ struct Service {
     key: Key,
     addresses: String,
     outputs: PathBuf,
-    /// When each worker last asked, and its open jobs.
-    workers: Mutex<HashMap<String, (Instant, Vec<String>)>>,
+    files: Files,
+    /// Whoever refers to files makes sure that nobody deletes them meanwhile.
+    using: RwLock<()>,
+    workers: Mutex<HashMap<String, Seen>>,
     strangers: Mutex<HashMap<IpAddr, usize>>,
 }
 
@@ -151,8 +238,11 @@ impl Drop for Slot<'_> {
 pub fn serve(folder: &Path, server: Server, key: Key, listener: &TcpListener, addresses: String) -> Result<()> {
     let outputs = folder.join("outputs");
     fs::create_dir_all(&outputs)?;
+    let files = Files::open(&folder.join("files"), true)?;
     let (server, workers, strangers) = (Mutex::new(server), Mutex::default(), Mutex::default());
-    let service = Arc::new(Service { server, key, addresses, outputs, workers, strangers });
+    let using = RwLock::default();
+    let service = Arc::new(Service { server, key, addresses, outputs, files, using, workers, strangers });
+    service.clone().sweep(HashSet::new());
     for stream in listener.incoming() {
         let service = service.clone();
         let handle = move |stream| {
@@ -171,7 +261,7 @@ pub fn serve(folder: &Path, server: Server, key: Key, listener: &TcpListener, ad
 }
 
 impl Service {
-    fn handle(&self, stream: TcpStream) -> Result<()> {
+    fn handle(self: &Arc<Self>, stream: TcpStream) -> Result<()> {
         let address = stream.peer_addr()?.ip();
         let Some(slot) = self.slot(address) else { return Ok(()) };
         let mut caller = Caller::accept(stream, &self.key).with_context(|| format!("{address}"))?;
@@ -180,7 +270,7 @@ impl Service {
         let _slot = member.is_none().then_some(slot);
         let (request, bytes) = caller.request(member.is_some())?;
         let (reply, bytes) = match member {
-            Some(member) => self.answer(&member, request, &bytes),
+            Some(member) => self.clone().answer(&member, request, &bytes),
             None => self.join(&caller.token, request).map(|()| (Reply::Done, Vec::new())),
         }
         .unwrap_or_else(|error| (Reply::Refused(format!("{error:#}")), Vec::new()));
@@ -206,13 +296,16 @@ impl Service {
         Ok(())
     }
 
-    fn answer(&self, member: &Member, request: Request, bytes: &[u8]) -> Result<(Reply, Vec<u8>)> {
+    fn answer(self: Arc<Self>, member: &Member, request: Request, bytes: &[u8]) -> Result<(Reply, Vec<u8>)> {
         let allowed = match request {
-            Request::Join { .. } | Request::List { .. } | Request::Read { .. } => true,
-            Request::Sync(_) | Request::Save { .. } => member.role == Role::Machine,
-            Request::Submit { .. } | Request::Cancel { .. } | Request::Invite | Request::Remove { .. } => {
-                member.role == Role::Admin
-            }
+            Request::Join { .. } | Request::List { .. } | Request::Look { .. } | Request::Read { .. } => true,
+            Request::Have(_) | Request::Put(_) | Request::Get(_) => true,
+            Request::Sync(_) | Request::Save { .. } | Request::Deliver { .. } => member.role == Role::Machine,
+            Request::Submit { .. }
+            | Request::Cancel { .. }
+            | Request::Clean { .. }
+            | Request::Invite
+            | Request::Remove { .. } => member.role == Role::Admin,
         };
         ensure!(allowed, "only the machine of the server can do this. Other machines can look at jobs and run them");
         let reply = match request {
@@ -220,9 +313,39 @@ impl Service {
             Request::Join { .. } => Reply::Done,
             Request::Sync(sync) => self.sync(member, sync)?,
             Request::Save { job, stream, from } => Reply::Saved(self.save(member, &job, stream, from, bytes)?),
+            Request::Have(files) => {
+                Reply::Have(files.iter().map(|content| self.files.have(content)).collect::<Result<_>>()?)
+            }
+            Request::Put(parts) => {
+                if almost_full(&self.outputs)? {
+                    Reply::Full
+                } else {
+                    Reply::Have(self.files.put(&parts, bytes)?)
+                }
+            }
+            Request::Get(parts) => return Ok((Reply::Output, self.files.get(&parts)?)),
+            Request::Deliver { job, list, problem } => self.deliver(member, job, list, problem)?,
             Request::Submit { server, job, spec } => {
+                let _using = self.using.read();
+                let Spec { input, .. } = serde_json::from_str(&spec).context("cannot understand the job")?;
+                if let Some(input) = input
+                    && self.files.complete(&input)?.is_none()
+                {
+                    return Ok((Reply::Missing, Vec::new()));
+                }
                 self.server.lock().submit(&server, &job, &spec)?;
                 step("submitted");
+                Reply::Done
+            }
+            Request::Clean { job } => {
+                let old = {
+                    let mut server = self.server.lock();
+                    let known = server.store().get(&job)?.with_context(|| format!("there is no job {job}"))?;
+                    let lists = server.lists(&known)?;
+                    server.clean(&job)?;
+                    lists
+                };
+                self.sweep(old.into_iter().collect());
                 Reply::Done
             }
             Request::Cancel { job } => {
@@ -232,7 +355,14 @@ impl Service {
                 );
                 Reply::Done
             }
-            Request::List { seen } => self.list(seen)?,
+            Request::List { seen } => {
+                let (jobs, seen) = self.server.lock().store().changes(seen)?;
+                self.list(jobs, seen)?
+            }
+            Request::Look { job } => {
+                let found = self.server.lock().store().get(&job)?;
+                self.list(vec![found.with_context(|| format!("there is no job {job}"))?], 0)?
+            }
             Request::Read { job, stream, from } => return Ok((Reply::Output, self.read(&job, stream, from)?)),
             Request::Invite => {
                 Reply::Invitation { secret: self.server.lock().invite()?, addresses: self.addresses.clone() }
@@ -266,7 +396,9 @@ impl Service {
                 busy += 1;
             }
         }
-        self.workers.lock().insert(member.name.clone(), (Instant::now(), sync.open));
+        self.workers
+            .lock()
+            .insert(member.name.clone(), Seen { last: Instant::now(), open: sync.open, moving: sync.moving });
         let (list, seen) = server.store().changes(sync.seen)?;
         Ok(Reply::Work { jobs: server.granted(&ids)?, list, seen })
     }
@@ -282,10 +414,7 @@ impl Service {
     fn save(&self, member: &Member, job: &str, stream: Stream, from: u64, bytes: &[u8]) -> Result<u64> {
         let path = self.output(job, stream)?;
         let server = self.server.lock();
-        let worker = server.store().get(job)?.and_then(|job| job.worker);
-        let names = server.names()?;
-        let own = names.iter().any(|(id, name)| Some(id) == worker.as_ref() && *name == member.name);
-        ensure!(own, "job {job} belongs to another worker");
+        ensure!(server.had(member, job)?, "job {job} belongs to another worker");
         let mut file = File::options().create(true).append(true).open(path)?;
         let have = file.metadata()?.len();
         if from != have {
@@ -305,53 +434,109 @@ impl Service {
         Ok(bytes)
     }
 
-    fn list(&self, seen: i64) -> Result<Reply> {
+    /// The worker deletes its copy after this. So everything must be here.
+    fn deliver(&self, member: &Member, job: String, list: Content, problem: String) -> Result<Reply> {
+        let _using = self.using.read();
+        ensure!(self.server.lock().had(member, &job)?, "job {job} belongs to another worker");
+        let Some(tree) = self.files.complete(&list)? else { return Ok(Reply::Missing) };
+        let (files, bytes) = (tree.files().count() as u64, tree.bytes());
+        self.server.lock().deliver(&Results { job, list: Some(list), files, bytes, problem })?;
+        step("delivered");
+        Ok(Reply::Done)
+    }
+
+    /// Delete files that no job needs any more, in the background. Those from
+    /// these lists go at once. Others could belong to a job that is just being
+    /// submitted, so they stay for a day.
+    fn sweep(self: Arc<Self>, old: HashSet<Content>) {
+        thread::spawn(move || {
+            let _using = self.using.write();
+            if let Err(error) = self.sweep_now(&old) {
+                eprintln!("podly server: cannot delete old files: {error:#}");
+            }
+        });
+    }
+
+    fn sweep_now(&self, old: &HashSet<Content>) -> Result<()> {
+        // If any list is unreadable, delete nothing.
+        let hashes = |lists: &HashSet<Content>| -> Result<HashSet<String>> {
+            let mut hashes = HashSet::new();
+            for list in lists {
+                hashes.extend(self.files.tree(list)?.contents().into_iter().map(|content| content.hash.clone()));
+                hashes.insert(list.hash.clone());
+            }
+            Ok(hashes)
+        };
+        let mut needed = HashSet::new();
+        {
+            let server = self.server.lock();
+            for job in server.store().jobs()? {
+                needed.extend(server.lists(&job)?);
+            }
+        }
+        let needed = hashes(&needed)?;
+        let freed = self.files.sweep(&needed, &hashes(old)?)?;
+        if freed > 0 {
+            println!("deleted {}", bytes(freed));
+        }
+        Ok(())
+    }
+
+    fn list(&self, jobs: Vec<Job>, seen: i64) -> Result<Reply> {
         let server = self.server.lock();
-        let (jobs, seen) = server.store().changes(seen)?;
         let mut workers: Vec<_> = self
             .workers
             .lock()
             .iter()
-            .map(|(name, (last, open))| Worker {
+            .map(|(name, Seen { last, open, moving })| Worker {
                 name: name.clone(),
                 online: last.elapsed() < ONLINE,
                 open: open.clone(),
+                moving: moving.clone(),
             })
             .collect();
         workers.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Reply::List { jobs, seen, workers, names: server.names()? })
+        let mut results = Vec::new();
+        for job in &jobs {
+            results.extend(server.results(&job.id)?);
+        }
+        Ok(Reply::List { jobs, results, seen, workers, names: server.names()? })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::{End, Store};
+    use crate::cluster::{
+        End, Store,
+        files::{Capture, Upload},
+    };
 
-    fn service(folder: &Path) -> Service {
+    fn service(folder: &Path) -> Arc<Service> {
         let (server, key) = Server::open(&folder.join("server.db")).unwrap();
         let (addresses, outputs) = ("here:1".into(), folder.into());
         let (server, workers, strangers) = (Mutex::new(server), Mutex::default(), Mutex::default());
-        Service { server, key, addresses, outputs, workers, strangers }
+        let (files, using) = (Files::open(&folder.join("files"), true).unwrap(), RwLock::default());
+        Arc::new(Service { server, key, addresses, outputs, files, using, workers, strangers })
     }
 
-    fn member(service: &Service, token: &str, role: Role) -> Member {
+    fn member(service: &Arc<Service>, token: &str, role: Role) -> Member {
         service.server.lock().add(&digest(token.as_bytes()), token, role).unwrap()
     }
 
-    fn submit(service: &Service, job: &str) {
+    fn submit(service: &Arc<Service>, job: &str) {
         let mut server = service.server.lock();
         let id = server.id().to_owned();
         server.submit(&id, job, "").unwrap();
     }
 
     fn sync(slots: usize) -> Sync {
-        Sync { former: vec![], news: vec![], open: vec![], slots, seen: 0 }
+        Sync { former: vec![], news: vec![], open: vec![], slots, seen: 0, moving: vec![] }
     }
 
     /// Jobs that a worker gets when it asks, and changes of the list.
-    fn work(service: &Service, worker: &Member, sync: Sync) -> (Vec<Job>, Vec<Job>) {
-        match service.answer(worker, Request::Sync(sync), &[]).unwrap().0 {
+    fn work(service: &Arc<Service>, worker: &Member, sync: Sync) -> (Vec<Job>, Vec<Job>) {
+        match service.clone().answer(worker, Request::Sync(sync), &[]).unwrap().0 {
             Reply::Work { jobs, list, .. } => (jobs, list),
             reply => panic!("{reply:?}"),
         }
@@ -368,7 +553,8 @@ mod tests {
         submit(&service, "job");
         let text = String::new;
         // The first number says who may send it: 1 any machine, 2 the server's own user.
-        let requests: [(u8, &dyn Fn() -> Request); 9] = [
+        let none = || Content { hash: "0".repeat(64), size: 1 };
+        let requests: [(u8, &dyn Fn() -> Request); 15] = [
             (1, &|| Request::Sync(sync(0))),
             (1, &|| Request::Save { job: "job".into(), stream: Stream::Stdout, from: 0 }),
             (2, &|| Request::Submit { server: text(), job: text(), spec: text() }),
@@ -378,11 +564,17 @@ mod tests {
             (2, &|| Request::Invite),
             (2, &|| Request::Remove { name: text() }),
             (3, &|| Request::Join { secret: text(), name: text() }),
+            (3, &|| Request::Look { job: "job".into() }),
+            (3, &|| Request::Have(vec![])),
+            (3, &|| Request::Put(vec![])),
+            (3, &|| Request::Get(vec![])),
+            (1, &|| Request::Deliver { job: "job".into(), list: none(), problem: text() }),
+            (2, &|| Request::Clean { job: "job".into() }),
         ];
         for (bit, role) in [(1, Role::Machine), (2, Role::Admin)] {
             let member = member(&service, &format!("{role:?}"), role);
             for (allowed, request) in &requests {
-                let result = service.answer(&member, request(), &[]);
+                let result = service.clone().answer(&member, request(), &[]);
                 let refused = result.is_err_and(|error| error.to_string().contains("only the machine of the server"));
                 assert_eq!(refused, allowed & bit == 0, "{role:?} {:?}", request());
             }
@@ -441,11 +633,99 @@ mod tests {
         let service = service(dir.path());
         for (name, ago) in [("elm", 9), ("oak", 11)] {
             let last = Instant::now().checked_sub(Duration::from_secs(ago)).unwrap();
-            service.workers.lock().insert(name.into(), (last, vec![]));
+            service.workers.lock().insert(name.into(), Seen { last, open: vec![], moving: vec![] });
         }
-        let Reply::List { workers, .. } = service.list(0).unwrap() else { panic!("not a list") };
+        let Reply::List { workers, .. } = service.list(vec![], 0).unwrap() else { panic!("not a list") };
         let online: Vec<_> = workers.iter().map(|worker| (worker.name.as_str(), worker.online)).collect();
         assert_eq!(online, [("elm", true), ("oak", false)]);
+    }
+
+    /// Store some files and their list, as a client or a worker does.
+    fn store(service: &Arc<Service>, files: &[(&str, &str)]) -> Content {
+        let dir = tempfile::tempdir().unwrap();
+        let mut capture = Capture::default();
+        for (name, text) in files {
+            let path = dir.path().join(name);
+            fs::write(&path, text).unwrap();
+            capture.add(vec![((*name).into(), path)]).unwrap();
+        }
+        let list = capture.save(&dir.path().join("list")).unwrap();
+        let mut upload = Upload::new(capture);
+        while !upload.is_done() {
+            upload.step(|parts, bytes| service.files.put(&parts, bytes)).unwrap();
+        }
+        list
+    }
+
+    fn spec(input: Option<Content>) -> String {
+        serde_json::to_string(&Spec { script: String::new(), timeout: 1, input }).unwrap()
+    }
+
+    #[test]
+    fn files_stay_as_long_as_a_job_needs_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service(dir.path());
+        let (oak, elm) = (member(&service, "oak", Role::Machine), member(&service, "elm", Role::Machine));
+        let admin = member(&service, "local", Role::Admin);
+        let id = service.server.lock().id().to_owned();
+        let ask = |who: &Member, request| service.clone().answer(who, request, &[]).map(|(reply, _)| reply);
+        let submit = |job: &str, input: Option<Content>| {
+            ask(&admin, Request::Submit { server: id.clone(), job: job.into(), spec: spec(input) }).unwrap()
+        };
+        // A job is only accepted with all its files.
+        let nothing = Content { hash: "0".repeat(64), size: 1 };
+        assert!(matches!(submit("a", Some(nothing.clone())), Reply::Missing));
+        assert!(service.server.lock().store().get("a").unwrap().is_none());
+        assert!(ask(&admin, Request::Submit { server: id.clone(), job: "a".into(), spec: "?".into() }).is_err());
+        let (first, second) =
+            (store(&service, &[("x", "shared"), ("y", "first")]), store(&service, &[("x", "shared")]));
+        assert!(matches!(submit("a", Some(first.clone())), Reply::Done));
+        assert!(matches!(submit("b", Some(second.clone())), Reply::Done));
+
+        // Results count when everything is here, and only from the worker that had the job.
+        let deliver = |who: &Member, list: &Content, problem: &str| {
+            ask(who, Request::Deliver { job: "a".into(), list: list.clone(), problem: problem.into() })
+        };
+        let (jobs, _) = work(&service, &oak, sync(1));
+        let made = store(&service, &[("result", "made")]);
+        assert!(deliver(&oak, &made, "").unwrap_err().to_string().contains("not over"));
+        let over = Job { end: Some(End::failed("")), ..jobs[0].clone() };
+        work(&service, &oak, Sync { news: vec![over], ..sync(0) });
+        assert!(deliver(&elm, &made, "").unwrap_err().to_string().contains("another worker"));
+        assert!(matches!(deliver(&oak, &nothing, "").unwrap(), Reply::Missing));
+        assert!(matches!(deliver(&oak, &made, "note").unwrap(), Reply::Done));
+        assert!(matches!(deliver(&oak, &second, "").unwrap(), Reply::Done), "the first answer may have been lost");
+        let results = |job: &str| service.server.lock().results(job).unwrap();
+        let expected =
+            Results { job: "a".into(), list: Some(made.clone()), files: 1, bytes: 4, problem: "note".into() };
+        assert_eq!(results("a"), Some(expected.clone()));
+        let Reply::List { results: shown, .. } = ask(&elm, Request::Look { job: "a".into() }).unwrap() else {
+            panic!()
+        };
+        assert_eq!(shown, [expected]);
+
+        // Nobody deletes the files of an open job, or files that another job needs.
+        let is_there = |list: &Content| service.files.complete(list).unwrap().is_some();
+        let sweep =
+            |lists: &[&Content]| service.sweep_now(&lists.iter().map(|list| (*list).clone()).collect()).unwrap();
+        assert!(ask(&admin, Request::Clean { job: "b".into() }).unwrap_err().to_string().contains("not over"));
+        sweep(&[&first, &second, &made]);
+        assert!(is_there(&first) && is_there(&second) && is_there(&made));
+        assert!(matches!(ask(&admin, Request::Clean { job: "a".into() }).unwrap(), Reply::Done));
+        let start = Instant::now();
+        while service.using.try_write().is_none() || service.files.have(&made).unwrap() > 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "the files are still there");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!is_there(&first) && !is_there(&made) && is_there(&second));
+        assert_eq!(results("a").unwrap().list, None);
+        assert!(matches!(deliver(&oak, &second, "").unwrap(), Reply::Done), "a late worker changes nothing");
+        assert_eq!(results("a").unwrap().list, None);
+        assert!(service.server.lock().store().get("a").unwrap().is_some(), "the record stays");
+        // A list that cannot be read could name anything, so nothing is deleted.
+        let orphan = store(&service, &[("z", "orphan")]);
+        fs::remove_dir_all(dir.path().join("files").join(second.hash.split_at(2).0)).unwrap();
+        assert!(service.sweep_now(&HashSet::from([orphan.clone()])).is_err() && is_there(&orphan));
     }
 
     #[test]

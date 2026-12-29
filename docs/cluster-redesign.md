@@ -10,7 +10,7 @@ This replaces the unreleased 0.4.0 cluster. The old design is on the local branc
 
 One small server inside the `podly` binary schedules jobs, serves immutable files and keeps its job list in a local SQLite database. Each worker connects to it and runs each job in its own rootless Podman container. The server can be on the development machine, a worker or a third machine. Only the server needs a listening LAN port.
 
-- **A worker owns a job once it has accepted it.** It finishes the job and keeps the result, with or without the server.
+- **A worker owns a job once it has accepted it.** The worker finishes the job with or without the server, and keeps the results until the server has them.
 - **A job starts at most once.** Podly never retries a job by itself.
 - **There is no backup to set up.** Every worker keeps a copy of the job list. If the server is gone for good, set up a new one and let the workers join it.
 - **Machines need no shared folder.** Programs, code and small results travel through Podly with the job. A cluster can have a shared volume for large files.
@@ -101,7 +101,7 @@ Keep `--dry-run`, worker discovery, explicit resource and image constraints, que
 | A worker crashes | Nothing, it starts again | Its jobs keep running, and it finds them again |
 | A worker's machine reboots | Nothing | The jobs that ran there have failed |
 | A worker is gone for good | Remove it with one command | Its open jobs are listed as lost |
-| The server's machine or disk is gone | `podly cluster init` on another machine, then `podly cluster join` on each worker | Running jobs continue, results are still on the workers, and waiting jobs are listed as lost |
+| The server's machine or disk is gone | `podly cluster init` on another machine, then `podly cluster join` on each worker | Running jobs continue, waiting jobs are listed as lost, and results that were already copied to the old server are gone |
 
 ### Lost jobs
 
@@ -223,7 +223,13 @@ Keep these experiments out of the base protocol. Compare actual programs, tests 
 
 **Scheduling.** Placement and dependencies are pure rules without clocks or I/O. Enforce CPU, RAM, GPU, scratch, tags, exclusivity and drain, also for running jobs of an old server. Keep the check for loops and the rule that a job and its replacements succeed at most once. A cancellation after the grant is a wish. Report what really happened.
 
-**Files.** Write to a temporary file, verify it, sync, rename and sync the folder. Only then may a record refer to it. Keep inputs of open jobs and outputs that other jobs need. Workers keep results until somebody deletes them. Show where copies exist. Reserve space for the journal, refuse new jobs before the disk is full, and never discard the only copy of a result.
+**Files.** The server and each worker store files under the SHA-256 of their content, in [`files.rs`](../src/cluster/files.rs). A list names the files of a folder, and is stored like a file.
+
+- **Submission.** The server accepts a job only if the server has all files of the job, written to disk and verified.
+- **Before the start.** The worker gets missing files in the background, verifies each file while copying it into the job's folder, and only then writes the job into its journal.
+- **Results.** When a job has ended, the worker sends the contents of `output/`, the smallest results first. The worker deletes the job's folder after the server has confirmed that all files are on its disk.
+- **Size.** Results have no size limit. The server stops accepting files when less than 5% of its disk is free, or less than 20 GB on a large disk. Results then wait on the worker, and `status` says so. A worker with an almost full disk takes no new jobs.
+- **Deletion.** `podly cluster cleanup ID` deletes the inputs and results of a finished job, except files that another job needs. The server never deletes the files of a job by itself.
 
 ## Confidence plan
 
@@ -277,7 +283,7 @@ Remove stale examples, packaging, CI and instructions together with each retired
 3. **Replace the old cluster.** The standalone sandbox works at every step.
    1. Remove the old components, and give the new commands their final names. *Done.*
    2. Refuse folders on network file systems. Remember which address of the server works. *Done.*
-   3. Files that travel with a job: `--input`, `--worktree`, `output/` and `--collect`.
+   3. Files that travel with a job: `--input`, `--worktree`, `output/`, `collect` and `cleanup`. *Done.*
    4. The shared volume.
    5. CPU, memory and GPU limits, placement and dependencies. Port the rules and their exhaustive test from the archive.
    6. Access for agents in sandboxes through the proxy.

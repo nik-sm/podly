@@ -313,7 +313,7 @@ pub fn dispatch(cli: Cli, runner: Arc<dyn Podman>, env: &dyn HostEnv, cwd: &Path
         #[cfg(target_os = "linux")]
         Some(TopCommand::Worker { cmd }) => crate::cluster::cli::worker(cmd, &paths()?.state_dir)?,
         #[cfg(target_os = "linux")]
-        Some(TopCommand::Cluster { cmd }) => crate::cluster::cli::cluster(cmd, &paths()?.state_dir, env)?,
+        Some(TopCommand::Cluster { cmd }) => return crate::cluster::cli::cluster(cmd, &paths()?.state_dir, env),
     }
     Ok(0)
 }

@@ -6,8 +6,11 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::Child,
-    sync::atomic::{AtomicBool, Ordering},
-    thread,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -15,11 +18,13 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use super::{
     Job, Journal, Membership, Store,
-    container::{Containers, Stream},
+    container::{Containers, Prepared, Stream},
+    files::{Files, almost_full, remove_all},
     link::ask,
-    serve::{Reply, Request, Sync},
+    serve::{Moving, Reply, Request, Sync},
     step,
     store::shorten,
+    transfer::{Delivery, stage},
 };
 
 const TICK: Duration = Duration::from_millis(100);
@@ -27,6 +32,9 @@ const SYNC: Duration = Duration::from_millis(500);
 const PAUSE: Duration = Duration::from_secs(2);
 const PODMAN: &str = "Podman";
 const SERVER: &str = "the server";
+const RESULTS: &str = "results";
+const DISK: &str = "the disk";
+const LOOK_AT_DISK: Duration = Duration::from_secs(10);
 /// How much output one request contains.
 const PIECE: u64 = 1 << 20;
 
@@ -35,7 +43,14 @@ pub struct Worker {
     /// The list of jobs that the servers told this worker about.
     copies: Store,
     containers: Containers,
+    /// Copies of files that jobs need, for the next job that needs them.
+    files: Arc<Files>,
+    /// Jobs that are not started yet, because their files are still on the way.
+    preparing: HashMap<String, Preparing>,
+    delivery: Delivery,
     slots: usize,
+    /// Whether the disk was almost full, and when somebody looked.
+    full: Option<(Instant, bool)>,
     server: Membership,
     former: Vec<String>,
     /// Records that the server has not confirmed yet, and whether they are from the journal.
@@ -46,11 +61,18 @@ pub struct Worker {
     /// Helpers, and calls of Podman that end a job.
     helpers: Vec<Child>,
     stopping: HashMap<String, Child>,
-    /// Outputs that the server may not have completely, and how much it has.
-    outputs: VecDeque<(String, Stream)>,
+    /// Jobs that are over, but the server may not have all of their output.
+    outputs: VecDeque<String>,
+    /// How much of each output the server has.
     sent: HashMap<(String, Stream), u64>,
     /// What keeps this worker from its work, so that it says so only once.
     problems: HashMap<&'static str, String>,
+}
+
+struct Preparing {
+    job: Job,
+    canceled: Arc<AtomicBool>,
+    thread: JoinHandle<Result<Prepared>>,
 }
 
 fn is_running(child: &mut Child) -> bool {
@@ -69,16 +91,30 @@ impl Worker {
         let mut news: VecDeque<_> = copies.jobs()?.into_iter().map(|job| (false, job.id)).collect();
         let own = journal.store().jobs()?;
         news.extend(own.iter().map(|job| (true, job.id.clone())));
-        let outputs = own.into_iter().flat_map(|job| both(&job.id)).collect();
         fs::create_dir_all(folder.join("jobs"))?;
         let containers = Containers { folder: folder.join("jobs"), image, podly };
+        // A folder without a journal entry is from a job that never started here.
+        for entry in fs::read_dir(&containers.folder)? {
+            let path = entry?.path();
+            if !own.iter().any(|job| containers.job(&job.id) == path) {
+                remove_all(&path)?;
+            }
+        }
+        let over = own.into_iter().filter(|job| job.end.is_some() && containers.job(&job.id).exists());
+        let outputs = over.map(|job| job.id).collect();
+        let files = Arc::new(Files::open(&folder.join("files"), false)?);
+        let delivery = Delivery::start(containers.clone(), server.clone());
         let (seen, canceled, helpers, stopping) = (0, HashSet::new(), Vec::new(), HashMap::new());
         let (sent, problems) = (HashMap::new(), HashMap::new());
         Ok(Self {
             journal,
             copies,
             containers,
+            files,
+            preparing: HashMap::new(),
+            delivery,
             slots,
+            full: None,
             server,
             former,
             news,
@@ -104,6 +140,9 @@ impl Worker {
                 self.note(PODMAN, result);
                 looked = Some(Instant::now());
             }
+            self.start_prepared()?;
+            let trouble = self.delivery.trouble();
+            self.note(RESULTS, trouble);
             let troubled = self.problems.contains_key(SERVER);
             if due(synced, if troubled { PAUSE } else { SYNC }) || (!troubled && !self.news.is_empty()) {
                 let result = self.sync().and_then(|()| self.send_outputs());
@@ -141,7 +180,7 @@ impl Worker {
                     self.journal.finish(gone)?;
                     step("finished");
                     self.news.push_back((true, job.id.clone()));
-                    self.outputs.extend(both(&job.id));
+                    self.outputs.push_back(job.id.clone());
                 }
                 Ok(None) if !self.stopping.contains_key(&job.id) => {
                     let why = if self.canceled.contains(&job.id) {
@@ -177,7 +216,11 @@ impl Worker {
         shorten(&mut news);
         let count = news.len();
         let open = self.journal.store().open_jobs()?.into_iter().map(|job| job.id).collect();
-        let sync = Sync { former: self.former.clone(), news, open, slots: self.slots, seen: self.seen };
+        let slots = if self.is_full()? { 0 } else { self.slots };
+        let mut moving = self.delivery.moving();
+        moving.extend(self.outputs.iter().map(|job| Moving::unknown(job)));
+        let former = self.former.clone();
+        let sync = Sync { former, news, open, slots, seen: self.seen, moving };
         let Reply::Work { jobs, list, seen } = self.ask(&Request::Sync(sync), &[])? else { bail!("unexpected answer") };
         self.news.drain(..count);
         self.copies.copy(&list)?;
@@ -193,20 +236,56 @@ impl Worker {
             }
             return Ok(());
         }
-        let prepared = if job.canceled { Err(anyhow!("canceled")) } else { self.containers.prepare(job) };
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(why) => {
-                if self.journal.refuse(job, &format!("{why:#}"))? {
-                    self.news.push_back((true, job.id.clone()));
-                }
-                return Ok(());
+        if let Some(preparing) = self.preparing.get(&job.id) {
+            preparing.canceled.fetch_or(job.canceled, Ordering::Relaxed);
+            return Ok(());
+        }
+        if job.canceled {
+            return self.refuse(job, "canceled");
+        }
+        let canceled = Arc::new(AtomicBool::new(false));
+        let (containers, files, mut server) = (self.containers.clone(), self.files.clone(), self.server.clone());
+        let (own, stop) = (job.clone(), canceled.clone());
+        let thread = thread::spawn(move || stage(&containers, &files, &mut server, &own, &stop));
+        // Without files, this takes no time.
+        let start = Instant::now();
+        while !thread.is_finished() && start.elapsed() < Duration::from_millis(20) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.preparing.insert(job.id.clone(), Preparing { job: job.clone(), canceled, thread });
+        self.start_prepared()
+    }
+
+    /// Start the jobs whose files are here.
+    fn start_prepared(&mut self) -> Result<()> {
+        let ready = self.preparing.iter().filter(|(_, preparing)| preparing.thread.is_finished());
+        for id in ready.map(|(id, _)| id.clone()).collect::<Vec<_>>() {
+            let Some(Preparing { job, canceled, thread }) = self.preparing.remove(&id) else { continue };
+            let result = thread.join().unwrap_or_else(|_| Err(anyhow!("podly failed to prepare the job")));
+            let prepared = match result {
+                _ if canceled.load(Ordering::Relaxed) => Err(anyhow!("canceled")),
+                result => result,
+            };
+            match prepared {
+                Ok(prepared) => self.start(&job, prepared)?,
+                Err(why) => self.refuse(&job, &format!("{why:#}"))?,
             }
-        };
+        }
+        Ok(())
+    }
+
+    fn refuse(&mut self, job: &Job, why: &str) -> Result<()> {
+        if self.journal.refuse(job, why)? {
+            self.news.push_back((true, job.id.clone()));
+        }
+        remove_all(&self.containers.job(&job.id))
+    }
+
+    fn start(&mut self, job: &Job, prepared: Prepared) -> Result<()> {
         step("prepared");
         if let Some(permit) = self.journal.accept(job)? {
             step("accepted");
-            self.sent.extend(both(&job.id).map(|output| (output, 0)));
+            self.sent.extend([Stream::Stdout, Stream::Stderr].map(|stream| ((job.id.clone(), stream), 0)));
             self.news.push_back((true, job.id.clone()));
             self.helpers.push(self.containers.launch(permit, prepared)?);
             step("launched");
@@ -214,25 +293,43 @@ impl Worker {
         Ok(())
     }
 
-    /// Send output that the server does not have yet.
+    /// Whether this worker should take no new jobs. First, old copies of files go.
+    fn is_full(&mut self) -> Result<bool> {
+        if let Some((_, full)) = self.full.filter(|(looked, _)| looked.elapsed() < LOOK_AT_DISK) {
+            return Ok(full);
+        }
+        let folder = self.containers.folder.clone();
+        if almost_full(&folder)? {
+            self.files.make_room(|| almost_full(&folder))?;
+        }
+        let full = almost_full(&folder)?;
+        self.full = Some((Instant::now(), full));
+        self.note(DISK, if full { Err(anyhow!("almost full, so this worker takes no new jobs")) } else { Ok(()) });
+        Ok(full)
+    }
+
+    /// Send output that the server does not have yet. When it has all output
+    /// of a job that is over, the results follow.
     fn send_outputs(&mut self) -> Result<()> {
         for job in self.journal.store().open_jobs()? {
-            for (id, stream) in both(&job.id) {
-                self.send_output(&id, stream)?;
-            }
+            self.send_both(&job.id)?;
         }
         for _ in 0..self.outputs.len().min(16) {
-            let Some((id, stream)) = self.outputs.pop_front() else { break };
-            match self.send_output(&id, stream) {
-                Ok(true) => {}
-                Ok(false) => self.outputs.push_back((id, stream)),
+            let Some(id) = self.outputs.pop_front() else { break };
+            match self.send_both(&id) {
+                Ok(true) => self.delivery.push(id),
+                Ok(false) => self.outputs.push_back(id),
                 Err(error) => {
-                    self.outputs.push_back((id, stream));
+                    self.outputs.push_back(id);
                     return Err(error);
                 }
             }
         }
         Ok(())
+    }
+
+    fn send_both(&mut self, id: &str) -> Result<bool> {
+        Ok(self.send_output(id, Stream::Stdout)? & self.send_output(id, Stream::Stderr)?)
     }
 
     /// Returns whether the server now has everything that is there.
@@ -254,8 +351,4 @@ impl Worker {
         self.sent.insert(key, have);
         Ok(have >= length)
     }
-}
-
-fn both(id: &str) -> [(String, Stream); 2] {
-    [(id.into(), Stream::Stdout), (id.into(), Stream::Stderr)]
 }

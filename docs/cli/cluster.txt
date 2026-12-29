@@ -5,6 +5,10 @@ Examples:
   podly cluster submit --cmd 'echo hi'   Queue a command, and print the ID of the job
   podly cluster status                   Show all jobs
   podly cluster logs ID                  Print the output of a job
+  podly cluster collect ID               Wait for a job, and get the files from its output/
+  podly cluster cleanup ID               Delete the files of a finished job on the server
+
+  podly cluster submit --worktree . --collect results --cmd 'cd worktree && make && cp app ../output/'
 
 Only the machine of the server can submit and cancel jobs. Every machine that
 has joined can look at them, and run some with `podly worker run`.

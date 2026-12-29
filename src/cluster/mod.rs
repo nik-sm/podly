@@ -13,18 +13,21 @@ use sha2::{Digest, Sha256};
 
 pub mod cli;
 pub mod container;
+pub mod files;
 mod journal;
 pub mod link;
 mod names;
 pub mod serve;
 mod server;
+pub mod sources;
 mod store;
 #[cfg(test)]
 mod tests;
+pub mod transfer;
 pub mod work;
 
 pub use journal::{Gone, Journal, Membership, Permit};
-pub use server::{Member, Role, Server};
+pub use server::{Member, Results, Role, Server};
 pub use store::Store;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

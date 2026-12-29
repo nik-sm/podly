@@ -64,8 +64,13 @@ END
         self.do("podly cluster join", text=server.do("podly cluster invite") + "\n")
 
     def submit(self, name, seconds):
-        script = f"echo {name} >>/witness/starts; sync; sleep {seconds}; echo {name} >>/witness/ends; sync"
-        return self.do(f"podly cluster submit --id {name} --cmd '{script}'")
+        """The job gets a file with its name, and leaves one with twice its name."""
+        script = (f"echo {name} >>/witness/starts; sync; sleep {seconds}; cat input/{name} input/{name} >output/twice; "
+                  f"echo {name} >>/witness/ends; sync")
+        return self.do(f"echo {name} >{name}; podly cluster submit --id {name} --input {name} --cmd '{script}'")
+
+    def results(self, name):
+        return self.do(f"podly cluster collect {name} results-{name} && cat results-{name}/twice").split()
 
     def jobs(self):
         return {job["id"]: job for job in json.loads(self.do("podly cluster status --json"))}
@@ -154,9 +159,11 @@ def power(podly):
                 elm.work()
             jobs = oak.jobs()
             assert set(accepted) == set(jobs), f"the server forgot {set(accepted) - set(jobs)}"
-            for name, end in ends.items():
-                assert jobs[name] == end, f"{name} changed from {end} to {jobs[name]}"
-            ends = {name: job for name, job in jobs.items() if job["state"] in ("succeeded", "failed", "not started")}
+            for name, (end, ready) in ends.items():
+                assert end == (jobs[name]["state"], jobs[name]["reason"]), f"{name} changed from {end} to {jobs[name]}"
+                assert not ready or jobs[name]["results"]["state"] == "ready", f"the results of {name} are gone"
+            ends = {name: ((job["state"], job["reason"]), job.get("results", {}).get("state") == "ready")
+                    for name, job in jobs.items() if job["state"] in ("succeeded", "failed", "not started")}
         over = ("succeeded", "failed")
         wait("all jobs end", lambda: all(job["state"] in over for job in oak.jobs().values()), 60)
         starts, finished = elm.seen("starts") + fir.seen("starts"), elm.seen("ends") + fir.seen("ends")
@@ -164,12 +171,55 @@ def power(podly):
         states = {name: job["state"] for name, job in oak.jobs().items()}
         for name, state in states.items():
             assert state != "succeeded" or name in finished, f"{name} did not succeed"
+        wait("all results arrive", lambda: all(
+            job["results"]["state"] == "ready" for job in oak.jobs().values() if job["state"] == "succeeded"))
+        assert "0" == elm.do("ls .local/state/podly/cluster/worker/jobs | wc -l"), "elm keeps old folders"
+        for name, state in states.items():
+            assert state != "succeeded" or oak.results(name) == [name, name], f"the results of {name} are wrong"
         lost = [name for name in finished if states[name] != "succeeded"]
         print(f"{len(states)} jobs, 8 power failures: {len(finished)} finished, {len(starts)} started, "
               f"{list(states.values()).count('failed')} failed, {len(lost)} finished just before the power failed", flush=True)
 
 
-TESTS = {test.__name__: test for test in (network_file_systems, cables, power)}
+def full_disk(podly):
+    """Results of any size are fine. If the disk of the server is almost full, they wait on the worker."""
+    with Lab(podly) as lab:
+        oak, elm = people = [Podly(machine) for machine in lab.machines("oak", "elm")]
+        with ThreadPoolExecutor() as at_once:
+            list(at_once.map(Podly.set_up, people))
+        oak.machine.do("""folder=/home/dev/.local/state/podly/cluster/server
+            runuser -u dev -- mkdir -p $folder && mount -t tmpfs -o size=300m,uid=1000,gid=1000,mode=700 none $folder""")
+        oak.serve()
+        elm.join(oak)
+        elm.work()
+
+        def make(name, size):
+            oak.do(f"podly cluster submit --id {name} --cmd 'head -c {size}M /dev/urandom >output/data; sha256sum output/data'")
+            wait(f"{name} ends", lambda: oak.state(name) == "succeeded")
+
+        def state(name):
+            return oak.jobs()[name]["results"]["state"]
+
+        make("first", 200)
+        wait("the first results arrive", lambda: state("first") == "ready")
+        make("second", 200)
+        wait("the second results wait", lambda: state("second") == "paused")
+        make("small", 1)
+        time.sleep(5)
+        assert state("second") == state("small") == "paused", oak.jobs()
+        print(oak.do("podly cluster status"))
+        code, text = oak.machine.ask("head -c 9M /dev/urandom >big; podly cluster submit --input big --cmd true", user="dev")
+        assert code == 1 and "the disk of the server is almost full" in text, (code, text)
+        oak.do("podly cluster cleanup first")
+        wait("the others arrive", lambda: state("second") == state("small") == "ready")
+        for name in ("second", "small"):
+            assert oak.do(f"podly cluster collect {name} {name} && cd {name} && sha256sum data").split()[0] == \
+                oak.do(f"podly cluster logs {name}").split()[0], f"{name} is damaged"
+        assert state("first") == "deleted"
+        wait("elm deletes its copies", lambda: elm.do("ls .local/state/podly/cluster/worker/jobs | wc -l") == "0")
+
+
+TESTS = {test.__name__: test for test in (network_file_systems, cables, power, full_disk)}
 
 if __name__ == "__main__":
     podly, names = sys.argv[1], sys.argv[2:]

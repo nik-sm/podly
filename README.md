@@ -68,14 +68,23 @@ podly worker run --slots 4                   # run up to four jobs at once. Leav
 podly cluster submit --cmd 'echo hello'      # on the server machine
 podly cluster status                         # on any machine
 podly cluster logs ID
+
+# Send a program and a git folder, wait for the job, and get its results
+podly cluster submit --input ./solver --worktree . --cmd 'input/solver > output/result.json' --collect results
+podly cluster collect ID                     # get the results later, on any machine
+podly cluster cleanup ID                     # delete the files of a finished job on the server
 ```
+
+A job starts in a folder of its own. `input/` and `worktree/` contain copies of your files from the moment of `submit`. Podly copies the contents of `output/` to the server when the job ends, and then deletes the job's folder on the worker.
+Podly sends each file only once. After a small edit, only the changed file travels.
+Results can have any size. While the disk of the server is almost full, results wait on the worker.
 
 Only the machine of the server can submit and cancel jobs. All others can look at the jobs and their output, and run them.
 
 **A job starts at most once,** even if a machine fails at the worst moment. Podly never repeats a job by itself.
 Running jobs go on without the server. If its machine is gone for good, start a server elsewhere and let the workers join it. It lists the jobs that waited as lost.
 
-Each job runs in a container of its own, without network access. **The job queue is being rebuilt and is not complete.** Files, limits for CPU and memory, dependencies, access from sandboxes and a dashboard are still missing. The [plan](docs/cluster-redesign.md) has the details.
+Each job runs in a container of its own, without network access. **The job queue is being rebuilt and is not complete.** Limits for CPU and memory, dependencies, access from sandboxes and a dashboard are still missing. The [plan](docs/cluster-redesign.md) has the details.
 
 ## Safety and known limits
 

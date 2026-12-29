@@ -100,6 +100,19 @@ pub(crate) fn print_table<const N: usize>(headers: [&str; N], rows: &[[String; N
     print!("{}", table(headers, rows, screen().map_or(usize::MAX, |(columns, _)| columns)));
 }
 
+/// A size for people, such as `1.2 GB`.
+pub(crate) fn bytes(count: u64) -> String {
+    let units = ["bytes", "KB", "MB", "GB", "TB"];
+    let mut size = count as f64;
+    let mut unit = 0;
+    while size >= 999.5 && unit + 1 < units.len() {
+        size /= 1000.0;
+        unit += 1;
+    }
+    let digits = usize::from(unit > 0 && size < 9.95);
+    format!("{size:.digits$} {}", units.get(unit).unwrap_or(&""))
+}
+
 pub(crate) fn format_duration(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s")
@@ -160,6 +173,14 @@ pub(crate) fn table<const N: usize>(headers: [&str; N], rows: &[[String; N]], co
         add_row(row.each_ref().map(String::as_str), false);
     }
     out
+}
+
+#[test]
+fn sizes_are_short() {
+    let sizes = [0, 999, 1000, 9_949, 9_950, 999_499, 999_500, 1_200_000_000, 80_000_000_000, 5_000_000_000_000_000];
+    let expected =
+        ["0 bytes", "999 bytes", "1.0 KB", "9.9 KB", "10 KB", "999 KB", "1.0 MB", "1.2 GB", "80 GB", "5000 TB"];
+    assert_eq!(sizes.map(bytes), expected);
 }
 
 #[test]
