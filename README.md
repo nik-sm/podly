@@ -60,15 +60,17 @@ Run `podly build` once on each worker, for the image of the jobs.
 
 ```sh
 podly cluster serve                          # on the server machine. Leave it open
-podly cluster invite                         # prints an invitation. It works for ten minutes, for any number of workers
+podly cluster invite                         # prints an invitation. It works for ten minutes, for any number of machines
 
-podly worker join                            # on each worker. Paste the invitation
+podly cluster join                           # on every other machine. Paste the invitation
 podly worker run --slots 4                   # run up to four jobs at once. Leave it open
 
-podly cluster submit --cmd 'echo hello'      # on the server machine, or on one that joined with `podly cluster join`
-podly cluster status
+podly cluster submit --cmd 'echo hello'      # on the server machine
+podly cluster status                         # on any machine
 podly cluster logs ID
 ```
+
+Only the machine of the server can submit and cancel jobs. All others can look at the jobs and their output, and run them.
 
 **A job starts at most once,** even if a machine fails at the worst moment. Podly never repeats a job by itself.
 Running jobs go on without the server. If its machine is gone for good, start a server elsewhere and let the workers join it. It lists the jobs that waited as lost.

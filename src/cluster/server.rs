@@ -13,11 +13,9 @@ use super::{End, Job, OLD_COPY, Store, check_id, digest, link::Key};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
-    /// Runs jobs.
-    Worker,
-    /// Submits jobs and sees all of them.
-    Client,
-    /// A client that can also invite and remove members.
+    /// Sees everything and can run jobs, but cannot start, change or cancel any.
+    Machine,
+    /// The user of the server's own machine, who can do everything else.
     Admin,
 }
 
@@ -33,7 +31,7 @@ pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS server (key BLOB NOT NULL, forgot TEXT) STRICT;
 CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, role TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS former (id TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT;
-CREATE TABLE IF NOT EXISTS invitations (secret TEXT PRIMARY KEY, role TEXT NOT NULL, until INTEGER NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS invitations (secret TEXT PRIMARY KEY, until INTEGER NOT NULL) STRICT;
 ";
 /// Long enough to walk to the other machines.
 const INVITATION_SECS: i64 = 600;
@@ -175,22 +173,21 @@ impl Server {
     }
 
     /// Let machines join for a while. Returns the secret that they need.
-    pub fn invite(&mut self, role: Role) -> Result<String> {
+    pub fn invite(&mut self) -> Result<String> {
         let secret = super::secret()?.split_off(32);
         let until = now()? + INVITATION_SECS;
         self.store.0.execute("DELETE FROM invitations WHERE until < ?", [now()?])?;
-        let row = params![digest(secret.as_bytes()), to_text(role)?, until];
-        self.store.0.execute("INSERT INTO invitations VALUES (?, ?, ?)", row)?;
+        self.store.0.execute("INSERT INTO invitations VALUES (?, ?)", params![digest(secret.as_bytes()), until])?;
         Ok(secret)
     }
 
     /// Make the machine with this ID a member. It may ask again if the answer got lost.
     pub fn admit(&mut self, secret: &str, id: &str, name: &str) -> Result<Member> {
-        let sql = "SELECT role FROM invitations WHERE secret = ? AND until >= ?";
-        let invited = params![digest(secret.as_bytes()), now()?];
-        let role: Option<String> = self.store.0.query_row(sql, invited, |row| row.get(0)).optional()?;
-        let role = role.context("this invitation is wrong or too old. Ask for a new one")?;
-        self.add(id, name, serde_json::from_str(&role)?)
+        let sql = "SELECT EXISTS (SELECT 1 FROM invitations WHERE secret = ? AND until >= ?)";
+        let invited: bool =
+            self.store.0.query_row(sql, params![digest(secret.as_bytes()), now()?], |row| row.get(0))?;
+        ensure!(invited, "this invitation is wrong or too old. Ask for a new one");
+        self.add(id, name, Role::Machine)
     }
 
     pub(super) fn add(&mut self, id: &str, name: &str, role: Role) -> Result<Member> {

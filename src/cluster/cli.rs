@@ -28,12 +28,11 @@ pub enum ClusterCommand {
         listen: String,
     },
     /// Print an invitation for all machines that join in the next ten minutes
-    Invite {
-        /// For machines that submit jobs. Without it, for workers
-        #[arg(long)]
-        client: bool,
-    },
-    /// Let this machine submit jobs. Asks for an invitation
+    Invite,
+    /// Join a cluster. Asks for an invitation
+    ///
+    /// This machine can then look at all jobs, and run some with `podly worker
+    /// run`. Only the machine of the server can submit and cancel jobs.
     Join {
         /// Name in the cluster (default: the host name)
         #[arg(long)]
@@ -87,12 +86,6 @@ impl ClusterCommand {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum WorkerCommand {
-    /// Join a cluster as a worker. Asks for an invitation
-    Join {
-        /// Name in the cluster (default: the host name)
-        #[arg(long)]
-        name: Option<String>,
-    },
     /// Run jobs here, until you stop it. Running jobs go on
     Run {
         /// Image for all jobs. `podly build` makes the default one
@@ -121,17 +114,16 @@ pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
     let client = folder(state, "client")?;
     match command {
         ClusterCommand::Serve { listen } => start_server(&folder(state, "server")?, &client, &listen, env),
-        ClusterCommand::Join { name } => join_as_client(&client, &name.unwrap_or_else(|| env.hostname())),
+        ClusterCommand::Join { name } => {
+            join(&folder(state, "worker")?, &client, &name.unwrap_or_else(|| env.hostname()))
+        }
         command => Client::open(&client)?.run(command),
     }
 }
 
-pub fn worker(command: WorkerCommand, state: &Path, env: &dyn HostEnv) -> Result<()> {
+pub fn worker(command: WorkerCommand, state: &Path) -> Result<()> {
     match command {
         WorkerCommand::JobHelper { folder, args } => container::help(&folder, &args, &crate::cli::install_stop_flag()),
-        WorkerCommand::Join { name } => {
-            join_as_worker(&folder(state, "worker")?, &name.unwrap_or_else(|| env.hostname()))
-        }
         WorkerCommand::Run { image, slots } => {
             let program = PathBuf::from("/proc/self/exe");
             let mut worker = super::work::Worker::open(&folder(state, "worker")?, image, program, slots)?;
@@ -178,69 +170,39 @@ fn save(folder: &Path, member: &Membership) -> Result<()> {
 }
 
 struct Invitation {
-    role: Role,
     server: String,
     secret: String,
     addresses: String,
 }
 
-/// `worker:SERVER-SECRET@HOST:PORT,HOST:PORT`
+/// `podly:SERVER-SECRET@HOST:PORT,HOST:PORT`
 fn read_invitation(text: &str) -> Option<Invitation> {
-    let (role, rest) = text.trim().split_once(':')?;
-    let role = match role {
-        "worker" => Role::Worker,
-        "client" => Role::Client,
-        _ => return None,
-    };
-    let (keys, addresses) = rest.split_once('@')?;
+    let (keys, addresses) = text.trim().strip_prefix("podly:")?.split_once('@')?;
     let (server, secret) = keys.split_once('-')?;
     let right = [server, secret].iter().all(|key| key.len() == 32) && !addresses.is_empty();
     let [server, secret, addresses] = [server, secret, addresses].map(String::from);
-    right.then_some(Invitation { role, server, secret, addresses })
+    right.then_some(Invitation { server, secret, addresses })
 }
 
-fn ask_for_invitation(role: Role) -> Result<Invitation> {
+fn join(worker: &Path, client: &Path, name: &str) -> Result<()> {
     // Not an argument, so that it stays out of the shell history.
     eprint!("Invitation: ");
     stderr().flush()?;
     let mut line = String::new();
     stdin().read_line(&mut line)?;
-    let invitation = read_invitation(&line).context("this is not an invitation")?;
-    match (role, invitation.role) {
-        (Role::Worker, Role::Client) => {
-            bail!("this invitation is for a machine that submits jobs. Use it with `podly cluster join`")
-        }
-        (Role::Client, Role::Worker) => bail!("this invitation is for a worker. Use it with `podly worker join`"),
-        _ => Ok(invitation),
-    }
-}
-
-/// Tell the server about the new member. It is fine to repeat this.
-fn enter(member: &mut Membership, invitation: Invitation, name: &str) -> Result<()> {
-    let request = Request::Join { secret: invitation.secret, name: name.into() };
-    match ask(member, &request, &[])?.0 {
-        Reply::Done => Ok(()),
+    let Invitation { server, secret, addresses } = read_invitation(&line).context("this is not an invitation")?;
+    let mut journal = Journal::open(&worker.join("journal.db"))?;
+    let mut member = journal.join(&server, &addresses)?;
+    match ask(&mut member, &Request::Join { secret, name: name.into() }, &[])?.0 {
+        Reply::Done => {}
         Reply::Refused(why) => bail!("{why}"),
         _ => bail!("unexpected answer"),
     }
-}
-
-fn join_as_worker(folder: &Path, name: &str) -> Result<()> {
-    let invitation = ask_for_invitation(Role::Worker)?;
-    let mut journal = Journal::open(&folder.join("journal.db"))?;
-    let mut member = journal.join(&invitation.server, &invitation.addresses)?;
-    enter(&mut member, invitation, name)?;
     journal.joined(&member)?;
-    println!("{name} joined");
-    Ok(())
-}
-
-fn join_as_client(folder: &Path, name: &str) -> Result<()> {
-    let invitation = ask_for_invitation(Role::Client)?;
-    let (server, addresses) = (invitation.server.clone(), invitation.addresses.clone());
-    let mut member = Membership { token: secret()?, server, addresses };
-    enter(&mut member, invitation, name)?;
-    save(folder, &member)?;
+    // On the server's own machine, the user can do more than this member.
+    if !Client::open(client).is_ok_and(|known| known.0.server == server) {
+        save(client, &member)?;
+    }
     println!("{name} joined");
     Ok(())
 }
@@ -281,12 +243,11 @@ impl Client {
             }
             ClusterCommand::Cancel { job } => drop(self.ask(&Request::Cancel { job })?),
             ClusterCommand::Remove { name } => drop(self.ask(&Request::Remove { name })?),
-            ClusterCommand::Invite { client } => {
-                let role = if client { Role::Client } else { Role::Worker };
-                let Reply::Invitation { secret, addresses } = self.ask(&Request::Invite { role })?.0 else {
+            ClusterCommand::Invite => {
+                let Reply::Invitation { secret, addresses } = self.ask(&Request::Invite)?.0 else {
                     bail!("unexpected answer")
                 };
-                println!("{}:{}-{secret}@{addresses}", if client { "client" } else { "worker" }, self.0.server);
+                println!("podly:{}-{secret}@{addresses}", self.0.server);
             }
             ClusterCommand::Logs { job, stderr } => {
                 let stream = if stderr { Stream::Stderr } else { Stream::Stdout };

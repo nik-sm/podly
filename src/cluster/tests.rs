@@ -533,9 +533,9 @@ fn a_reader_gets_every_change_once() -> Result<()> {
 #[test]
 fn an_invitation_lets_machines_join_for_a_while() -> Result<()> {
     let mut server = server(memory(), 0);
-    let secret = server.invite(Role::Worker)?;
+    let secret = server.invite()?;
     assert!(server.admit("guess", "1", "oak").is_err() && server.member("1")?.is_none());
-    let oak = Member { id: "1".into(), name: "oak".into(), role: Role::Worker };
+    let oak = Member { id: "1".into(), name: "oak".into(), role: Role::Machine };
     assert_eq!(server.admit(&secret, "1", "oak")?, oak);
     assert_eq!(server.admit(&secret, "1", "oak")?, oak, "the first answer may have been lost");
     assert_eq!(server.admit(&secret, "2", "elm")?.name, "elm", "one invitation is enough for all machines");
@@ -550,7 +550,7 @@ fn an_invitation_lets_machines_join_for_a_while() -> Result<()> {
     assert!((590..=600).contains(&left), "{left}");
     server.store.0.execute("UPDATE invitations SET until = until - 601", [])?;
     assert!(server.admit(&secret, "3", "ash").is_err(), "too old");
-    server.invite(Role::Client)?;
+    server.invite()?;
     assert_eq!(server.store.0.query_row("SELECT count(*) FROM invitations", [], |row| row.get::<_, i64>(0))?, 1);
     Ok(())
 }

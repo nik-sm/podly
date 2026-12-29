@@ -63,7 +63,7 @@ impl Worker {
         let copies = Store::open(&folder.join("copies.db"))?;
         let mut memberships = journal.memberships()?.into_iter();
         let server =
-            memberships.next().context("this machine is not a worker yet. Join a cluster with `podly worker join`")?;
+            memberships.next().context("this machine is not part of a cluster. Join one with `podly cluster join`")?;
         let former = memberships.map(|old| old.token).collect();
         // The server may be a new one, or may have missed something.
         let mut news: VecDeque<_> = copies.jobs()?.into_iter().map(|job| (false, job.id)).collect();

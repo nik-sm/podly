@@ -61,7 +61,7 @@ END
             raise AssertionError(f"{late}\n{self.do('tail -20 worker.log')}")
 
     def join(self, server):
-        self.do("podly worker join", text=server.do("podly cluster invite") + "\n")
+        self.do("podly cluster join", text=server.do("podly cluster invite") + "\n")
 
     def submit(self, name, seconds):
         script = f"echo {name} >>/witness/starts; sync; sleep {seconds}; echo {name} >>/witness/ends; sync"
@@ -104,9 +104,9 @@ def network_file_systems(podly):
             mount -t tmpfs none /mnt/memory && chmod 777 /mnt/memory""")
         elm.do("mkdir sshfs && sshfs -o StrictHostKeyChecking=no 10.7.0.1:/export/home sshfs", user="dev")
         print(elm.do("findmnt -rno TARGET,FSTYPE | grep -E 'mnt|sshfs'"))
-        invitation = "worker:" + "ab" * 16 + "-" + "cd" * 16 + "@127.0.0.1:1\n"
+        invitation = "podly:" + "ab" * 16 + "-" + "cd" * 16 + "@127.0.0.1:1\n"
         for folder, name in (("/mnt/nfs4/home", "NFS"), ("/mnt/nfs3/home", "NFS"), ("/home/dev/sshfs", "FUSE")):
-            for command in ("cluster serve", "worker join", "worker run"):
+            for command in ("cluster serve", "cluster join", "worker run"):
                 code, text = elm.ask(f"PODLY_STATE_DIR={folder}/x timeout 10 /lab/podly {command}", user="dev", text=invitation)
                 assert code == 1 and f"is on {name}, but the server and the workers need a local disk" in text, (folder, command, code, text)
             assert elm.do(f"find {folder}/x -type f", user="dev") == "", "it wrote something there"

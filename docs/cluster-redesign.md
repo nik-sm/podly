@@ -49,15 +49,15 @@ For one Rust edit in the large tree, a local simulation estimated about 102 KB o
 # On the server machine, once. Prints an invitation.
 podly cluster init --shared-data /mnt/nfs/podly     # leave the option out if you have no shared volume
 
-# On each worker. Paste the invitation when asked.
-podly worker join --shared-data /mnt/nfs/podly
+# On each other machine. Paste the invitation when asked.
+podly cluster join --shared-data /mnt/nfs/podly
 
-# On the development machine
+# On the server machine, where the agents work
 podly cluster workers
 podly run --cluster
 ```
 
-`init` starts the server and offers to make this machine a worker too. `join` shows what jobs may use (CPUs, memory, scratch space, GPUs, image and network), asks for approval and starts the worker. A development machine that is not the server joins once as a client. `podly cluster invite` prints another invitation. After a reboot, everything starts again by itself.
+`init` starts the server and offers to make this machine a worker too. `join` shows what jobs may use (CPUs, memory, scratch space, GPUs, image and network), asks for approval and starts the worker. Only the server's machine can submit, resubmit and cancel jobs. Every other machine can look at the jobs, their output and the dashboard, also without running jobs. `podly cluster invite` prints another invitation. After a reboot, everything starts again by itself.
 
 Support a foreground mode and user services on Linux. Show whether jobs survive logout and whether the service starts at boot, and how to fix it if not. `doctor` checks the connection, Podman, resource limits and storage without scheduling a job. Never silently open the firewall or relax a sandbox setting.
 
@@ -67,7 +67,7 @@ To set up many machines, send the invitation over SSH. Podly itself does not nee
 invitation=$(podly cluster invite)
 for host in node1 node2 node3
 do
-  ssh "$host" podly worker join --shared-data /mnt/nfs/podly <<< "$invitation"
+  ssh "$host" podly cluster join --shared-data /mnt/nfs/podly <<< "$invitation"
 done
 ```
 
@@ -101,7 +101,7 @@ Keep `--dry-run`, worker discovery, explicit resource and image constraints, que
 | A worker crashes | Nothing, it starts again | Its jobs keep running, and it finds them again |
 | A worker's machine reboots | Nothing | The jobs that ran there have failed |
 | A worker is gone for good | Remove it with one command | Its open jobs are listed as lost |
-| The server's machine or disk is gone | `podly cluster init` on another machine, then `podly worker join` on each worker | Running jobs continue, results are still on the workers, and waiting jobs are listed as lost |
+| The server's machine or disk is gone | `podly cluster init` on another machine, then `podly cluster join` on each worker | Running jobs continue, results are still on the workers, and waiting jobs are listed as lost |
 
 ### Lost jobs
 
@@ -158,7 +158,7 @@ Start with one trusted operator. Trust the participating hosts and Podly itself.
 | Local host administrator | Join, remove, configure policy, delete | Administer other hosts by default |
 | Agent through the proxy | Submit within project quotas, inspect and control permitted jobs, stream authorized files | Use administrator or worker rights, name host paths, open network connections |
 | Server | Decide assignments, keep records and verified files | Use a host shell or Podman, run submitted scripts |
-| Worker | Fetch its jobs and inputs, enforce local policy, upload results | Read other projects' files, administer the cluster |
+| Other machine | Look at all jobs and results, run the jobs it gets, enforce local policy | Submit, change or cancel jobs, administer the cluster |
 | Job | Use its inputs, private scratch space, outputs and approved devices | Reach credentials, the journal, other jobs, the proxy or Podman |
 
 **No part of a job ever becomes part of a command line or a container option.** The worker builds the launch from its own policy, checked numbers and IDs. The script and its data reach the container only as files. A submitted `.podly` folder cannot select mounts, entrypoints, runtime flags, image builds or network access. Prepare toolchains through a separate action on the trusted host.
@@ -169,7 +169,7 @@ The proxy accepts a small typed protocol. The client inside the sandbox reads an
 
 An invitation contains the server's IP address and name, the fingerprint of its public key and a random secret of 128 bits. `join` asks for it at a prompt, which keeps it out of the shell history and the process list.
 
-- An invitation works for ten minutes and for all machines that you want to add, either as workers or as clients.
+- An invitation works for ten minutes and for all machines that you want to add. They all get the same rights: look at everything, and run jobs.
 - Only the server has a key pair. A machine checks the server's key before it sends anything, so there are no certificates to renew.
 - Each machine makes a random token when it joins, and shows it with every request. The server stores only a digest of the token. This digest is the worker's ID in all records.
 - A worker leaves its old server only when the new one has confirmed. If the same server gets a new address, a new invitation changes only the address.

@@ -1,9 +1,11 @@
 Examples:
   podly cluster serve                    Run the server. Leave this open
-  podly cluster invite                   Print an invitation for workers
+  podly cluster invite                   Print an invitation for the other machines
+  podly cluster join                     Paste it, on each other machine
   podly cluster submit --cmd 'echo hi'   Queue a command, and print the ID of the job
   podly cluster status                   Show all jobs
   podly cluster logs ID                  Print the output of a job
 
-Only the server needs a port that the other machines can reach. The machine of
-the server can submit jobs. Others join with `podly cluster join`.
+Only the machine of the server can submit and cancel jobs. Every machine that
+has joined can look at them, and run some with `podly worker run`.
+Only the server needs a port that the other machines can reach.

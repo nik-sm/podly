@@ -125,6 +125,7 @@ fn wrong_commands_lead_to_the_right_ones() {
         ("cluster workers", "`podly cluster status`?"),
         ("cluster start", "mean `podly cluster serve`?"),
         ("worker start", "mean `podly worker run`?"),
+        ("worker join", "mean `podly cluster join`?"),
         ("cluster submit echo private", "`podly cluster submit --cmd 'COMMAND [ARGS...]'`"),
         ("restart", "`podly stop` then `podly run`"),
         ("images ls", "`podman images`"),

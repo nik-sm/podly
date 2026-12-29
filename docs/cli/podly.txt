@@ -9,7 +9,8 @@ Sandbox:
 
 Jobs (Linux):
   podly cluster serve      Run the server of a cluster
-  podly worker join, run   Let this machine run jobs
+  podly cluster join       Join it from another machine
+  podly worker run         Let this machine run jobs
   podly cluster submit     Queue a command
   podly cluster status     Show jobs and how they ended
 

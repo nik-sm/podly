@@ -82,7 +82,7 @@ fn discover_commands_without_a_home_or_podman() {
     let some = |args: &[&str]| cli().args(args).output().unwrap();
     let one: Vec<Value> = serde_json::from_slice(&some(&["commands", "cluster", "submit", "--json"]).stdout).unwrap();
     assert_eq!(&one[..], &[command(submit).clone()][..]);
-    assert!(String::from_utf8(some(&["commands", "worker"]).stdout).unwrap().contains("podly worker join"));
+    assert!(String::from_utf8(some(&["commands", "worker"]).stdout).unwrap().contains("podly worker run"));
     assert!(!some(&["commands", "clust"]).status.success());
     for entry in index {
         let path = entry["command"].as_str().unwrap();
@@ -253,11 +253,8 @@ fn a_machine_outside_a_cluster_says_how_to_get_into_one() {
         String::from_utf8(out.stderr).unwrap()
     };
     assert!(said(&["cluster", "status"], "").contains("`podly cluster join`"));
-    assert!(said(&["worker", "run"], "").contains("`podly worker join`"));
-    // An invitation says what it is for.
-    let invitation = |role: &str| format!("{role}:{0}-{0}@127.0.0.1:1\n", "0123456789abcdef".repeat(2));
-    assert!(said(&["worker", "join"], &invitation("client")).contains("`podly cluster join`"));
-    assert!(said(&["cluster", "join"], &invitation("worker")).contains("`podly worker join`"));
-    assert!(said(&["worker", "join"], "hello\n").contains("not an invitation"));
-    assert!(said(&["worker", "join"], &invitation("worker")).contains("cannot reach the server"));
+    assert!(said(&["worker", "run"], "").contains("`podly cluster join`"));
+    assert!(said(&["cluster", "join"], "hello\n").contains("not an invitation"));
+    let invitation = format!("podly:{0}-{0}@127.0.0.1:1\n", "0123456789abcdef".repeat(2));
+    assert!(said(&["cluster", "join"], &invitation).contains("cannot reach the server"));
 }

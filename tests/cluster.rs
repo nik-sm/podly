@@ -120,7 +120,7 @@ exec {podman} \"$@\"
 
     fn join(&self, server: &str, worker: &str) {
         let invitation = self.run(server, &["cluster", "invite"]);
-        let mut join = self.command(worker, &["worker", "join", "--name", worker]);
+        let mut join = self.command(worker, &["cluster", "join", "--name", worker]);
         let mut join = join.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         writeln!(join.stdin.take().unwrap(), "{invitation}").unwrap();
         assert!(join.wait().unwrap().success());
@@ -243,6 +243,27 @@ fn succeeded(status: &Status) -> bool {
 }
 
 /// This one needs no Podman.
+#[test]
+fn only_the_machine_of_the_server_can_change_anything() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.join("s1", "s1"); // The server's machine can run jobs too, and loses no rights.
+    assert!(lab.submit("s1", "job", 1).status.success());
+    let job = lab.id("job");
+    for args in [&["status"][..], &["logs", &job]] {
+        lab.run("oak", &[&["cluster"], args].concat());
+    }
+    assert_eq!(lab.status("oak", "job"), lab.status("s1", "job"));
+    for args in [&["submit", "--cmd", "true"][..], &["cancel", &job], &["invite"], &["remove", "oak"]] {
+        let out = lab.ask("oak", &[&["cluster"], args].concat());
+        assert!(!out.status.success());
+        assert!(String::from_utf8(out.stderr).unwrap().contains("only the machine of the server can do this"));
+    }
+    assert_eq!(lab.status("s1", "job").unwrap().state, "queued");
+    lab.run("s1", &["cluster", "cancel", &job]);
+}
+
 #[test]
 fn strangers_cannot_use_up_the_server() {
     let mut lab = Lab::new();

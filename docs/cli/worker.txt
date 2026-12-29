@@ -1,7 +1,7 @@
 Examples:
-  podly worker join           Paste an invitation from `podly cluster invite`
   podly worker run            Run jobs. Leave this open
   podly worker run --slots 4  Run up to four jobs at once
 
+Join a cluster first with `podly cluster join`.
 Jobs run without network access, each in a container of its own. If you stop
 the worker, running jobs go on, and the next `podly worker run` finds them.

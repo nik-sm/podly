@@ -63,9 +63,7 @@ pub enum Request {
         stream: Stream,
         from: u64,
     },
-    Invite {
-        role: Role,
-    },
+    Invite,
     Remove {
         name: String,
     },
@@ -210,14 +208,13 @@ impl Service {
 
     fn answer(&self, member: &Member, request: Request, bytes: &[u8]) -> Result<(Reply, Vec<u8>)> {
         let allowed = match request {
-            Request::Join { .. } => true,
-            Request::Sync(_) | Request::Save { .. } => member.role == Role::Worker,
-            Request::Submit { .. } | Request::Cancel { .. } | Request::List { .. } | Request::Read { .. } => {
-                member.role != Role::Worker
+            Request::Join { .. } | Request::List { .. } | Request::Read { .. } => true,
+            Request::Sync(_) | Request::Save { .. } => member.role == Role::Machine,
+            Request::Submit { .. } | Request::Cancel { .. } | Request::Invite | Request::Remove { .. } => {
+                member.role == Role::Admin
             }
-            Request::Invite { .. } | Request::Remove { .. } => member.role == Role::Admin,
         };
-        ensure!(allowed, "{} is not allowed to do this", member.name);
+        ensure!(allowed, "only the machine of the server can do this. Other machines can look at jobs and run them");
         let reply = match request {
             // The first answer got lost.
             Request::Join { .. } => Reply::Done,
@@ -237,8 +234,8 @@ impl Service {
             }
             Request::List { seen } => self.list(seen)?,
             Request::Read { job, stream, from } => return Ok((Reply::Output, self.read(&job, stream, from)?)),
-            Request::Invite { role } => {
-                Reply::Invitation { secret: self.server.lock().invite(role)?, addresses: self.addresses.clone() }
+            Request::Invite => {
+                Reply::Invitation { secret: self.server.lock().invite()?, addresses: self.addresses.clone() }
             }
             Request::Remove { name } => {
                 self.server.lock().remove(&name)?;
@@ -370,23 +367,23 @@ mod tests {
         let service = service(dir.path());
         submit(&service, "job");
         let text = String::new;
-        // The first number says who may send it: 1 worker, 2 client, 4 administrator.
+        // The first number says who may send it: 1 any machine, 2 the server's own user.
         let requests: [(u8, &dyn Fn() -> Request); 9] = [
             (1, &|| Request::Sync(sync(0))),
             (1, &|| Request::Save { job: "job".into(), stream: Stream::Stdout, from: 0 }),
-            (6, &|| Request::Submit { server: text(), job: text(), spec: text() }),
-            (6, &|| Request::Cancel { job: text() }),
-            (6, &|| Request::List { seen: 0 }),
-            (6, &|| Request::Read { job: text(), stream: Stream::Stdout, from: 0 }),
-            (4, &|| Request::Invite { role: Role::Admin }),
-            (4, &|| Request::Remove { name: text() }),
-            (7, &|| Request::Join { secret: text(), name: text() }),
+            (2, &|| Request::Submit { server: text(), job: text(), spec: text() }),
+            (2, &|| Request::Cancel { job: text() }),
+            (3, &|| Request::List { seen: 0 }),
+            (3, &|| Request::Read { job: text(), stream: Stream::Stdout, from: 0 }),
+            (2, &|| Request::Invite),
+            (2, &|| Request::Remove { name: text() }),
+            (3, &|| Request::Join { secret: text(), name: text() }),
         ];
-        for (bit, role) in [(1, Role::Worker), (2, Role::Client), (4, Role::Admin)] {
+        for (bit, role) in [(1, Role::Machine), (2, Role::Admin)] {
             let member = member(&service, &format!("{role:?}"), role);
             for (allowed, request) in &requests {
                 let result = service.answer(&member, request(), &[]);
-                let refused = result.is_err_and(|error| error.to_string().contains("is not allowed to do this"));
+                let refused = result.is_err_and(|error| error.to_string().contains("only the machine of the server"));
                 assert_eq!(refused, allowed & bit == 0, "{role:?} {:?}", request());
             }
         }
@@ -394,7 +391,7 @@ mod tests {
         for (_, request) in &requests {
             assert!(service.join(&"x".repeat(64), request()).is_err());
         }
-        let secret = service.server.lock().invite(Role::Worker).unwrap();
+        let secret = service.server.lock().invite().unwrap();
         let join = |token: &str| service.join(token, Request::Join { secret: secret.clone(), name: "oak".into() });
         assert!(join("short").is_err() && join(&"x".repeat(64)).is_ok());
     }
@@ -403,7 +400,7 @@ mod tests {
     fn a_worker_gets_jobs_in_their_order_and_as_many_as_it_takes() {
         let dir = tempfile::tempdir().unwrap();
         let service = service(dir.path());
-        let (oak, elm) = (member(&service, "oak", Role::Worker), member(&service, "elm", Role::Worker));
+        let (oak, elm) = (member(&service, "oak", Role::Machine), member(&service, "elm", Role::Machine));
         ["a", "b", "c", "d", "e"].iter().for_each(|job| submit(&service, job));
         assert_eq!(ids(&work(&service, &oak, sync(0)).0), [""; 0]);
         let (jobs, list) = work(&service, &oak, sync(2));
@@ -422,7 +419,7 @@ mod tests {
     fn old_jobs_belong_to_whoever_shows_the_old_token() {
         let dir = tempfile::tempdir().unwrap();
         let service = service(dir.path());
-        let (oak, elm) = (member(&service, "oak", Role::Worker), member(&service, "elm", Role::Worker));
+        let (oak, elm) = (member(&service, "oak", Role::Machine), member(&service, "elm", Role::Machine));
         let mut store = Store::open(&dir.path().join("old.db")).unwrap();
         let worker = Some(digest(b"old oak"));
         let job = Job { id: "a".into(), server: "old".into(), spec: "".into(), canceled: false, worker, end: None };
@@ -455,7 +452,7 @@ mod tests {
     fn output_grows_without_gaps_or_repeats() {
         let dir = tempfile::tempdir().unwrap();
         let service = service(dir.path());
-        let (oak, elm) = (member(&service, "oak", Role::Worker), member(&service, "elm", Role::Worker));
+        let (oak, elm) = (member(&service, "oak", Role::Machine), member(&service, "elm", Role::Machine));
         submit(&service, "a");
         let save = |worker, from, bytes: &[u8]| service.save(worker, "a", Stream::Stdout, from, bytes);
         assert!(save(&oak, 0, b"x").is_err(), "nobody has this job yet");
