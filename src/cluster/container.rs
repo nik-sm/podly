@@ -1,0 +1,391 @@
+//! One container per job. Podman isolates the job, and podly itself remembers
+//! what happened to it.
+//!
+//! For each job, a small helper process runs `podman run` and writes down how
+//! it ended. Both hold a lock on the job's folder and outlive the worker. If
+//! the lock is free, nothing can start or run the container any more.
+//!
+//! This needs three things from Podman: the exit code of `podman run`, `podman
+//! rm --force`, and `podman container exists`. It does not read container
+//! states, because those can be wrong after a crash and differ by version.
+use std::{
+    fs::{self, File, TryLockError},
+    io::{Read, Write},
+    os::unix::{fs::MetadataExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::{Deserialize, Serialize};
+
+use super::{End, Gone, Job, Outcome, Permit};
+
+/// How much of its output a job can save, for each of the two streams.
+pub(super) const LONGEST_OUTPUT: usize = 64 << 20;
+
+/// What a client asks for. It never becomes part of a command.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spec {
+    pub script: String,
+    /// In seconds.
+    pub timeout: u32,
+}
+
+/// The jobs of one worker on this machine.
+pub struct Containers {
+    /// Has one folder for each job, with these entries.
+    ///
+    /// - `files`: what the job sees as `/job`
+    /// - `lock`: held while anything may start or run the container
+    /// - `stdout`, `stderr`: the output of the job
+    /// - `result`: how `podman run` ended
+    /// - `stopped`: why the worker ended the job
+    pub folder: PathBuf,
+    pub image: String,
+    /// This program, for the helper.
+    pub podly: PathBuf,
+}
+
+/// A job that is ready to start, with its lock.
+pub struct Prepared {
+    lock: File,
+}
+
+/// Sandboxes are called `podly-...`. A job must never be mistaken for one.
+fn name(id: &str) -> String {
+    format!("podlyjob-{id}")
+}
+
+/// Seconds since this machine started. Nobody can set this clock.
+fn uptime() -> Result<f64> {
+    let text = fs::read_to_string("/proc/uptime")?;
+    text.split(' ').next().and_then(|n| n.parse().ok()).context("cannot read /proc/uptime")
+}
+
+fn podman(args: &[&str]) -> Result<std::process::Output> {
+    Command::new("podman").args(args).stdin(Stdio::null()).output().context("cannot run Podman")
+}
+
+impl Containers {
+    fn job(&self, id: &str) -> PathBuf {
+        self.folder.join(id)
+    }
+
+    pub fn output(&self, id: &str, stream: Stream) -> PathBuf {
+        self.job(id).join(stream.file())
+    }
+
+    /// Write the files of a job. Do this before the worker accepts it, so that
+    /// a full disk costs nothing.
+    pub fn prepare(&self, job: &Job) -> Result<Prepared> {
+        let spec: Spec = serde_json::from_str(&job.spec).context("cannot understand the job")?;
+        let folder = self.job(&job.id);
+        // Left by a worker that ended before it accepted the job.
+        if folder.exists() {
+            fs::remove_dir_all(&folder)?;
+        }
+        fs::create_dir_all(folder.join("files"))?;
+        fs::write(folder.join("files/script"), &spec.script)?;
+        let mut lock = File::options().create_new(true).read(true).write(true).open(folder.join("lock"))?;
+        lock.lock()?;
+        write!(lock, "{}", uptime()?)?;
+        Ok(Prepared { lock })
+    }
+
+    /// Start a job, and use up the permit. Whatever goes wrong from here on,
+    /// only `look` can tell what happened.
+    pub fn launch(&self, permit: Permit, prepared: Prepared) -> Result<Child> {
+        let Permit { job: id } = permit;
+        let folder = self.job(&id);
+        Command::new(&self.podly)
+            .args(["next", "job-helper"])
+            .arg(&folder)
+            .args(run_args(&id, &folder, &self.image)?)
+            .stdin(prepared.lock)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0) // A terminal interrupt is for the worker only.
+            .spawn()
+            .context("cannot start the job helper")
+    }
+
+    /// Find out whether anything is left of a job. If not, say how it ended.
+    pub fn look(&self, id: &str) -> Result<Option<Gone>> {
+        let folder = self.job(id);
+        if let Ok(lock) = File::open(folder.join("lock")) {
+            match lock.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
+        // Podman can fail to remove a container and succeed the next time.
+        podman(&["rm", "--force", "--time=0", &name(id)])?;
+        let exists = podman(&["container", "exists", &name(id)])?;
+        match exists.status.code() {
+            Some(1) => {}
+            Some(0) => return Ok(None),
+            _ => bail!("Podman cannot tell: {}", String::from_utf8_lossy(&exists.stderr).trim()),
+        }
+        let end = if let Ok(why) = fs::read_to_string(folder.join("stopped")) {
+            End::failed(why)
+        } else if let Ok(result) = fs::read_to_string(folder.join("result")) {
+            serde_json::from_str(&result).context("damaged result")?
+        } else {
+            End::failed("the machine or its Podman stopped")
+        };
+        Ok(Some(Gone { job: id.into(), end }))
+    }
+
+    /// End a job. Repeat this until `look` says that it is over, because the
+    /// container may not exist yet.
+    pub fn stop(&self, id: &str, why: &str) -> Result<Child> {
+        note_stop(&self.job(id), why)?;
+        let mut remove = Command::new("podman");
+        remove.args(["rm", "--force", "--time=10", &name(id)]);
+        remove.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        remove.spawn().context("cannot run Podman")
+    }
+
+    /// Run a tiny job, to see whether Podman does on this machine what this
+    /// file expects. A new version of Podman or the kernel could change that.
+    pub fn check(&self) -> Result<()> {
+        let id = format!("check-{}", super::digest(super::secret()?.as_bytes()));
+        let spec = serde_json::to_string(&Spec { script: CHECK.into(), timeout: 60 })?;
+        let job = Job { id: id.clone(), server: String::new(), spec, canceled: false, worker: None, end: None };
+        let mut helper = self.launch(Permit { job: id.clone() }, self.prepare(&job)?)?;
+        let end = loop {
+            thread::sleep(Duration::from_millis(20));
+            if let Some(gone) = self.look(&id)? {
+                break gone.end;
+            }
+            if self.overdue(&job)? {
+                self.stop(&id, "Podman does not return")?.wait()?;
+            }
+        };
+        helper.wait()?;
+        let read = |stream| fs::read_to_string(self.output(&id, stream)).unwrap_or_default();
+        let (out, err) = (read(Stream::Stdout), read(Stream::Stderr));
+        fs::remove_dir_all(self.job(&id))?;
+        let expected = "no network\nno capabilities\nno new privileges\nread-only base\nwritable folder\n";
+        ensure!(
+            end == End::failed("exit code 7") && out == expected && err == "error output\n",
+            "Podman does not isolate jobs as expected on this machine, so this worker takes none.\n{}\n{out}{err}",
+            end.reason
+        );
+        Ok(())
+    }
+
+    /// Whether a job runs longer than it may.
+    pub fn overdue(&self, job: &Job) -> Result<bool> {
+        let spec: Spec = serde_json::from_str(&job.spec)?;
+        let started: f64 = fs::read_to_string(self.job(&job.id).join("lock"))?.parse()?;
+        Ok(uptime()? - started > f64::from(spec.timeout))
+    }
+}
+
+/// Reports what a job can do. Uses nothing but the shell of the image.
+const CHECK: &str = r#"
+net=no
+while read -r name _; do case $name in *:*) [ "$name" = lo: ] || net=$name;; esac; done </proc/net/dev
+echo "$net network"
+while read -r key value; do
+    case "$key $value" in
+        "CapBnd: 0000000000000000") echo "no capabilities";; # Not even later.
+        "NoNewPrivs: 1") echo "no new privileges";;
+    esac
+done </proc/self/status
+# An ordinary user cannot write there in any case, so look at the mount.
+while read -r _ place _ options _; do
+    case "$place $options" in "/ ro"|"/ ro,"*) echo "read-only base";; esac
+done </proc/mounts
+: >/job/check && echo "writable folder"
+echo "error output" >&2
+exit 7
+"#;
+
+/// The first reason counts, and none if the job ended just in time.
+fn note_stop(folder: &Path, why: &str) -> Result<()> {
+    if !folder.join("result").exists() && !folder.join("stopped").exists() {
+        fs::write(folder.join("stopped"), why)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stream {
+    Stdout,
+    Stderr,
+}
+
+impl Stream {
+    pub fn file(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
+/// The whole command. Only the ID comes from outside, and it has been checked.
+/// The script reaches the container as a file.
+fn run_args(id: &str, folder: &Path, image: &str) -> Result<Vec<String>> {
+    let owner = fs::metadata(folder)?;
+    let folder = folder.to_str().filter(|path| !path.contains(':')).context("the worker's folder has an odd name")?;
+    ensure!(!image.starts_with('-'), "invalid image");
+    let mut args: Vec<_> = [
+        "run",
+        "--pull=never",
+        "--init", // Otherwise a script does not notice that it should stop.
+        "--restart=no",
+        "--log-driver=none",
+        "--http-proxy=false",
+        "--network=none",
+        "--read-only",
+        "--cap-drop=all",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=4096",
+        "--userns=keep-id",
+        "--workdir=/job",
+        "--env=HOME=/job",
+        "--entrypoint=sh",
+    ]
+    .map(String::from)
+    .into();
+    args.push(format!("--user={}:{}", owner.uid(), owner.gid()));
+    args.push(format!("--name={}", name(id)));
+    args.push(format!("--volume={folder}/files:/job"));
+    args.extend([image.into(), "/job/script".into()]);
+    Ok(args)
+}
+
+/// The helper. Its standard input is the lock, which Podman gets too.
+pub fn help(folder: &Path, args: &[String], stop: &AtomicBool) -> Result<()> {
+    let id = folder.file_name().and_then(|id| id.to_str()).unwrap_or_default();
+    super::step(&format!("helping {id}"));
+    let end = run(folder, args, stop).unwrap_or_else(|error| End::failed(format!("{error:#}")));
+    super::step(&format!("ended {id}"));
+    let mut file = File::create(folder.join("result.new"))?;
+    file.write_all(&serde_json::to_vec(&end)?)?;
+    file.sync_all()?;
+    Ok(fs::rename(folder.join("result.new"), folder.join("result"))?)
+}
+
+fn run(folder: &Path, args: &[String], stop: &AtomicBool) -> Result<End> {
+    let mut podman = Command::new("podman")
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("cannot run Podman")?;
+    let out = podman.stdout.take().context("no output")?;
+    let err = podman.stderr.take().context("no output")?;
+    // Both end only when no process of Podman has them open any more.
+    let saved = thread::scope(|scope| {
+        let out = scope.spawn(|| save(out, &folder.join(Stream::Stdout.file()), LONGEST_OUTPUT));
+        let err = save(err, &folder.join(Stream::Stderr.file()), LONGEST_OUTPUT);
+        out.join().unwrap_or_else(|_| Err(anyhow!("cannot save the output"))).and(err)
+    });
+    let status = podman.wait()?;
+    let mut end = match status.code() {
+        // The machine shuts down. A job can react with exit code 0.
+        _ if stop.load(Ordering::Acquire) => End::failed("interrupted"),
+        Some(0) => End { outcome: Outcome::Succeeded, reason: "exit code 0".into() },
+        Some(code) => End::failed(format!("exit code {code}")),
+        None => End::failed("Podman was killed"),
+    };
+    if let Err(error) = saved {
+        end.reason = format!("{}, but {error:#}", end.reason);
+    }
+    Ok(end)
+}
+
+/// Save output up to a limit. Read all of it, or the job would wait forever.
+fn save(mut from: impl Read, path: &Path, limit: usize) -> Result<()> {
+    let mut file = File::create(path);
+    let mut left = limit;
+    let mut buffer = vec![0; 1 << 16];
+    let mut problem = Ok(());
+    loop {
+        let length = from.read(&mut buffer)?;
+        if length == 0 {
+            return problem;
+        }
+        let part = buffer.get(..length.min(left)).unwrap_or_default();
+        if part.len() < length && problem.is_ok() {
+            problem = Err(anyhow!("its output was cut off at {limit} bytes"));
+        }
+        left -= part.len();
+        if let Ok(open) = &mut file
+            && let Err(error) = open.write_all(part)
+        {
+            file = Err(error);
+        }
+        if let Err(error) = &file {
+            problem = Err(anyhow!("its output could not be saved: {error}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_is_cut_off_at_the_limit_but_read_to_its_end() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("stdout");
+        let text = vec![b'x'; 200_000];
+        for (limit, problem) in [(200_000, None), (199_999, Some("cut off at 199999 bytes")), (70_000, Some("cut off"))]
+        {
+            let mut from = text.as_slice();
+            let result = save(&mut from, &path, limit);
+            assert!(from.is_empty(), "the job would wait forever");
+            assert_eq!(fs::read(&path)?.len(), limit);
+            assert_eq!(result.is_err(), problem.is_some());
+            assert!(result.err().is_none_or(|error| error.to_string().contains(problem.unwrap_or_default())));
+        }
+        let nowhere = save(text.as_slice(), &dir.path().join("missing/stdout"), 200_000);
+        assert!(nowhere.unwrap_err().to_string().contains("could not be saved"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_first_reason_to_stop_a_job_counts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let noted = || fs::read_to_string(dir.path().join("stopped")).ok();
+        note_stop(dir.path(), "canceled")?;
+        note_stop(dir.path(), "late")?;
+        assert_eq!(noted().as_deref(), Some("canceled"));
+        fs::remove_file(dir.path().join("stopped"))?;
+        fs::write(dir.path().join("result"), "")?;
+        note_stop(dir.path(), "canceled")?;
+        assert_eq!(noted(), None, "it ended just in time");
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_controls_nothing_in_the_command() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("brisk-fern-1");
+        fs::create_dir(&folder)?;
+        let args = run_args("brisk-fern-1", &folder, "image")?;
+        for needed in ["--network=none", "--read-only", "--cap-drop=all", "--security-opt=no-new-privileges"] {
+            assert!(args.iter().any(|arg| arg == needed), "{needed}");
+        }
+        assert!(args.ends_with(&["image".into(), "/job/script".into()]));
+        assert_eq!(args.iter().filter(|arg| arg.contains("brisk-fern-1")).count(), 2, "its name and its folder");
+        assert!(run_args("a", &folder, "--privileged").is_err());
+        let odd = dir.path().join("a:b");
+        fs::create_dir(&odd)?;
+        assert!(run_args("a", &odd, "image").is_err(), "Podman would read this as two folders");
+        Ok(())
+    }
+}

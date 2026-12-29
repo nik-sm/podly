@@ -131,6 +131,13 @@ pub enum TopCommand {
     /// Keep keys and values in a shared folder, without a server
     #[command(after_help = styled(include_str!("../docs/cli/db.txt")))]
     Db(crate::db::DbArgs),
+    /// The new cluster, which nobody should use yet
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    Next {
+        #[command(subcommand)]
+        cmd: crate::cluster::cli::Next,
+    },
     /// Let this machine run jobs
     #[cfg(target_os = "linux")]
     #[command(after_help = styled(include_str!("../docs/cli/worker.txt")))]
@@ -520,6 +527,8 @@ pub fn dispatch(cli: Cli, runner: Arc<dyn Podman>, env: &dyn HostEnv, cwd: &Path
         Some(TopCommand::Images { cmd: ImageCommand::Import { file, trust } }) => {
             import_images(app(&paths()?), &file, trust)?
         }
+        #[cfg(target_os = "linux")]
+        Some(TopCommand::Next { cmd }) => crate::cluster::cli::run(cmd, &paths()?.state_dir, env)?,
         #[cfg(target_os = "linux")]
         Some(TopCommand::Worker { config, cmd }) => {
             let mut paths = paths()?;

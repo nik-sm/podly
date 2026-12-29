@@ -52,6 +52,10 @@ jobs:
       - name: Add Rust target
         run: rustup target add ${{ matrix.target }}
 
+      - name: Install a C compiler for the static build of SQLite
+        if: endsWith(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
+
       - name: Build release binary
         run: |
           cargo build --release --locked --target ${{ matrix.target }}

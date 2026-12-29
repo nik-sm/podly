@@ -32,6 +32,7 @@ Before you change one of these areas, read its page and run its tests. `./verifi
 | Database library | `crates/podly-db` | `crates/podly-db/README.md` | `cargo test --locked -p podly-db`, `./verification/check.sh database` |
 | Database commands | `src/db.rs`, `src/db/write.rs` | `docs/database.md` | `cargo test --locked --test db` |
 | Scheduling rules | `src/scheduler` | `docs/internals.md` | `cargo test --locked --test scheduler --test scheduler_rules`, `./verification/check.sh scheduler` |
+| New cluster (`podly next`) | `src/cluster` | `verification/cluster/README.md`, `docs/cluster-redesign.md` | `cargo test --locked --lib cluster::`, `cargo test --locked --test cluster -- --ignored`, `./verification/check.sh cluster`, `cargo mutants -j 4` |
 | Workers and jobs | `src/worker.rs`, `src/worker_cmd` | `docs/internals.md`, `docs/workers.md` | `cargo test --locked --test runtime`, `./verification/check.sh runtime` |
 
 - Use a new temporary folder for each test database and mailbox.

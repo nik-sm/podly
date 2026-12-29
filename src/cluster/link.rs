@@ -1,0 +1,389 @@
+//! Requests to a server that is known by its public key.
+//!
+//! A request is one connection: a token that tells the server who asks, a line
+//! of JSON and maybe some bytes. The answer has the same form, without a token.
+//! Only the server has a key pair. The client checks that it reached exactly
+//! this server before it sends the token. There are no certificates or names.
+use std::{
+    io::{self, BufRead, BufReader, IoSlice, Read, Write},
+    net::{TcpStream, ToSocketAddrs},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, ensure};
+use aws_lc_rs::{rand::SystemRandom, signature::Ed25519KeyPair};
+use rustls::{
+    AlertDescription, CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, Error, ServerConfig,
+    ServerConnection, SignatureScheme, StreamOwned,
+    client::{
+        Resumption,
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    },
+    crypto::{
+        CryptoProvider,
+        aws_lc_rs::{default_provider, sign::any_supported_type},
+        verify_tls13_signature_with_raw_key,
+    },
+    pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, SubjectPublicKeyInfoDer, UnixTime},
+    server::{AlwaysResolvesServerRawPublicKeys, NoServerSessionStorage},
+    sign::CertifiedKey,
+    version::TLS13,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use super::digest;
+
+/// Change this with every change that another version would not understand.
+/// Different versions then refuse to talk to each other.
+const PROTOCOL: &[u8] = b"podly/1";
+/// How much one side sends at once, and how much a stranger may send.
+const LONGEST: u64 = 16 << 20;
+const STRANGER: u64 = 4 << 10;
+/// For the whole request, however slowly the other side talks.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// The key pair of a server.
+pub struct Key {
+    key: Arc<CertifiedKey>,
+    /// The digest of the public key.
+    pub id: String,
+}
+
+impl Key {
+    pub fn generate() -> Result<Vec<u8>> {
+        let key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).ok().context("cannot generate a key")?;
+        Ok(key.as_ref().to_vec())
+    }
+
+    pub fn load(private: &[u8]) -> Result<Self> {
+        let key = any_supported_type(&PrivatePkcs8KeyDer::from(private).into()).context("damaged private key")?;
+        let public = key.public_key().context("private key without a public key")?.to_vec();
+        let id = digest(&public);
+        Ok(Self { key: Arc::new(CertifiedKey::new(vec![public.into()], key)), id })
+    }
+}
+
+/// Accepts the server with this ID and no other.
+#[derive(Debug)]
+struct Only {
+    id: String,
+    crypto: CryptoProvider,
+}
+
+impl ServerCertVerifier for Only {
+    fn verify_server_cert(
+        &self,
+        key: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        let right = digest(key) == self.id;
+        right.then(ServerCertVerified::assertion).ok_or(CertificateError::ApplicationVerificationFailure.into())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        Err(Error::General("only TLS 1.3 is allowed".into()))
+    }
+
+    /// The server proves that it has the private key.
+    fn verify_tls13_signature(
+        &self,
+        text: &[u8],
+        key: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        let key = SubjectPublicKeyInfoDer::from(key.as_ref());
+        verify_tls13_signature_with_raw_key(text, &key, signature, &self.crypto.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.crypto.signature_verification_algorithms.supported_schemes()
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        true
+    }
+}
+
+/// A connection that ends when its time is over.
+struct Timed {
+    stream: TcpStream,
+    until: Instant,
+}
+
+impl Timed {
+    fn new(stream: TcpStream) -> io::Result<Self> {
+        stream.set_nodelay(true)?;
+        Ok(Self { stream, until: Instant::now() + PATIENCE })
+    }
+
+    fn left(&self) -> io::Result<Option<Duration>> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() { Err(io::ErrorKind::TimedOut.into()) } else { Ok(Some(left)) }
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(self.left()?)?;
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(self.left()?)?;
+        self.stream.write(bytes)
+    }
+    /// The TLS library sends its last words, such as a wrong version, in one call.
+    fn write_vectored(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+        self.stream.set_write_timeout(self.left()?)?;
+        self.stream.write_vectored(parts)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+trait Stream: Read + Write + Send {}
+impl<T: Read + Write + Send> Stream for T {}
+type Link = BufReader<Box<dyn Stream>>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Message<T> {
+    message: T,
+    /// How many bytes follow.
+    bytes: u64,
+}
+
+fn send(link: &mut Link, message: &impl Serialize, body: &[u8]) -> Result<()> {
+    let mut text = serde_json::to_vec(&Message { message, bytes: body.len() as u64 })?;
+    text.push(b'\n');
+    ensure!((text.len() + body.len()) as u64 <= LONGEST, "too much to send at once");
+    let stream = link.get_mut();
+    stream.write_all(&text)?;
+    stream.write_all(body)?;
+    Ok(stream.flush()?)
+}
+
+fn gone(error: io::Error) -> anyhow::Error {
+    match error.kind() {
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => anyhow!("the other side went away"),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => anyhow!("the other side does not answer"),
+        _ => error.into(),
+    }
+}
+
+fn line(link: &mut Link, limit: u64) -> Result<Vec<u8>> {
+    let mut line = Vec::new();
+    link.take(limit).read_until(b'\n', &mut line).map_err(gone)?;
+    ensure!(!line.is_empty(), "the other side went away");
+    ensure!(line.pop() == Some(b'\n'), "the other side sent too much");
+    Ok(line)
+}
+
+fn receive<T: DeserializeOwned>(link: &mut Link, limit: u64) -> Result<(T, Vec<u8>)> {
+    let text = line(link, limit)?;
+    let Message { message, bytes } = serde_json::from_slice(&text).context("cannot understand the other side")?;
+    ensure!(bytes <= limit, "the other side wants to send too much");
+    let mut body = Vec::new();
+    link.take(bytes).read_to_end(&mut body).map_err(gone)?;
+    ensure!(body.len() as u64 == bytes, "the other side went away");
+    Ok((message, body))
+}
+
+/// Say what a failed handshake means.
+fn explain(error: io::Error) -> anyhow::Error {
+    let text = match error.get_ref().and_then(|e| e.downcast_ref::<Error>()) {
+        Some(Error::AlertReceived(AlertDescription::NoApplicationProtocol) | Error::NoApplicationProtocol) => {
+            "the other side has another version of podly"
+        }
+        Some(Error::InvalidCertificate(_)) => "another server answered there",
+        _ => "cannot set up an encrypted connection",
+    };
+    anyhow!(error).context(text)
+}
+
+fn connect(address: &str, server: &str, protocol: &[u8]) -> Result<Link> {
+    let target = address.to_socket_addrs()?.next().context("unknown host")?;
+    let mut stream = Timed::new(TcpStream::connect_timeout(&target, Duration::from_secs(5))?)?;
+    let crypto = default_provider();
+    let mut config = ClientConfig::builder_with_provider(Arc::new(crypto.clone()))
+        .with_protocol_versions(&[&TLS13])?
+        .dangerous() // Only because it replaces the usual check for a certificate.
+        .with_custom_certificate_verifier(Arc::new(Only { id: server.into(), crypto }))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![protocol.into()];
+    config.resumption = Resumption::disabled();
+    let mut tls = ClientConnection::new(Arc::new(config), ServerName::try_from("podly")?)?;
+    while tls.is_handshaking() {
+        tls.complete_io(&mut stream).map_err(explain)?;
+    }
+    ensure!(tls.alpn_protocol() == Some(protocol), "the other side is not podly");
+    Ok(BufReader::new(Box::new(StreamOwned::new(tls, stream))))
+}
+
+/// Ask the server with this ID, at the first of these addresses where it answers.
+pub fn ask<Q: Serialize, R: DeserializeOwned>(
+    addresses: &str,
+    server: &str,
+    token: &str,
+    request: &Q,
+    body: &[u8],
+) -> Result<(R, Vec<u8>)> {
+    let mut problem = anyhow!("no address");
+    for address in addresses.split(',') {
+        match connect(address, server, PROTOCOL) {
+            Ok(mut link) => {
+                link.get_mut().write_all(format!("{token}\n").as_bytes())?;
+                send(&mut link, request, body)?;
+                return receive(&mut link, LONGEST);
+            }
+            Err(error) => problem = error.context(format!("cannot reach the server at {address}")),
+        }
+    }
+    Err(problem)
+}
+
+/// Somebody who connected to this server.
+pub struct Caller {
+    link: Link,
+    pub token: String,
+}
+
+impl Caller {
+    pub fn accept(stream: TcpStream, key: &Key) -> Result<Self> {
+        let mut stream = Timed::new(stream)?;
+        let mut config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_protocol_versions(&[&TLS13])?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(key.key.clone())));
+        config.alpn_protocols = vec![PROTOCOL.into()];
+        config.session_storage = Arc::new(NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+        let mut tls = ServerConnection::new(Arc::new(config))?;
+        while tls.is_handshaking() {
+            tls.complete_io(&mut stream).map_err(explain)?;
+        }
+        ensure!(tls.alpn_protocol() == Some(PROTOCOL), "the other side is not podly");
+        let mut link: Link = BufReader::new(Box::new(StreamOwned::new(tls, stream)));
+        let token = String::from_utf8(line(&mut link, 200)?)?;
+        Ok(Self { link, token })
+    }
+
+    /// Read the request. A stranger may only send a short one.
+    pub fn request<Q: DeserializeOwned>(&mut self, known: bool) -> Result<(Q, Vec<u8>)> {
+        receive(&mut self.link, if known { LONGEST } else { STRANGER })
+    }
+
+    pub fn answer(&mut self, reply: &impl Serialize, body: &[u8]) -> Result<()> {
+        send(&mut self.link, reply, body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::TcpListener, thread};
+
+    use super::*;
+
+    fn key() -> Key {
+        Key::load(&Key::generate().unwrap()).unwrap()
+    }
+
+    /// Let `client` do something with a server that repeats what it hears.
+    fn with_server<T>(known: bool, client: impl FnOnce(&str, &str) -> T) -> (T, Result<(String, String)>) {
+        let key = key();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (address, id) = (listener.local_addr().unwrap().to_string(), key.id.clone());
+        let server = thread::spawn(move || {
+            let mut caller = Caller::accept(listener.accept()?.0, &key)?;
+            let (request, body) = caller.request::<String>(known)?;
+            caller.answer(&request, &body)?;
+            Ok((caller.token, request))
+        });
+        (client(&address, &id), server.join().unwrap())
+    }
+
+    #[test]
+    fn a_request_and_its_bytes_arrive_unchanged() {
+        let bytes: Vec<u8> = (0..=255).cycle().take(3 << 20).collect();
+        let (answer, seen) = with_server(true, |address, id| {
+            // Nobody listens at the first address.
+            ask::<_, String>(&format!("127.0.0.1:1,{address}"), id, "token", &"line\nbreak", &bytes).unwrap()
+        });
+        assert_eq!((answer.0.as_str(), answer.1 == bytes), ("line\nbreak", true));
+        assert_eq!(seen.unwrap(), ("token".into(), "line\nbreak".into()));
+    }
+
+    #[test]
+    fn another_server_does_not_see_the_token() {
+        let (error, seen) =
+            with_server(true, |address, _| ask::<_, String>(address, &key().id, "token", &"", &[]).unwrap_err());
+        assert!(format!("{error:#}").contains("another server answered"), "{error:#}");
+        assert!(seen.is_err());
+    }
+
+    #[test]
+    fn another_version_says_so() {
+        let (error, seen) = with_server(true, |address, id| connect(address, id, b"podly/0").err().unwrap());
+        assert!(format!("{error:#}").contains("another version of podly"), "{error:#}");
+        assert!(seen.is_err());
+    }
+
+    #[test]
+    fn a_lost_connection_says_so() {
+        let key = key();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (address, id) = (listener.local_addr().unwrap().to_string(), key.id.clone());
+        let server = thread::spawn(move || drop(Caller::accept(listener.accept().unwrap().0, &key).unwrap()));
+        let error = ask::<_, String>(&address, &id, "", &"", &[]).unwrap_err();
+        assert_eq!(format!("{error:#}"), "the other side went away");
+        server.join().unwrap();
+        assert_eq!(gone(io::ErrorKind::TimedOut.into()).to_string(), "the other side does not answer");
+    }
+
+    #[test]
+    fn strangers_are_cut_off() {
+        let (_, seen) = with_server(true, |address, _| {
+            TcpStream::connect(address).unwrap().write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        });
+        assert!(seen.is_err());
+        let long = "x".repeat(5000);
+        let (_, seen) = with_server(false, |address, id| ask::<_, String>(address, id, "", &long, &[]).map(|_| ()));
+        assert!(format!("{:#}", seen.unwrap_err()).contains("too much"));
+        let (_, seen) =
+            with_server(false, |address, id| ask::<_, String>(address, id, "", &"", long.as_bytes()).map(|_| ()));
+        assert!(format!("{:#}", seen.unwrap_err()).contains("too much"));
+        let (_, seen) = with_server(true, |address, id| ask::<_, String>(address, id, &long, &"", &[]).map(|_| ()));
+        assert!(format!("{:#}", seen.unwrap_err()).contains("too much"));
+    }
+
+    #[test]
+    fn a_slow_talker_runs_out_of_time() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut slow = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut timed = Timed::new(listener.accept().unwrap().0).unwrap();
+        timed.until = Instant::now() + Duration::from_millis(300);
+        let talk = thread::spawn(move || {
+            while slow.write_all(b"x").is_ok() {
+                thread::sleep(Duration::from_millis(20))
+            }
+        });
+        let start = Instant::now();
+        let error = io::copy(&mut timed, &mut io::sink()).unwrap_err();
+        assert!(matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(timed);
+        talk.join().unwrap();
+    }
+}

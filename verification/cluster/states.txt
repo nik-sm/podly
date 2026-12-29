@@ -1,0 +1,2 @@
+1 worker, 2 keys: 19683 states
+2 workers, 3 keys: 446609 states

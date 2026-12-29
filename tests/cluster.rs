@@ -1,0 +1,591 @@
+//! The new cluster with real processes and containers. Every test kills
+//! something and then compares what podly says with what really happened.
+//!
+//! The witness is a folder that podly knows nothing about. Each script adds a
+//! line there when it starts and when it ends.
+#![cfg(target_os = "linux")]
+
+#[path = "support/program.rs"]
+mod program;
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+use tempfile::TempDir;
+
+/// Machines in one folder. A machine has a server or a worker, or both.
+struct Lab {
+    dir: TempDir,
+    /// Podman knows the containers of all tests, so their names must differ.
+    tag: String,
+    running: Vec<(String, Child)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Status {
+    state: String,
+    reason: String,
+}
+
+/// Gives up after 40 seconds, or after `PODLY_TEST_PATIENCE`.
+fn wait<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+    let patience = std::env::var("PODLY_TEST_PATIENCE").map_or(40, |seconds| seconds.parse().unwrap());
+    let start = Instant::now();
+    loop {
+        if let Some(value) = ready() {
+            return value;
+        }
+        assert!(start.elapsed() < Duration::from_secs(patience), "waited too long: {what}");
+        sleep(Duration::from_millis(25));
+    }
+}
+
+impl Lab {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("bin")).unwrap();
+        fs::create_dir(dir.path().join("witness")).unwrap();
+        let podman = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("podman"))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| "podman".into());
+        // Give each container the witness, behind podly's back. WITHOUT leaves
+        // out an option, as if Podman did not know it.
+        let (podman, witness) = (podman.display(), dir.path().join("witness"));
+        let text = format!(
+            "#!/bin/sh
+if [ \"$1\" = run ]; then
+    shift
+    for arg; do shift; [ \"$arg\" = \"$WITHOUT\" ] || set -- \"$@\" \"$arg\"; done
+    exec {podman} run --volume={}:/witness \"$@\"
+fi
+exec {podman} \"$@\"
+",
+            witness.display()
+        );
+        program::write_program(&dir.path().join("bin/podman"), &text);
+        let tag = format!("{:08x}", fastrand::u32(..));
+        Self { dir, tag, running: Vec::new() }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    fn command(&self, machine: &str, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_podly"));
+        let path = std::env::var("PATH").unwrap();
+        command
+            .env("PODLY_STATE_DIR", self.path(machine))
+            .env("PATH", format!("{}:{path}", self.path("bin").display()))
+            .env_remove("PODLY_CRASH")
+            .arg("next")
+            .args(args);
+        command
+    }
+
+    fn ask(&self, machine: &str, args: &[&str]) -> Output {
+        self.command(machine, args).stdin(Stdio::null()).output().unwrap()
+    }
+
+    fn run(&self, machine: &str, args: &[&str]) -> String {
+        let out = self.ask(machine, args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn start(&mut self, machine: &str, args: &[&str], crash: &str) {
+        let log = fs::File::options().create(true).append(true).open(self.path(&format!("{machine}.log"))).unwrap();
+        let mut command = self.command(machine, args);
+        command.env("PODLY_CRASH", crash).stdin(Stdio::null());
+        let child = command.stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap();
+        self.running.push((machine.into(), child));
+    }
+
+    fn serve(&mut self, machine: &str, crash: &str) {
+        // A server that starts again must be where its workers look for it.
+        let member = self.path(machine).join("cluster/client/server.json");
+        let address = fs::read_to_string(&member).ok().and_then(|text| {
+            Some(serde_json::from_str::<serde_json::Value>(&text).unwrap()["addresses"].as_str()?.to_owned())
+        });
+        let _ = fs::remove_file(&member);
+        self.start(machine, &["serve", "--listen", address.as_deref().unwrap_or("127.0.0.1:0")], crash);
+        wait("the server starts", || member.exists().then_some(()));
+        wait("the server answers", || self.ask(machine, &["status"]).status.success().then_some(()));
+    }
+
+    fn join(&self, server: &str, worker: &str) {
+        let invitation = self.run(server, &["invite"]);
+        let mut join = self.command(worker, &["join", "--name", worker]);
+        let mut join = join.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        writeln!(join.stdin.take().unwrap(), "{invitation}").unwrap();
+        assert!(join.wait().unwrap().success());
+    }
+
+    fn work(&mut self, machine: &str, slots: usize, crash: &str) {
+        let count = || self.log(machine).matches("ready for").count();
+        let before = count();
+        let image = std::env::var("PODLY_TEST_IMAGE").unwrap_or_else(|_| "localhost/podly-base".into());
+        self.start(machine, &["work", "--slots", &slots.to_string(), "--image", &image], crash);
+        wait("the worker is ready", || (self.log(machine).matches("ready for").count() > before).then_some(()));
+    }
+
+    fn log(&self, machine: &str) -> String {
+        fs::read_to_string(self.path(&format!("{machine}.log"))).unwrap_or_default()
+    }
+
+    fn kill(&mut self, machine: &str) {
+        let place = self.running.iter().position(|(name, _)| name == machine).expect("not running");
+        let mut child = self.running.remove(place).1;
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    /// Wait until a process has ended by itself.
+    fn crashed(&mut self, machine: &str) {
+        let place = self.running.iter().position(|(name, _)| name == machine).expect("not running");
+        let mut child = self.running.remove(place).1;
+        let status = wait("the crash", || child.try_wait().unwrap());
+        assert!(!status.success());
+    }
+
+    fn id(&self, job: &str) -> String {
+        format!("{job}-{}", self.tag)
+    }
+
+    /// Prints ten numbered lines for each second.
+    fn submit(&self, server: &str, id: &str, tenths: u32) -> Output {
+        let script = format!(
+            "echo {id} >>/witness/starts\ni=0\nwhile [ $i -lt {tenths} ]; do echo {id} $i; i=$((i+1)); sleep 0.1; done\necho {id} >>/witness/ends"
+        );
+        self.ask(server, &["submit", "--id", &self.id(id), &script])
+    }
+
+    fn output(id: &str, tenths: u32) -> String {
+        (0..tenths).map(|i| format!("{id} {i}\n")).collect()
+    }
+
+    fn seen(&self, file: &str, id: &str) -> usize {
+        let text = fs::read_to_string(self.path("witness").join(file)).unwrap_or_default();
+        text.lines().filter(|line| *line == id).count()
+    }
+
+    fn started(&self, id: &str) {
+        wait("the job starts", || (self.seen("starts", id) > 0).then_some(()));
+    }
+
+    fn status(&self, server: &str, id: &str) -> Option<Status> {
+        let out = self.ask(server, &["status", "--json"]);
+        let all: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).ok()?;
+        let job = all.into_iter().find(|job| job["id"] == self.id(id).as_str())?;
+        let text = |key: &str| job[key].as_str().unwrap().to_owned();
+        Some(Status { state: text("state"), reason: text("reason") })
+    }
+
+    /// Wait for the end of a job, and check that it is true.
+    fn end(&self, server: &str, id: &str, tenths: u32) -> Status {
+        let over = ["succeeded", "failed", "not started"];
+        let status = wait(&format!("{id} ends, {:?}", self.status(server, id)), || {
+            self.status(server, id).filter(|status| over.contains(&status.state.as_str()))
+        });
+        let (starts, ends) = (self.seen("starts", id), self.seen("ends", id));
+        assert!(starts <= 1, "{id} started {starts} times");
+        assert!(status.state != "not started" || starts == 0, "{id} did start");
+        if status.state == "succeeded" {
+            assert_eq!((starts, ends), (1, 1), "{id} did not succeed");
+            let complete = Self::output(id, tenths);
+            wait(&format!("all output of {id}"), || {
+                (self.run(server, &["log", &self.id(id)]) + "\n" == complete).then_some(())
+            });
+        }
+        // Whatever it says, nothing may go on.
+        sleep(Duration::from_millis(300));
+        assert_eq!((self.seen("starts", id), self.seen("ends", id)), (starts, ends), "{id} went on after its end");
+        assert!(!self.container_exists(id));
+        status
+    }
+
+    fn container_exists(&self, id: &str) -> bool {
+        Command::new(self.path("bin/podman"))
+            .args(["container", "exists", &format!("podlyjob-{}", self.id(id))])
+            .status()
+            .unwrap()
+            .success()
+    }
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        for (_, child) in &mut self.running {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for machine in ["oak", "elm"] {
+            for job in fs::read_dir(self.path(machine).join("cluster/worker/jobs")).into_iter().flatten().flatten() {
+                let name = format!("podlyjob-{}", job.file_name().display());
+                let _ = Command::new("podman").args(["rm", "-f", "-t0", &name]).output();
+            }
+        }
+        if std::thread::panicking() {
+            for machine in ["s1", "s2", "oak", "elm"] {
+                eprintln!("--- {machine}\n{}", self.log(machine));
+            }
+        }
+    }
+}
+
+fn succeeded(status: &Status) -> bool {
+    status.state == "succeeded" && status.reason == "exit code 0"
+}
+
+/// This one needs no Podman.
+#[test]
+fn strangers_cannot_use_up_the_server() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    let member = fs::read_to_string(lab.path("s1/cluster/client/server.json")).unwrap();
+    let member: serde_json::Value = serde_json::from_str(&member).unwrap();
+    let address = member["addresses"].as_str().unwrap();
+    let threads = || {
+        let process = lab.running[0].1.id();
+        fs::read_dir(format!("/proc/{process}/task")).unwrap().count()
+    };
+    let idle: Vec<_> = (0..200).map(|_| std::net::TcpStream::connect(address).unwrap()).collect();
+    // The server drops all but 64 of them at once.
+    wait("only some are left", || (threads() <= 70).then_some(()));
+    assert!(threads() >= 60 && !lab.ask("s1", &["status"]).status.success(), "{}", threads());
+    drop(idle);
+    wait("the server answers again", || lab.ask("s1", &["status"]).status.success().then_some(()));
+}
+
+/// The first milestone of the redesign.
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_job_survives_the_complete_loss_of_its_server() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    assert!(lab.submit("s1", "early", 3).status.success());
+    assert!(lab.submit("s1", "long", 40).status.success());
+    assert!(lab.submit("s1", "waiting", 1).status.success());
+    lab.started("long");
+    sleep(Duration::from_millis(700)); // The worker copies the list.
+    lab.kill("s1");
+    fs::remove_dir_all(lab.path("s1")).unwrap();
+
+    lab.serve("s2", "");
+    lab.kill("oak");
+    lab.join("s2", "oak");
+    lab.work("oak", 1, "");
+    assert_eq!(wait("s2 hears of it", || lab.status("s2", "long")).state, "running");
+    assert!(succeeded(&lab.end("s2", "long", 40)), "a running job goes on");
+    assert!(succeeded(&lab.end("s2", "early", 3)), "an old result is still there");
+    let lost = lab.status("s2", "waiting").unwrap();
+    assert!(lost.state == "lost" && lost.reason.contains("do not have it: oak"), "{lost:?}");
+    assert_eq!(lab.seen("starts", "waiting"), 0);
+    // Work goes on with the new server.
+    assert!(lab.submit("s2", "again", 1).status.success());
+    assert!(succeeded(&lab.end("s2", "again", 1)));
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_job_can_end_while_there_is_no_server() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    assert!(lab.submit("s1", "job", 10).status.success());
+    lab.started("job");
+    lab.kill("s1");
+    wait("the job ends", || (lab.seen("ends", "job") > 0).then_some(()));
+    sleep(Duration::from_millis(500));
+    // The same server comes back and hears about it.
+    lab.serve("s1", "");
+    assert!(succeeded(&lab.end("s1", "job", 10)));
+}
+
+/// End each process at each step where a crash could matter, and start it again.
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_crash_at_any_step_neither_repeats_a_job_nor_makes_podly_lie() {
+    // Where, who crashes, how the job ends, and how often it starts.
+    let steps = [
+        ("submitted", "s1", "succeeded", 1),
+        ("granted", "s1", "succeeded", 1),
+        ("learned", "s1", "succeeded", 1),
+        ("prepared", "oak", "succeeded", 1),
+        ("accepted", "oak", "failed", 0),
+        ("launched", "oak", "succeeded", 1),
+        ("finished", "oak", "succeeded", 1),
+        ("helping", "helper", "failed", 0),
+        ("ended", "helper", "failed", 1),
+    ];
+    std::thread::scope(|scope| {
+        for (step, who, state, starts) in steps {
+            scope.spawn(move || {
+                let mut lab = Lab::new();
+                lab.serve("s1", if who == "s1" { step } else { "" });
+                lab.join("s1", "oak");
+                // The worker also starts a helper to check Podman. Spare that one.
+                let crash = if who == "helper" { format!("{step} {}", lab.id("job")) } else { step.into() };
+                lab.work("oak", 1, if who == "s1" { "" } else { &crash });
+                let sent = lab.submit("s1", "job", 5);
+                assert_eq!(sent.status.success(), step != "submitted", "{step}");
+                if who != "helper" {
+                    lab.crashed(who);
+                    if who == "s1" { lab.serve("s1", "") } else { lab.work("oak", 1, "") }
+                }
+                if step == "submitted" {
+                    assert!(lab.submit("s1", "job", 5).status.success(), "the client asks again");
+                }
+                let end = lab.end("s1", "job", 5);
+                assert_eq!((end.state.as_str(), lab.seen("starts", "job")), (state, starts), "{step}: {end:?}");
+            });
+        }
+    });
+}
+
+/// Kill the server and the worker again and again while they are busy.
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn random_crashes_neither_repeat_a_job_nor_make_podly_lie() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 4, "");
+    let jobs: Vec<_> = (0..24).map(|n| (format!("job-{n}"), 2 + n % 7)).collect();
+    for (id, tenths) in &jobs {
+        assert!(lab.submit("s1", id, *tenths).status.success());
+    }
+    let seed = fastrand::u64(..);
+    println!("seed {seed}");
+    let mut random = fastrand::Rng::with_seed(seed);
+    for _ in 0..12 {
+        sleep(Duration::from_millis(random.u64(0..400)));
+        if random.bool() {
+            lab.kill("s1");
+            lab.serve("s1", "");
+        } else {
+            lab.kill("oak");
+            lab.work("oak", 4, "");
+        }
+    }
+    let ends: Vec<_> = jobs.iter().map(|(id, tenths)| lab.end("s1", id, *tenths)).collect();
+    let good = ends.iter().filter(|end| succeeded(end)).count();
+    assert!(good >= 18, "only {good} of 24 jobs succeeded with seed {seed}: {ends:?}");
+}
+
+/// Kill what runs the job: the helper, Podman, the container or all of them.
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_job_ends_whatever_happens_to_its_processes() {
+    let find = |pattern: &str| -> Vec<String> {
+        let out = Command::new("pgrep").args(["-f", pattern]).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().lines().map(Into::into).collect()
+    };
+    let kill = |processes: Vec<String>| {
+        assert!(!processes.is_empty());
+        assert!(Command::new("kill").arg("-9").args(processes).status().unwrap().success());
+    };
+    std::thread::scope(|scope| {
+        for victim in ["helper", "podman", "both", "container", "shutdown", "nothing"] {
+            scope.spawn(move || {
+                let mut lab = Lab::new();
+                lab.serve("s1", "");
+                lab.join("s1", "oak");
+                lab.work("oak", 1, "");
+                let id = format!("job-{victim}");
+                if victim == "shutdown" {
+                    // A job that ends well when it is told to stop. That is no success.
+                    let script = format!("echo {id} >>/witness/starts\ntrap 'exit 0' TERM\nsleep 30 & wait");
+                    lab.run("s1", &["submit", "--id", &lab.id(&id), &script]);
+                } else {
+                    assert!(lab.submit("s1", &id, 10).status.success());
+                }
+                lab.started(&id);
+                let full = lab.id(&id);
+                let helper = format!("job-helper .*{full}");
+                let podman = format!("^[^ ]*podman .*run .*--name=podlyjob-{full}");
+                match victim {
+                    "helper" => kill(find(&helper).into_iter().filter(|pid| !find(&podman).contains(pid)).collect()),
+                    "podman" => kill(find(&podman)),
+                    "both" => kill([find(&helper), find(&podman)].concat()),
+                    "shutdown" => {
+                        let all = [find(&helper), find(&podman)].concat();
+                        assert!(Command::new("kill").args(all).status().unwrap().success());
+                        let end = lab.end("s1", &id, 10);
+                        assert_eq!((end.state.as_str(), end.reason.as_str()), ("failed", "interrupted"));
+                        return;
+                    }
+                    "container" => {
+                        let name = format!("podlyjob-{full}");
+                        assert!(Command::new("podman").args(["rm", "-f", "-t0", &name]).status().unwrap().success());
+                    }
+                    _ => {}
+                }
+                let end = lab.end("s1", &id, 10);
+                assert_eq!(succeeded(&end), victim == "nothing", "{victim}: {end:?}");
+            });
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_job_ends_when_it_is_canceled_or_takes_too_long() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 2, "");
+    let submit = |name: &str, timeout, rest: &str| {
+        let script = format!("echo {name} >>/witness/starts\n{rest}");
+        lab.run("s1", &["submit", "--id", &lab.id(name), "--timeout", timeout, &script]);
+    };
+    submit("slow", "2", "trap 'exit 0' TERM; sleep 30 & wait");
+    submit("unwanted", "60", "trap 'exit 0' TERM; sleep 30 & wait");
+    submit("never", "60", "");
+    lab.started("unwanted");
+    lab.run("s1", &["cancel", &lab.id("never")]);
+    lab.run("s1", &["cancel", &lab.id("unwanted")]);
+    let end = |id| lab.end("s1", id, 0);
+    // Both ended with exit code 0 when they were told to stop. That is no success.
+    assert_eq!(end("slow"), Status { state: "failed".into(), reason: "stopped at its time limit".into() });
+    assert_eq!(end("unwanted"), Status { state: "failed".into(), reason: "canceled".into() });
+    assert_eq!(end("never"), Status { state: "not started".into(), reason: "canceled".into() });
+    assert!(!lab.ask("s1", &["cancel", &lab.id("never")]).status.success());
+    // Nothing is left of the processes that the worker started.
+    let worker = lab.running.iter().find(|(name, _)| name == "oak").unwrap().1.id();
+    wait("the worker cleans up", || {
+        let children = Command::new("pgrep").args(["-P", &worker.to_string()]).output().unwrap();
+        children.stdout.is_empty().then_some(())
+    });
+}
+
+/// Two servers at once. The old one still has a waiting job.
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn an_old_server_that_goes_on_does_no_harm() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.join("s1", "elm");
+    lab.work("oak", 1, "");
+    assert!(lab.submit("s1", "first", 20).status.success());
+    assert!(lab.submit("s1", "second", 1).status.success());
+    lab.started("first");
+    sleep(Duration::from_millis(700));
+    lab.serve("s2", "");
+    lab.kill("oak");
+    lab.join("s2", "oak");
+    lab.work("oak", 1, "");
+    assert!(succeeded(&lab.end("s2", "first", 20)));
+    assert_eq!(lab.status("s2", "second").unwrap().state, "lost");
+    // Only now a worker of the old server takes it. The new one never does.
+    lab.work("elm", 1, "");
+    assert!(succeeded(&lab.end("s1", "second", 1)));
+    assert_eq!(lab.status("s2", "second").unwrap().state, "lost");
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_job_is_lost_if_its_worker_is_gone_for_good() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    assert!(lab.submit("s1", "job", 30).status.success());
+    let is = |lab: &Lab, state: &str| lab.status("s1", "job").is_some_and(|job| job.state == state);
+    wait("the server hears of it", || is(&lab, "running").then_some(()));
+    lab.kill("oak");
+    assert!(is(&lab, "running"), "nobody knows better yet");
+    lab.run("s1", &["remove", "oak"]);
+    assert_eq!(lab.status("s1", "job").unwrap().state, "lost");
+    // A server that starts again knows nothing about workers that do not ask.
+    lab.kill("s1");
+    lab.serve("s1", "");
+    assert_eq!(lab.status("s1", "job").unwrap().state, "lost");
+    // Another worker does not get the job.
+    lab.join("s1", "elm");
+    lab.work("elm", 1, "");
+    assert!(lab.submit("s1", "next", 1).status.success());
+    assert!(succeeded(&lab.end("s1", "next", 1)));
+    assert_eq!((lab.status("s1", "job").unwrap().state.as_str(), lab.seen("starts", "job")), ("lost", 1));
+}
+
+/// As if an update of Podman had broken something.
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_worker_takes_no_jobs_if_podman_does_not_isolate_them() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    let image = std::env::var("PODLY_TEST_IMAGE").unwrap_or_else(|_| "localhost/podly-base".into());
+    let refused = |without: &str, image: &str| -> String {
+        let mut worker = lab.command("oak", &["work", "--image", image]);
+        let worker = worker.env("WITHOUT", without).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut worker = worker.spawn().unwrap();
+        let ended = wait_or_kill(&mut worker);
+        let mut text = String::new();
+        worker.stderr.take().unwrap().read_to_string(&mut text).unwrap();
+        assert!(ended, "the worker did not notice that Podman ignores {without}");
+        text
+    };
+    let mut options = vec!["--network=none", "--read-only", "--cap-drop=all"];
+    // Podly's own sandbox takes this away from everything inside.
+    if !fs::read_to_string("/proc/self/status").unwrap().contains("NoNewPrivs:\t1") {
+        options.push("--security-opt=no-new-privileges");
+    }
+    for option in options {
+        assert!(refused(option, &image).contains("does not isolate jobs as expected"), "{option}");
+    }
+    assert!(refused("", "localhost/podly-no-such-image").contains("podly-no-such-image"));
+}
+
+/// Whether a process ends by itself within a few seconds.
+fn wait_or_kill(process: &mut Child) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if process.try_wait().unwrap().is_some() {
+            return true;
+        }
+        sleep(Duration::from_millis(25));
+    }
+    process.kill().unwrap();
+    process.wait().unwrap();
+    false
+}
+
+/// The one thing that nobody may do.
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_server_restored_from_a_copy_stops_granting_jobs() {
+    let copy = |from: &Path, to: &Path| {
+        assert!(Command::new("cp").arg("-a").args([from, to]).status().unwrap().success());
+    };
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    assert!(lab.submit("s1", "job", 20).status.success());
+    lab.kill("s1");
+    copy(&lab.path("s1"), &lab.path("backup"));
+    lab.serve("s1", "");
+    lab.work("oak", 1, "");
+    lab.started("job");
+    lab.kill("s1");
+    fs::remove_dir_all(lab.path("s1")).unwrap();
+    copy(&lab.path("backup"), &lab.path("s1"));
+    lab.serve("s1", "");
+    wait("the server notices", || lab.log("oak").contains("restored from a copy").then_some(()));
+    lab.join("s1", "elm");
+    lab.work("elm", 1, "");
+    wait("no job for elm", || lab.log("elm").contains("restored from a copy").then_some(()));
+    wait("the job ends", || (lab.seen("ends", "job") > 0).then_some(()));
+    assert_eq!(lab.seen("starts", "job"), 1);
+}

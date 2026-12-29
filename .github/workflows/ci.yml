@@ -60,6 +60,8 @@ jobs:
         run: |
           target="$(uname -m)-unknown-linux-musl"
           rustup target add "$target"
+          # SQLite is written in C.
+          sudo apt-get update && sudo apt-get install --yes musl-tools
           cargo build --locked --target "$target"
           export PODLY_BIN="$PWD/target/$target/debug/podly"
           (sleep 12; printf q) | timeout 60 script -qec 'stty cols 120 rows 40; bash examples/demo.sh' demo.txt
@@ -86,6 +88,9 @@ jobs:
       - name: Mailbox identity across sandbox re-entry
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         run: cargo test --locked --test podman retargeted_mailbox_requires_restart -- --ignored
+      - name: Crash tests of the new cluster
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        run: timeout 300 cargo test --locked --test cluster -- --ignored
       - name: Job isolation
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         run: cargo test --locked --test task_isolation -- --include-ignored

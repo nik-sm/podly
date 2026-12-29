@@ -1,0 +1,136 @@
+//! Records of jobs in a SQLite file. Every write is one statement. It happens
+//! completely or not at all, and is on disk before the call returns.
+use std::path::Path;
+
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, Params, params};
+
+use super::Job;
+
+/// Change this with the tables, and convert older files.
+const VERSION: i64 = 1;
+
+/// The triggers hold even if the rest of podly has a mistake.
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY, server TEXT NOT NULL, spec TEXT NOT NULL,
+    canceled INTEGER NOT NULL, worker TEXT, "end" TEXT,
+    changed INTEGER NOT NULL UNIQUE
+) STRICT;
+CREATE INDEX IF NOT EXISTS open_jobs ON jobs (id) WHERE "end" IS NULL;
+CREATE TRIGGER IF NOT EXISTS keep_jobs BEFORE DELETE ON jobs
+BEGIN SELECT raise(ABORT, 'a job is never deleted'); END;
+CREATE TRIGGER IF NOT EXISTS keep_facts BEFORE UPDATE ON jobs
+WHEN (old.worker IS NOT NULL AND new.worker IS NOT old.worker)
+    OR (old."end" IS NOT NULL AND new."end" IS NOT old."end")
+BEGIN SELECT raise(ABORT, 'a grant or an end never changes'); END;
+"#;
+
+/// Used by a server for its list, by a worker for its journal, and by a worker
+/// for its copy of the server's list.
+pub struct Store(pub(super) Connection);
+
+type Columns = (String, String, String, bool, Option<String>, Option<String>, i64);
+
+fn job((id, server, spec, canceled, worker, end, _): Columns) -> Result<Job> {
+    let end = end.map(|end| serde_json::from_str(&end)).transpose().with_context(|| format!("damaged job {id}"))?;
+    Ok(Job { id, server, spec, canceled, worker, end })
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let store = Connection::open(path)
+            .and_then(Self::set_up)
+            .with_context(|| format!("cannot open {}. Is podly already running there?", path.display()))?;
+        let version: i64 = store.0.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        ensure!(version == VERSION, "{} was made by another version of podly", path.display());
+        Ok(store)
+    }
+
+    pub(super) fn set_up(db: Connection) -> rusqlite::Result<Self> {
+        // One process at a time. The lock ends with the process, however it ends.
+        db.pragma_update(None, "locking_mode", "exclusive")?;
+        db.pragma_update(None, "journal_mode", "wal")?;
+        db.pragma_update(None, "synchronous", "full")?;
+        db.pragma_update(None, "fullfsync", true)?; // Only macOS needs this.
+        if !db.table_exists(None, "jobs")? {
+            db.execute_batch(SCHEMA)?;
+            db.pragma_update(None, "user_version", VERSION)?;
+        }
+        Ok(Self(db))
+    }
+
+    fn select(&self, which: &str, params: impl Params) -> Result<Vec<Job>> {
+        let mut query = self.0.prepare_cached(&format!("SELECT * FROM jobs {which}"))?;
+        query.query_map(params, |row| Columns::try_from(row))?.map(|row| job(row?)).collect()
+    }
+
+    pub fn jobs(&self) -> Result<Vec<Job>> {
+        self.select("ORDER BY rowid", [])
+    }
+
+    /// Jobs without an end, oldest first.
+    pub fn open_jobs(&self) -> Result<Vec<Job>> {
+        self.select(r#"WHERE "end" IS NULL ORDER BY rowid"#, [])
+    }
+
+    /// Some of the jobs that changed after `seen`, and what to ask for next time.
+    pub fn changes(&self, seen: i64) -> Result<(Vec<Job>, i64)> {
+        let mut jobs = self.select("WHERE changed > ? ORDER BY changed LIMIT 500", [seen])?;
+        shorten(&mut jobs);
+        let last = jobs
+            .last()
+            .map(|job| self.0.query_row("SELECT changed FROM jobs WHERE id = ?", [&job.id], |row| row.get(0)));
+        Ok((jobs, last.transpose()?.unwrap_or(seen)))
+    }
+
+    /// Do all of this or nothing. It is also much faster than one by one.
+    pub(super) fn together<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.0.execute_batch("BEGIN IMMEDIATE")?;
+        let result = work(self);
+        self.0.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+        result
+    }
+
+    /// Keep copies of records. They do not need the command of a job that is over.
+    pub fn copy(&mut self, news: &[Job]) -> Result<()> {
+        self.together(|store| {
+            for news in news {
+                let mut known = store.get(&news.id)?.unwrap_or_else(|| news.clone());
+                known.learn(news)?;
+                if known.end.is_some() {
+                    known.spec.clear();
+                }
+                store.put(&known)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<Job>> {
+        let mut query = self.0.prepare_cached("SELECT * FROM jobs WHERE id = ?")?;
+        query.query_row([id], |row| Columns::try_from(row)).optional()?.map(job).transpose()
+    }
+
+    pub(super) fn put(&mut self, job: &Job) -> Result<()> {
+        let end = job.end.as_ref().map(serde_json::to_string).transpose()?;
+        let mut write = self.0.prepare_cached(
+            r#"INSERT INTO jobs SELECT ?1, ?2, ?3, ?4, ?5, ?6, coalesce(max(changed), 0) + 1 FROM jobs WHERE true
+               ON CONFLICT (id) DO UPDATE
+               SET spec = ?3, canceled = ?4, worker = ?5, "end" = ?6, changed = excluded.changed"#,
+        )?;
+        write.execute(params![job.id, job.server, job.spec, job.canceled, job.worker, end])?;
+        Ok(())
+    }
+}
+
+/// Keep as many jobs as fit into one message.
+pub(super) fn shorten(jobs: &mut Vec<Job>) {
+    let mut size = 0;
+    let fits = jobs.iter().take_while(|job| {
+        size += 1000 + job.spec.len();
+        size < 4 << 20
+    });
+    let count = fits.count().max(1);
+    jobs.truncate(count);
+}

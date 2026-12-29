@@ -4,6 +4,8 @@
 pub mod assets;
 pub mod cli;
 #[cfg(target_os = "linux")]
+pub mod cluster;
+#[cfg(target_os = "linux")]
 pub mod cluster_cmd;
 pub mod config;
 mod db;

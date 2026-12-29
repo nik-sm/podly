@@ -1,6 +1,7 @@
 pub(crate) mod after;
 pub(crate) mod inputs;
 mod names;
+pub(crate) use names::unique as unique_id;
 pub(crate) mod worktree;
 
 use std::{

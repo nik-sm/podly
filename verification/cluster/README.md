@@ -1,0 +1,76 @@
+# The cluster protocol
+
+The rules of the [new cluster](../../docs/cluster-redesign.md) for starting a job at most once. For now it runs under the hidden command `podly next`.
+
+- [Cluster.tla](Cluster.tla) defines every step of the servers and workers, and every failure. TLC visits all states of a small cluster: two workers, two servers one after the other, one job, one cancellation and an old copy of the job list. It then removes each rule once and must find a counterexample.
+- [src/cluster](../../src/cluster/mod.rs) is the real code. [Its tests](../../src/cluster/tests.rs) take it through the same cluster, with real SQLite databases, and must reach exactly as many states. Both read the numbers in [states.txt](states.txt).
+- [The crash tests](../../tests/cluster.rs) run real processes and containers, and kill them at each step and at random moments. Each script adds a line to a file that Podly does not know. So the tests can compare what Podly says with what really happened.
+- `cargo mutants` puts small mistakes into the rules. A test must notice each one.
+
+```sh
+./verification/check.sh cluster        # the model, under a minute
+cargo test --locked --lib cluster::    # the rules in Rust
+cargo test --locked --test cluster -- --ignored    # the crash tests. They need rootless Podman and `podly build`,
+                                                    # or another image in PODLY_TEST_IMAGE
+cargo mutants -j 4                     # do the tests notice mistakes? A few minutes. Install it with `cargo install --locked cargo-mutants`
+```
+
+If you change a rule, change the model first. TLC then reports the new number of states.
+
+## Promises
+
+| Name | Promise |
+|---|---|
+| `Once` | A job starts at most once, on all workers together |
+| `Over` | Once a server shows how a job ended, nothing of the job runs, and it never starts again |
+| `Never` | A job shown as "not started" never ran and never will |
+| `Honest` | A job shown as succeeded did succeed |
+| `Agree` | No two servers show different ends of one job |
+| `Final` | A server never takes back an end that it has shown |
+| `Certain` | If every worker has joined a new server and none has a job of the old one, that job has not started |
+
+"Failed" promises less. After a crash or a power failure it can mean that the job never ran, or that it succeeded and the proof is lost.
+
+## Rules
+
+| Rule | Without it | Shortest example |
+|---|---|---|
+| Only the server that accepted a job can grant it | Second start | `adopt`, 15 steps |
+| A job is granted once, even if nobody answers | Second start | `regrant`, 13 |
+| The grant is on disk before the server sends it | Second start | `sendFirst`, 11 |
+| The journal entry is on disk before the worker launches the job | Second start | `startFirst`, 10 |
+| The permission to launch is only in memory. A restarted worker does not get it back | Second start | `relaunch`, 10 |
+| A worker reports an end only when no launcher and no process is left | A job runs after its end | `concludeEarly`, 9 |
+| "Not started" needs proof. An empty process list is no proof | A false "not started" | `guess`, 11 |
+| Only the server that accepted a job can cancel it for good | A false "not started" | `cancelFinal`, 10 |
+| A late report never replaces a result | A result disappears | `overwrite`, 10 |
+
+## Assumptions
+
+1. A folder of a server or worker can be lost at any time. **It never returns to an older state, and is never used twice.** A restored backup, a copied folder and a virtual machine snapshot all break this, and a job can then start twice (`oldServer`, `oldWorker`). For the same reason, cleanup deletes files but never the record of a job.
+2. What is committed survives a power failure.
+3. Random IDs and tokens are unique, and nobody can guess a token.
+4. One `podman run` starts at most one container, and Podman never restarts it.
+5. A lock is free only when all processes that inherited it have ended. After `podman rm --force`, `podman container exists` is right.
+6. `podman run` returns exit code 0 only if the script did.
+
+**Not assumed:** that an old server has stopped, that messages arrive, or that clocks are right.
+
+## From the model to the code
+
+| Model | Code |
+|---|---|
+| `origin` | `Job::server`. Every record names the server that accepted the job |
+| `rows`, `copies` | The table `jobs` of a server, and of a worker's copy of the list |
+| `grants` | `Server::granted`, sent only after `Server::grant` has returned |
+| `said` | The records in a worker's journal. `Server::learn` adds them to the list, if the worker proves that it had the job |
+| `Read` | `Server::learn` with a record from a copy. It does not say how a job ended |
+| `key` | The digest of the worker's token. `Journal::join` makes a token, and `Journal::joined` puts it to use |
+| `jobs`, `permit` | The table `jobs` of the journal, and the `Permit` that `Journal::accept` returns |
+| `flight`, `proc` | The lock on the job's folder, held by the helper and by Podman, and then the container |
+| `Conclude` | `Containers::look` returns a `Gone` if the lock is free and the container is gone. Only that allows `Journal::finish` |
+| `starts` | The witness of the crash tests |
+
+## Not covered
+
+Capacity and placement, dependencies and resubmission, and input and output files. Not tested yet: a real power failure, a logout, systemd and several machines.

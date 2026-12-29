@@ -18,10 +18,12 @@ Run this from the repository root on Linux x86-64. The script downloads its tool
 
 ```sh
 ./verification/check.sh                       # everything, about five minutes
-./verification/check.sh scheduler             # or database, runtime, foundations
+./verification/check.sh scheduler             # or cluster, database, runtime, foundations
 ```
 
 The `.sh` file in each folder lists all cases. Some cases are expected to fail: they remove one rule, or claim that a rare event cannot happen, and TLC must find a counterexample.
+
+**New cluster.** [Its own page](cluster/README.md) describes the model, the code and how the two are compared.
 
 **Database.** Compare with [lib.rs](../crates/podly-db/src/lib.rs) and [storage.rs](../crates/podly-db/src/storage.rs).
 

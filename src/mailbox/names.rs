@@ -43,6 +43,22 @@ const PLANTS: &[&str] = &[
     "zinnia",
 ];
 
+/// Unique without asking anybody, such as `brisk-fern-k3f9a2x7`.
+pub(crate) fn unique() -> Result<String> {
+    let mut bytes = [0; 8];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("cannot generate a job ID: {e}"))?;
+    let mut rest = u64::from_le_bytes(bytes);
+    let end = (0..8).filter_map(|_| {
+        let digit = u32::try_from(rest % 36).ok()?;
+        rest /= 36;
+        char::from_digit(digit, 36)
+    });
+    let end: String = end.collect();
+    let words = random()?;
+    let words = words.rsplit_once('-').map_or(words.as_str(), |(words, _)| words);
+    Ok(format!("{words}-{end}"))
+}
+
 pub(super) fn random() -> Result<String> {
     // Submitters on different machines must not repeat each other's choices.
     let mut seed = [0; 8];
@@ -61,5 +77,8 @@ fn words_are_unique_short_and_plain() -> Result<()> {
         assert!(words.iter().all(|w| (2..=8).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_lowercase())));
     }
     assert_ne!(random()?, random()?);
+    let id = unique()?;
+    let parts: Vec<_> = id.split('-').collect();
+    assert!(parts.len() == 3 && parts[2].len() == 8, "{id}");
     Ok(())
 }

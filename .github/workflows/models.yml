@@ -9,6 +9,14 @@ on:
       - verification/check.sh
       - verification/*/*.sh
       - verification/*/*.tla
+      - verification/cluster/states.txt
+      - src/cluster/mod.rs
+      - src/cluster/store.rs
+      - src/cluster/server.rs
+      - src/cluster/journal.rs
+      - src/cluster/link.rs
+      - src/cluster/tests.rs
+      - .cargo/mutants.toml
       - tests/runtime/trace.jsonl
       - tests/scheduler/*.jsonl
   pull_request:
@@ -17,6 +25,14 @@ on:
       - verification/check.sh
       - verification/*/*.sh
       - verification/*/*.tla
+      - verification/cluster/states.txt
+      - src/cluster/mod.rs
+      - src/cluster/store.rs
+      - src/cluster/server.rs
+      - src/cluster/journal.rs
+      - src/cluster/link.rs
+      - src/cluster/tests.rs
+      - .cargo/mutants.toml
       - tests/runtime/trace.jsonl
       - tests/scheduler/*.jsonl
   workflow_call:
@@ -44,3 +60,14 @@ jobs:
         with:
           name: tlc-traces
           path: tlc.log
+
+  mutants:
+    name: Tests notice mistakes in the rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install cargo-mutants
+        run: cargo install --locked cargo-mutants@27.1.0
+      - name: Make small mistakes and expect a failing test for each
+        run: cargo mutants -j 3

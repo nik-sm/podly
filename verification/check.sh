@@ -5,14 +5,15 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 suite=${1:-all}
 case "$suite" in
-    all|foundations|database|scheduler|runtime) ;;
-    *) echo "usage: $0 [all|foundations|database|scheduler|runtime]" >&2; exit 2 ;;
+    all|foundations|database|scheduler|runtime|cluster) ;;
+    *) echo "usage: $0 [all|foundations|database|scheduler|runtime|cluster]" >&2; exit 2 ;;
 esac
 root=$(dirname "$0")
 cp "$root"/foundations/*.tla "$root"/foundations/cases.sh "$root"/database/*.tla "$root"/database/database.sh "$work"
 cp "$root"/runtime/*.tla "$root"/runtime/runtime.sh "$work"
 cp "$root"/../tests/runtime/trace.jsonl "$work"/runtime.jsonl
 cp "$root"/scheduler/*.tla "$root"/scheduler/scheduler.sh "$work"
+cp "$root"/cluster/*.tla "$root"/cluster/cluster.sh "$root"/cluster/states.txt "$work"
 cp "$root"/../tests/scheduler/*.jsonl "$work"
 cd "$work"
 
@@ -41,7 +42,7 @@ CFG
     states=$(mktemp -d "$work/states.XXXXXX")
     status=0
     jre/bin/java -Djava.io.tmpdir="$work" -XX:+UseParallelGC -Xmx128m -jar tla2tools.jar \
-        -workers 1 -metadir "$states" -difftrace "$module.tla" > log 2>&1 || status=$?
+        -workers "${workers:-1}" -metadir "$states" -difftrace "$module.tla" > log 2>&1 || status=$?
 
     case "$expected" in
         0)  message="Model checking completed. No error has been found." ;;
@@ -68,6 +69,11 @@ CFG
         sed -n '/^Error:/,/^\(Finished checking\|[0-9].* states generated,\)/p' log
     fi
 }
+
+if [ "$suite" = all ] || [ "$suite" = cluster ]; then
+    . ./cluster.sh
+    if [ "$suite" = cluster ]; then exit 0; fi
+fi
 
 if [ "$suite" = all ] || [ "$suite" = runtime ]; then
     . ./runtime.sh

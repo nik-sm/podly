@@ -1,0 +1,261 @@
+//! The worker process. It can end at any moment without harm. Its jobs go on,
+//! and the next worker process on the same folder finds them again.
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs::{self, File},
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    process::Child,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+
+use super::{
+    Job, Journal, Membership, Store,
+    container::{Containers, Stream},
+    link::ask,
+    serve::{Reply, Request, Sync},
+    step,
+    store::shorten,
+};
+
+const TICK: Duration = Duration::from_millis(100);
+const SYNC: Duration = Duration::from_millis(500);
+const PAUSE: Duration = Duration::from_secs(2);
+const PODMAN: &str = "Podman";
+const SERVER: &str = "the server";
+/// How much output one request contains.
+const PIECE: u64 = 1 << 20;
+
+pub struct Worker {
+    journal: Journal,
+    /// The list of jobs that the servers told this worker about.
+    copies: Store,
+    containers: Containers,
+    slots: usize,
+    server: Membership,
+    former: Vec<String>,
+    /// Records that the server has not confirmed yet, and whether they are from the journal.
+    news: VecDeque<(bool, String)>,
+    seen: i64,
+    /// Jobs that somebody wants to end.
+    canceled: HashSet<String>,
+    /// Helpers, and calls of Podman that end a job.
+    helpers: Vec<Child>,
+    stopping: HashMap<String, Child>,
+    /// Outputs that the server may not have completely, and how much it has.
+    outputs: VecDeque<(String, Stream)>,
+    sent: HashMap<(String, Stream), u64>,
+    /// What keeps this worker from its work, so that it says so only once.
+    problems: HashMap<&'static str, String>,
+}
+
+fn is_running(child: &mut Child) -> bool {
+    matches!(child.try_wait(), Ok(None))
+}
+
+impl Worker {
+    pub fn open(folder: &Path, image: String, podly: PathBuf, slots: usize) -> Result<Self> {
+        let journal = Journal::open(&folder.join("journal.db"))?;
+        let copies = Store::open(&folder.join("copies.db"))?;
+        let mut memberships = journal.memberships()?.into_iter();
+        let server = memberships.next().context("this machine has not joined a server yet")?;
+        let former = memberships.map(|old| old.token).collect();
+        // The server may be a new one, or may have missed something.
+        let mut news: VecDeque<_> = copies.jobs()?.into_iter().map(|job| (false, job.id)).collect();
+        let own = journal.store().jobs()?;
+        news.extend(own.iter().map(|job| (true, job.id.clone())));
+        let outputs = own.into_iter().flat_map(|job| both(&job.id)).collect();
+        fs::create_dir_all(folder.join("jobs"))?;
+        let containers = Containers { folder: folder.join("jobs"), image, podly };
+        let (seen, canceled, helpers, stopping) = (0, HashSet::new(), Vec::new(), HashMap::new());
+        let (sent, problems) = (HashMap::new(), HashMap::new());
+        Ok(Self {
+            journal,
+            copies,
+            containers,
+            slots,
+            server,
+            former,
+            news,
+            seen,
+            canceled,
+            helpers,
+            stopping,
+            outputs,
+            sent,
+            problems,
+        })
+    }
+
+    pub fn run(&mut self, stop: &AtomicBool) -> Result<()> {
+        self.containers.check()?;
+        println!("ready for {} jobs at once", self.slots);
+        let (mut looked, mut synced) = (None::<Instant>, None::<Instant>);
+        let due = |last: Option<Instant>, pause| last.is_none_or(|last| last.elapsed() >= pause);
+        while !stop.load(Ordering::Relaxed) {
+            // Do not bother Podman or the server too much while they have a problem.
+            if due(looked, if self.problems.contains_key(PODMAN) { PAUSE } else { TICK }) {
+                let result = self.watch()?;
+                self.note(PODMAN, result);
+                looked = Some(Instant::now());
+            }
+            let troubled = self.problems.contains_key(SERVER);
+            if due(synced, if troubled { PAUSE } else { SYNC }) || (!troubled && !self.news.is_empty()) {
+                let result = self.sync().and_then(|()| self.send_outputs());
+                self.note(SERVER, result);
+                synced = Some(Instant::now());
+            }
+            thread::sleep(TICK);
+        }
+        Ok(())
+    }
+
+    fn note(&mut self, about: &'static str, result: Result<()>) {
+        let Err(error) = result else {
+            if self.problems.remove(about).is_some() {
+                eprintln!("podly worker: {about} works again");
+            }
+            return;
+        };
+        let text = format!("{error:#}");
+        if self.problems.get(about) != Some(&text) {
+            eprintln!("podly worker: {about}: {text}. Running jobs continue");
+            self.problems.insert(about, text);
+        }
+    }
+
+    /// See which jobs have ended, and end those that should not go on. The
+    /// inner result is a problem with Podman, which can pass.
+    fn watch(&mut self) -> Result<Result<()>> {
+        let mut problem = Ok(());
+        self.helpers.retain_mut(is_running);
+        self.stopping.retain(|_, child| is_running(child));
+        for job in self.journal.store().open_jobs()? {
+            match self.containers.look(&job.id) {
+                Ok(Some(gone)) => {
+                    self.journal.finish(gone)?;
+                    step("finished");
+                    self.news.push_back((true, job.id.clone()));
+                    self.outputs.extend(both(&job.id));
+                }
+                Ok(None) if !self.stopping.contains_key(&job.id) => {
+                    let why = if self.canceled.contains(&job.id) {
+                        "canceled"
+                    } else if self.containers.overdue(&job).unwrap_or(false) {
+                        "stopped at its time limit"
+                    } else {
+                        continue;
+                    };
+                    self.stopping.insert(job.id.clone(), self.containers.stop(&job.id, why)?);
+                }
+                Ok(None) => {}
+                Err(error) => problem = Err(error.context(format!("cannot tell what became of job {}", job.id))),
+            }
+        }
+        Ok(problem)
+    }
+
+    fn ask(&self, request: &Request, bytes: &[u8]) -> Result<Reply> {
+        let server = &self.server;
+        match ask(&server.addresses, &server.server, &server.token, request, bytes)?.0 {
+            Reply::Refused(why) => bail!("{why}"),
+            reply => Ok(reply),
+        }
+    }
+
+    /// Tell the server what is new, and do what it says.
+    fn sync(&mut self) -> Result<()> {
+        let mut news = Vec::new();
+        for (own, id) in self.news.iter().take(500) {
+            let store = if *own { self.journal.store() } else { &self.copies };
+            news.extend(store.get(id)?);
+        }
+        shorten(&mut news);
+        let count = news.len();
+        let open = self.journal.store().open_jobs()?.into_iter().map(|job| job.id).collect();
+        let sync = Sync { former: self.former.clone(), news, open, slots: self.slots, seen: self.seen };
+        let Reply::Work { jobs, list, seen } = self.ask(&Request::Sync(sync), &[])? else { bail!("unexpected answer") };
+        self.news.drain(..count);
+        self.copies.copy(&list)?;
+        self.seen = seen;
+        jobs.iter().try_for_each(|job| self.receive(job))
+    }
+
+    /// A job that the server has granted to this worker, now or earlier.
+    fn receive(&mut self, job: &Job) -> Result<()> {
+        if self.journal.store().get(&job.id)?.is_some() {
+            if job.canceled {
+                self.canceled.insert(job.id.clone());
+            }
+            return Ok(());
+        }
+        let prepared = if job.canceled { Err(anyhow!("canceled")) } else { self.containers.prepare(job) };
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(why) => {
+                if self.journal.refuse(job, &format!("{why:#}"))? {
+                    self.news.push_back((true, job.id.clone()));
+                }
+                return Ok(());
+            }
+        };
+        step("prepared");
+        if let Some(permit) = self.journal.accept(job)? {
+            step("accepted");
+            self.sent.extend(both(&job.id).map(|output| (output, 0)));
+            self.news.push_back((true, job.id.clone()));
+            self.helpers.push(self.containers.launch(permit, prepared)?);
+            step("launched");
+        }
+        Ok(())
+    }
+
+    /// Send output that the server does not have yet.
+    fn send_outputs(&mut self) -> Result<()> {
+        for job in self.journal.store().open_jobs()? {
+            for (id, stream) in both(&job.id) {
+                self.send_output(&id, stream)?;
+            }
+        }
+        for _ in 0..self.outputs.len().min(16) {
+            let Some((id, stream)) = self.outputs.pop_front() else { break };
+            match self.send_output(&id, stream) {
+                Ok(true) => {}
+                Ok(false) => self.outputs.push_back((id, stream)),
+                Err(error) => {
+                    self.outputs.push_back((id, stream));
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns whether the server now has everything that is there.
+    fn send_output(&mut self, id: &str, stream: Stream) -> Result<bool> {
+        let Ok(mut file) = File::open(self.containers.output(id, stream)) else { return Ok(true) };
+        let length = file.metadata()?.len();
+        let key = (id.to_owned(), stream);
+        let known = self.sent.get(&key).copied();
+        if known.is_some_and(|have| have >= length) {
+            return Ok(true);
+        }
+        // After a restart, first ask how much the server has.
+        let from = known.unwrap_or(length);
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(from))?;
+        file.take(PIECE).read_to_end(&mut bytes)?;
+        let request = Request::Save { job: id.into(), stream, from };
+        let Reply::Saved(have) = self.ask(&request, &bytes)? else { bail!("unexpected answer") };
+        self.sent.insert(key, have);
+        Ok(have >= length)
+    }
+}
+
+fn both(id: &str) -> [(String, Stream); 2] {
+    [(id.into(), Stream::Stdout), (id.into(), Stream::Stderr)]
+}

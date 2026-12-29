@@ -1,0 +1,241 @@
+//! The job list of a server, and who may use it.
+use std::{
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use super::{End, Job, OLD_COPY, Store, check_id, digest, link::Key};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Runs jobs.
+    Worker,
+    /// Submits jobs and sees all of them.
+    Client,
+    /// A client that can also invite and remove members.
+    Admin,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Member {
+    pub id: String,
+    pub name: String,
+    pub role: Role,
+}
+
+/// A worker has one ID for each time it joined a server. They have one name.
+pub(super) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS server (key BLOB NOT NULL, forgot TEXT) STRICT;
+CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, role TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS former (id TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS invitations (secret TEXT PRIMARY KEY, role TEXT NOT NULL, until INTEGER NOT NULL) STRICT;
+";
+/// Long enough to walk to the other machines.
+const INVITATION_SECS: i64 = 600;
+
+pub struct Server {
+    pub(super) store: Store,
+    /// The digest of its public key.
+    pub(super) id: String,
+}
+
+impl Server {
+    /// A new folder is a new server, also if it takes over from another one.
+    pub fn open(path: &Path) -> Result<(Self, Key)> {
+        let store = Store::open(path)?;
+        store.0.execute_batch(SCHEMA)?;
+        let saved = || store.0.query_row("SELECT key FROM server", [], |row| row.get::<_, Vec<u8>>(0)).optional();
+        if saved()?.is_none() {
+            store.0.execute("INSERT INTO server (key) VALUES (?)", [Key::generate()?])?;
+        }
+        let key = Key::load(&saved()?.context("server without a key")?)?;
+        Ok((Self { store, id: key.id.clone() }, key))
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// A server that forgot something must not grant anything any more. It could
+    /// start a job a second time.
+    fn remembers(&self) -> Result<()> {
+        let forgot: Option<String> = self.store.0.query_row("SELECT forgot FROM server", [], |row| row.get(0))?;
+        match forgot {
+            Some(id) => bail!("this server forgot what it did with job {id}. {OLD_COPY}. Set up a new server"),
+            None => Ok(()),
+        }
+    }
+
+    /// A worker says that it has these jobs. If this server thinks that one of
+    /// them still waits, it forgot the grant.
+    pub fn compare(&mut self, open: &[String]) -> Result<()> {
+        for id in open {
+            if self.store.get(id)?.is_some_and(|job| job.server == self.id && job.worker.is_none()) {
+                self.store.0.execute("UPDATE server SET forgot = ?", [id])?;
+            }
+        }
+        self.remembers()
+    }
+
+    /// Accept a job. The client makes up its ID. If the client gets no answer,
+    /// it sends the same request again, however late.
+    pub fn submit(&mut self, server: &str, id: &str, spec: &str) -> Result<()> {
+        check_id(id)?;
+        ensure!(server == self.id, "job {id} was submitted to another server and may have run there");
+        let job =
+            Job { id: id.into(), server: server.into(), spec: spec.into(), canceled: false, worker: None, end: None };
+        match self.store.get(id)? {
+            None => self.store.put(&job),
+            Some(old) => {
+                ensure!(old.server == job.server && old.spec == job.spec, "there is another job {id}");
+                Ok(())
+            }
+        }
+    }
+
+    /// Cancel a job. If a worker may have it, this is only a wish that the
+    /// server passes on.
+    pub fn cancel(&mut self, id: &str) -> Result<bool> {
+        let Some(mut job) = self.store.get(id)?.filter(|job| !job.canceled && job.end.is_none()) else {
+            return Ok(false);
+        };
+        job.canceled = true;
+        if job.server == self.id && job.worker.is_none() {
+            job.end = Some(End::not_started("canceled"));
+        }
+        self.store.put(&job)?;
+        Ok(true)
+    }
+
+    /// Whether this server may still grant a job.
+    pub fn waits(&self, job: &Job) -> bool {
+        job.server == self.id && job.worker.is_none() && !job.canceled && job.end.is_none()
+    }
+
+    /// Let one worker start a job, once and for all. It must not hear of this
+    /// before the call returns.
+    pub fn grant(&mut self, id: &str, worker: &str) -> Result<bool> {
+        self.remembers()?;
+        let Some(mut job) = self.store.get(id)?.filter(|job| self.waits(job)) else { return Ok(false) };
+        job.worker = Some(worker.into());
+        self.store.put(&job)?;
+        Ok(true)
+    }
+
+    /// Open jobs of a worker under any of its IDs. It is safe to send them
+    /// again and again.
+    pub fn granted(&self, worker: &[String]) -> Result<Vec<Job>> {
+        let mut jobs = self.store.open_jobs()?;
+        jobs.retain(|job| job.worker.as_ref().is_some_and(|id| worker.contains(id)));
+        Ok(jobs)
+    }
+
+    /// Take over what a worker knows about a job. `worker` has all IDs that it
+    /// has proved to have. Only the worker that a job was granted to can say
+    /// how it ended. Others only have a copy of an old list.
+    pub fn learn(&mut self, news: &[Job], worker: &[String]) -> Result<()> {
+        // Remember a problem even if nothing else is saved.
+        self.store.0.execute_batch("BEGIN IMMEDIATE")?;
+        let result = news.iter().try_for_each(|news| self.learn_one(news, worker));
+        self.store.0.execute_batch("COMMIT")?;
+        result
+    }
+
+    fn learn_one(&mut self, news: &Job, worker: &[String]) -> Result<()> {
+        check_id(&news.id)?;
+        let own_job = news.worker.as_ref().is_some_and(|id| worker.contains(id));
+        let known = self.store.get(&news.id)?;
+        if news.server == self.id {
+            // Nobody can know more than this server about its own grants.
+            let remembers = known.as_ref().is_some_and(|job| job.worker.is_some() || news.worker.is_none());
+            if !remembers {
+                self.store.0.execute("UPDATE server SET forgot = ?", [&news.id])?;
+            }
+            self.remembers()?;
+            if !own_job {
+                return Ok(());
+            }
+        }
+        let mut news = news.clone();
+        if !own_job && news.worker.is_some() {
+            news.end = None;
+        }
+        let mut job = known.unwrap_or_else(|| news.clone());
+        job.learn(&news)?;
+        self.store.put(&job)
+    }
+
+    /// Let machines join for a while. Returns the secret that they need.
+    pub fn invite(&mut self, role: Role) -> Result<String> {
+        let secret = super::secret()?.split_off(32);
+        let until = now()? + INVITATION_SECS;
+        self.store.0.execute("DELETE FROM invitations WHERE until < ?", [now()?])?;
+        let row = params![digest(secret.as_bytes()), to_text(role)?, until];
+        self.store.0.execute("INSERT INTO invitations VALUES (?, ?, ?)", row)?;
+        Ok(secret)
+    }
+
+    /// Make the machine with this ID a member. It may ask again if the answer got lost.
+    pub fn admit(&mut self, secret: &str, id: &str, name: &str) -> Result<Member> {
+        let sql = "SELECT role FROM invitations WHERE secret = ? AND until >= ?";
+        let invited = params![digest(secret.as_bytes()), now()?];
+        let role: Option<String> = self.store.0.query_row(sql, invited, |row| row.get(0)).optional()?;
+        let role = role.context("this invitation is wrong or too old. Ask for a new one")?;
+        self.add(id, name, serde_json::from_str(&role)?)
+    }
+
+    pub(super) fn add(&mut self, id: &str, name: &str, role: Role) -> Result<Member> {
+        ensure!((1..=64).contains(&name.len()) && !name.contains(char::is_control), "invalid name");
+        if let Some(member) = self.member(id)? {
+            return Ok(member);
+        }
+        let taken = "SELECT EXISTS (SELECT 1 FROM members WHERE name = ?)";
+        let taken: bool = self.store.0.query_row(taken, [name], |row| row.get(0))?;
+        ensure!(!taken, "there is already a machine called {name}. Choose another name, or remove the old one");
+        self.store.0.execute("INSERT INTO members VALUES (?, ?, ?)", params![id, name, to_text(role)?])?;
+        self.member(id)?.context("member was not saved")
+    }
+
+    pub fn member(&self, id: &str) -> Result<Option<Member>> {
+        let mut query = self.store.0.prepare_cached("SELECT name, role FROM members WHERE id = ?")?;
+        let row = query.query_row([id], |row| Ok((row.get(0)?, row.get::<_, String>(1)?))).optional()?;
+        row.map(|(name, role)| Ok(Member { id: id.into(), name, role: serde_json::from_str(&role)? })).transpose()
+    }
+
+    /// A machine that leaves for good. Its open jobs are lost.
+    pub fn remove(&mut self, name: &str) -> Result<()> {
+        let known = self.store.0.execute("DELETE FROM members WHERE name = ?", [name])? == 1;
+        ensure!(known, "there is no machine called {name}");
+        Ok(())
+    }
+
+    /// Remember that a member had this ID at an earlier server.
+    pub fn was(&mut self, member: &Member, former: &str) -> Result<()> {
+        self.store.0.execute("INSERT OR IGNORE INTO former VALUES (?, ?)", [former, &member.name])?;
+        Ok(())
+    }
+
+    /// The names behind the IDs in job records.
+    pub fn names(&self) -> Result<Vec<(String, String)>> {
+        let mut query =
+            self.store.0.prepare_cached("SELECT id, name FROM members UNION SELECT id, name FROM former")?;
+        Ok(query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?)
+    }
+}
+
+fn to_text(role: Role) -> Result<String> {
+    Ok(serde_json::to_string(&role)?)
+}
+
+fn now() -> Result<i64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH).context("the clock is wrong")?.as_secs().try_into()?)
+}
