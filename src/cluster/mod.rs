@@ -15,6 +15,7 @@ pub mod cli;
 pub mod container;
 mod journal;
 pub mod link;
+mod names;
 pub mod serve;
 mod server;
 mod store;

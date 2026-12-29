@@ -113,13 +113,6 @@ if [ "${1:-}" != inside ]; then
   expect_fail "nothing of it is left" sh -c "podman ps -aq --filter name=$project | grep -q . ||
     podman network ls -q --filter name=$project | grep -q ."
 
-  mkdir "$tmp/mailbox"
-  export PODLY_MAILBOX="$tmp/mailbox"
-  expect "cluster launch mounts the mailbox" "$podly_bin" run --cluster -- sh -c 'touch /mailbox/probe /tmp/session-probe'
-  expect "cluster re-entry keeps the same sandbox" "$podly_bin" run --cluster -- test -f /tmp/session-probe
-  expect "mailbox changes reach the host" test -f "$tmp/mailbox/probe"
-  expect "stop the cluster sandbox" "$podly_bin" stop
-
   scenario "5 of 5: on the host, after the sessions"
   expect "a file written in the sandbox is in the workspace" test -f written-in-sandbox
   expect "a commit made in the sandbox is in the repository" git rev-parse HEAD

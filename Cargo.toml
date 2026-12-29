@@ -4,7 +4,7 @@ name = "podly"
 version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Podly combines a transactional database, distributed task scheduler and rootless Podman sandbox"
+description = "Sandboxes for coding agents and a job queue for your machines, with rootless Podman"
 license = "MIT"
 repository = "https://github.com/nik-sm/podly"
 
@@ -12,37 +12,32 @@ repository = "https://github.com/nik-sm/podly"
 name = "podly"
 path = "src/main.rs"
 
-[workspace]
-members = ["crates/podly-db"]
-resolver = "3"
-
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive", "wrap_help"] }
 crc32fast = "1.5"
-fastrand = "2.5"
-flate2 = "1"
-podly-db = { path = "crates/podly-db", version = "=0.1.0" }
 getrandom = "0.4"
 jiff = { version = "0.2", default-features = false, features = ["serde", "std"] }
 libc = "0.2"
-parking_lot = "0.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 signal-hook = "0.3"
-tar = { version = "0.4", default-features = false }
 tempfile = "3.23"
 terminal_size = "0.4"
-toml = { version = "0.9", default-features = false, features = ["parse", "display", "serde"] }
 unicode-width = "0.2"
 walkdir = "2.5"
 
 # Only the cluster needs these.
 [target.'cfg(target_os = "linux")'.dependencies]
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+parking_lot = "0.12"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+
+[dev-dependencies]
+fastrand = "2.5"
+parking_lot = "0.12"
 
 [lints.rust]
 unsafe_code = "warn"

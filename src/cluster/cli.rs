@@ -1,5 +1,4 @@
-//! Temporary commands, hidden as `podly next`. They get their final names when
-//! the old cluster commands are removed.
+//! The commands `podly cluster` and `podly worker`.
 use std::{
     fs,
     io::{Write, stderr, stdin},
@@ -15,63 +14,95 @@ use super::{
     Job, Journal, Membership, Outcome, Role, Server, container,
     container::{Spec, Stream},
     link::ask,
-    secret,
+    names, secret,
     serve::{Reply, Request, Worker, serve},
 };
 use crate::{output::print_table, runner::HostEnv};
 
 #[derive(Debug, clap::Subcommand)]
-pub enum Next {
-    /// Run a server
+pub enum ClusterCommand {
+    /// Run the server of a cluster here, until you stop it
     Serve {
-        #[arg(long, default_value = "0.0.0.0:7312")]
+        /// Address and port for the other machines
+        #[arg(long, value_name = "ADDRESS", default_value = "0.0.0.0:7312")]
         listen: String,
     },
-    /// Print an invitation for workers, or for a machine that submits jobs
+    /// Print an invitation for all machines that join in the next ten minutes
     Invite {
+        /// For machines that submit jobs. Without it, for workers
         #[arg(long)]
         client: bool,
     },
-    /// Join a server. Asks for the invitation
+    /// Let this machine submit jobs. Asks for an invitation
     Join {
+        /// Name in the cluster (default: the host name)
         #[arg(long)]
         name: Option<String>,
     },
     /// Remove a machine that is gone for good
     Remove {
+        /// Name in the cluster
         name: String,
     },
-    /// Run jobs
-    Work {
-        #[arg(long, default_value = "localhost/podly-base")]
-        image: String,
-        #[arg(long, default_value_t = 1)]
-        slots: usize,
-    },
-    /// Run a shell script as a job
+    /// Queue a command, and print the ID of the job
     Submit {
-        script: String,
-        /// In seconds
-        #[arg(long, default_value_t = 86_400)]
-        timeout: u32,
+        /// Shell command or script text
+        #[arg(long, value_name = "COMMAND", allow_hyphen_values = true)]
+        cmd: String,
+        /// End the job after this many seconds
+        #[arg(long, value_name = "SECONDS", default_value_t = 86_400)]
+        time_limit: u32,
         /// Repeat a submission that got no answer
         #[arg(long)]
         id: Option<String>,
     },
+    /// Show all jobs and how they ended
     Status {
+        /// Emit all jobs as JSON
         #[arg(long)]
         json: bool,
     },
+    /// Cancel a queued or running job
     Cancel {
+        /// ID of the job
+        #[arg(value_name = "ID")]
         job: String,
     },
     /// Print the output of a job
-    Log {
+    Logs {
+        /// ID of the job
+        #[arg(value_name = "ID")]
         job: String,
+        /// Show the error output instead
         #[arg(long)]
         stderr: bool,
     },
-    /// Used by the worker
+}
+
+impl ClusterCommand {
+    pub fn only_prints(&self) -> bool {
+        matches!(self, Self::Status { .. } | Self::Logs { .. })
+    }
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum WorkerCommand {
+    /// Join a cluster as a worker. Asks for an invitation
+    Join {
+        /// Name in the cluster (default: the host name)
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Run jobs here, until you stop it. Running jobs go on
+    Run {
+        /// Image for all jobs. `podly build` makes the default one
+        #[arg(long, default_value = "localhost/podly-base")]
+        image: String,
+        /// How many jobs may run at once
+        #[arg(long, value_name = "N", default_value_t = 1)]
+        slots: usize,
+    },
+    /// Runs one job for the worker
     #[command(hide = true)]
     JobHelper {
         folder: PathBuf,
@@ -80,22 +111,32 @@ pub enum Next {
     },
 }
 
-pub fn run(command: Next, state: &Path, env: &dyn HostEnv) -> Result<()> {
-    let folder = |name| -> Result<PathBuf> {
-        let folder = state.join("cluster").join(name);
-        fs::create_dir_all(&folder)?;
-        Ok(folder)
-    };
+fn folder(state: &Path, name: &str) -> Result<PathBuf> {
+    let folder = state.join("cluster").join(name);
+    fs::create_dir_all(&folder)?;
+    Ok(folder)
+}
+
+pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Result<()> {
+    let client = folder(state, "client")?;
     match command {
-        Next::JobHelper { folder, args } => container::help(&folder, &args, &crate::cli::install_stop_flag()),
-        Next::Serve { listen } => start_server(&folder("server")?, &folder("client")?, &listen, env),
-        Next::Join { name } => join(&folder("worker")?, &folder("client")?, &name.unwrap_or_else(|| env.hostname())),
-        Next::Work { image, slots } => {
+        ClusterCommand::Serve { listen } => start_server(&folder(state, "server")?, &client, &listen, env),
+        ClusterCommand::Join { name } => join_as_client(&client, &name.unwrap_or_else(|| env.hostname())),
+        command => Client::open(&client)?.run(command),
+    }
+}
+
+pub fn worker(command: WorkerCommand, state: &Path, env: &dyn HostEnv) -> Result<()> {
+    match command {
+        WorkerCommand::JobHelper { folder, args } => container::help(&folder, &args, &crate::cli::install_stop_flag()),
+        WorkerCommand::Join { name } => {
+            join_as_worker(&folder(state, "worker")?, &name.unwrap_or_else(|| env.hostname()))
+        }
+        WorkerCommand::Run { image, slots } => {
             let program = PathBuf::from("/proc/self/exe");
-            let mut worker = super::work::Worker::open(&folder("worker")?, image, program, slots)?;
+            let mut worker = super::work::Worker::open(&folder(state, "worker")?, image, program, slots)?;
             worker.run(&crate::cli::install_stop_flag())
         }
-        command => Client::open(&folder("client")?)?.run(command),
     }
 }
 
@@ -136,8 +177,15 @@ fn save(folder: &Path, member: &Membership) -> Result<()> {
     Ok(fs::rename(new, folder.join("server.json"))?)
 }
 
+struct Invitation {
+    role: Role,
+    server: String,
+    secret: String,
+    addresses: String,
+}
+
 /// `worker:SERVER-SECRET@HOST:PORT,HOST:PORT`
-fn read_invitation(text: &str) -> Option<(Role, &str, &str, &str)> {
+fn read_invitation(text: &str) -> Option<Invitation> {
     let (role, rest) = text.trim().split_once(':')?;
     let role = match role {
         "worker" => Role::Worker,
@@ -147,34 +195,52 @@ fn read_invitation(text: &str) -> Option<(Role, &str, &str, &str)> {
     let (keys, addresses) = rest.split_once('@')?;
     let (server, secret) = keys.split_once('-')?;
     let right = [server, secret].iter().all(|key| key.len() == 32) && !addresses.is_empty();
-    right.then_some((role, server, secret, addresses))
+    let [server, secret, addresses] = [server, secret, addresses].map(String::from);
+    right.then_some(Invitation { role, server, secret, addresses })
 }
 
-fn join(worker: &Path, client: &Path, name: &str) -> Result<()> {
+fn ask_for_invitation(role: Role) -> Result<Invitation> {
     // Not an argument, so that it stays out of the shell history.
     eprint!("Invitation: ");
     stderr().flush()?;
     let mut line = String::new();
     stdin().read_line(&mut line)?;
-    let (role, server, invited, addresses) = read_invitation(&line).context("this is not an invitation")?;
-    let request = Request::Join { secret: invited.into(), name: name.into() };
-    let enter = |member: &Membership| -> Result<()> {
-        match ask(addresses, server, &member.token, &request, &[])?.0 {
-            Reply::Done => Ok(()),
-            Reply::Refused(why) => bail!("{why}"),
-            _ => bail!("unexpected answer"),
+    let invitation = read_invitation(&line).context("this is not an invitation")?;
+    match (role, invitation.role) {
+        (Role::Worker, Role::Client) => {
+            bail!("this invitation is for a machine that submits jobs. Use it with `podly cluster join`")
         }
-    };
-    if role == Role::Worker {
-        let mut journal = Journal::open(&worker.join("journal.db"))?;
-        let member = journal.join(server, addresses)?;
-        enter(&member)?;
-        journal.joined(&member)?;
-    } else {
-        let member = Membership { token: secret()?, server: server.into(), addresses: addresses.into() };
-        enter(&member)?;
-        save(client, &member)?;
+        (Role::Client, Role::Worker) => bail!("this invitation is for a worker. Use it with `podly worker join`"),
+        _ => Ok(invitation),
     }
+}
+
+/// Tell the server about the new member. It is fine to repeat this.
+fn enter(member: &Membership, invitation: Invitation, name: &str) -> Result<()> {
+    let request = Request::Join { secret: invitation.secret, name: name.into() };
+    match ask(&member.addresses, &member.server, &member.token, &request, &[])?.0 {
+        Reply::Done => Ok(()),
+        Reply::Refused(why) => bail!("{why}"),
+        _ => bail!("unexpected answer"),
+    }
+}
+
+fn join_as_worker(folder: &Path, name: &str) -> Result<()> {
+    let invitation = ask_for_invitation(Role::Worker)?;
+    let mut journal = Journal::open(&folder.join("journal.db"))?;
+    let member = journal.join(&invitation.server, &invitation.addresses)?;
+    enter(&member, invitation, name)?;
+    journal.joined(&member)?;
+    println!("{name} joined");
+    Ok(())
+}
+
+fn join_as_client(folder: &Path, name: &str) -> Result<()> {
+    let invitation = ask_for_invitation(Role::Client)?;
+    let (server, addresses) = (invitation.server.clone(), invitation.addresses.clone());
+    let member = Membership { token: secret()?, server, addresses };
+    enter(&member, invitation, name)?;
+    save(folder, &member)?;
     println!("{name} joined");
     Ok(())
 }
@@ -191,7 +257,7 @@ struct Line {
 
 impl Client {
     fn open(folder: &Path) -> Result<Self> {
-        let text = fs::read(folder.join("server.json")).context("this machine has not joined a server yet")?;
+        let text = fs::read(folder.join("server.json")).context("this machine is not part of a cluster. Start one with `podly cluster serve`, or join with `podly cluster join`")?;
         Ok(Self(serde_json::from_slice(&text)?))
     }
 
@@ -203,27 +269,27 @@ impl Client {
         }
     }
 
-    fn run(&self, command: Next) -> Result<()> {
+    fn run(&self, command: ClusterCommand) -> Result<()> {
         match command {
-            Next::Submit { script, timeout, id } => {
-                let id = id.map_or_else(crate::mailbox::unique_id, Ok)?;
-                let spec = serde_json::to_string(&Spec { script, timeout })?;
+            ClusterCommand::Submit { cmd, time_limit, id } => {
+                let id = id.map_or_else(names::job_id, Ok)?;
+                let spec = serde_json::to_string(&Spec { script: cmd, timeout: time_limit })?;
                 let request = Request::Submit { server: self.0.server.clone(), job: id.clone(), spec };
                 self.ask(&request).with_context(|| {
                     format!("no answer, so job {id} may exist or not. Check the status, or repeat this with --id {id}")
                 })?;
                 println!("{id}");
             }
-            Next::Cancel { job } => drop(self.ask(&Request::Cancel { job })?),
-            Next::Remove { name } => drop(self.ask(&Request::Remove { name })?),
-            Next::Invite { client } => {
+            ClusterCommand::Cancel { job } => drop(self.ask(&Request::Cancel { job })?),
+            ClusterCommand::Remove { name } => drop(self.ask(&Request::Remove { name })?),
+            ClusterCommand::Invite { client } => {
                 let role = if client { Role::Client } else { Role::Worker };
                 let Reply::Invitation { secret, addresses } = self.ask(&Request::Invite { role })?.0 else {
                     bail!("unexpected answer")
                 };
                 println!("{}:{}-{secret}@{addresses}", if client { "client" } else { "worker" }, self.0.server);
             }
-            Next::Log { job, stderr } => {
+            ClusterCommand::Logs { job, stderr } => {
                 let stream = if stderr { Stream::Stderr } else { Stream::Stdout };
                 let mut from = 0;
                 loop {
@@ -235,7 +301,7 @@ impl Client {
                     from += bytes.len() as u64;
                 }
             }
-            Next::Status { json } => {
+            ClusterCommand::Status { json } => {
                 let lines = self.status()?;
                 if json {
                     println!("{}", serde_json::to_string(&lines)?);
@@ -247,7 +313,7 @@ impl Client {
                     print_table(["JOB", "STATE", "WORKER", "DETAILS"], &rows);
                 }
             }
-            _ => bail!("not a client command"),
+            ClusterCommand::Serve { .. } | ClusterCommand::Join { .. } => bail!("not a request"),
         }
         Ok(())
     }

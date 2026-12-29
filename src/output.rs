@@ -7,7 +7,7 @@ use std::{
 use anyhow::Result;
 use clap::builder::styling::{AnsiColor, Style};
 use serde::Serialize;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 pub(crate) fn print_json<T: Serialize + ?Sized>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
@@ -67,13 +67,11 @@ pub(crate) fn hint(command: impl Display) -> String {
 
 pub(crate) fn state(stream: impl IsTerminal, state: &str) -> String {
     let color = match state {
-        "online" | "succeeded" => AnsiColor::Green,
-        "running" | "staging" | "finishing" => AnsiColor::Cyan,
-        "queued" | "waiting" | "starting" | "stopping" | "draining" | "STALE" | "canceled" => AnsiColor::Yellow,
-        "failed" | "timed_out" | "crashed" | "blocked" | "lost" | "unreadable" | "cleanup_unconfirmed" => {
-            AnsiColor::Red
-        }
-        "offline" | "stopped" | "replaced" => AnsiColor::BrightBlack,
+        "succeeded" => AnsiColor::Green,
+        "running" => AnsiColor::Cyan,
+        "queued" | "starting" => AnsiColor::Yellow,
+        "failed" | "lost" => AnsiColor::Red,
+        "stopped" | "not started" => AnsiColor::BrightBlack,
         _ => return state.into(),
     };
     let style = ink(stream, color);
@@ -112,63 +110,13 @@ pub(crate) fn format_duration(secs: u64) -> String {
     }
 }
 
-/// Cut a long name to at most `width` columns.
-pub(crate) fn shorten(text: &str, width: usize) -> String {
-    if text.width() <= width {
-        return text.into();
-    }
-    let mut used = 1;
-    let fits = |c: &char| {
-        used += c.width().unwrap_or(0);
-        used <= width
-    };
-    text.chars().take_while(fits).chain(['…']).collect()
-}
-
-/// Names and errors can contain anything a script or a worker reported.
+/// Names and errors can contain anything that an agent, a job or a worker wrote.
 /// Keep escape sequences, line breaks and invisible characters that reverse
 /// the direction of text from changing what the screen shows.
 pub(crate) fn plain(text: impl Display) -> String {
     let turns =
         |c| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
     text.to_string().replace(|c: char| c.is_control() || turns(c), " ")
-}
-
-/// The rest of an escape sequence, up to the letter that ends it.
-pub(crate) fn escape_end(chars: &mut std::str::Chars<'_>) -> String {
-    let mut rest = String::new();
-    for c in chars {
-        rest.push(c);
-        if c.is_ascii_alphabetic() {
-            break;
-        }
-    }
-    rest
-}
-
-pub(crate) fn without_styles(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            escape_end(&mut chars);
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// A line of a log as a terminal shows it once it is complete, without colors.
-pub(crate) fn log_line(line: &str) -> String {
-    // A progress bar rewrites its line. Only the last state counts.
-    let line = line.trim_end_matches(['\n', '\r']);
-    let line = line.rsplit('\r').next().unwrap_or_default();
-    plain(without_styles(line).replace('\t', "    "))
-}
-
-pub(crate) fn log_lines(text: &str) -> String {
-    text.split('\n').map(log_line).collect::<Vec<_>>().join("\n")
 }
 
 pub(crate) fn plain_lines(text: &str) -> String {
@@ -216,13 +164,10 @@ pub(crate) fn table<const N: usize>(headers: [&str; N], rows: &[[String; N]], co
 
 #[test]
 fn names_cannot_break_the_layout() {
-    assert_eq!(shorten("brisk-fern", 10), "brisk-fern");
-    assert_eq!(shorten("brisk-fern-1", 10), "brisk-fer…");
-    assert_eq!(shorten("日本語日本語", 6), "日本…");
     let out = table(["NAME", "X"], &[["a\u{1b}[31m\nb".into(), "1".into()]], usize::MAX);
     assert_eq!(out.lines().count(), 2);
     // Headings can contain terminal styling. Check the sanitized data row.
     assert_eq!(out.lines().nth(1), Some("a [31m b  1"));
     assert_eq!(plain("a\u{202e}b\u{2066}é"), "a b é");
-    assert_eq!(log_lines("\u{1b}[2mdim\u{1b}[0m text\n10%\r20%\n\u{1b}["), "dim text\n20%\n");
+    assert_eq!(plain_lines("a\tb\nc"), "a b\nc");
 }

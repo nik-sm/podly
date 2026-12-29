@@ -1,10 +1,7 @@
 Examples:
-  podly worker doctor --mailbox /mnt/mailbox --scratch /scratch/podly
-  podly worker start --mailbox /mnt/mailbox --scratch /scratch/podly --save
-  podly worker stop --drain             Finish running jobs, take no new ones
-  podly worker stop                     Stop now and cancel running jobs
-  podly worker stop --name oak --gone   The machine oak will never come back
+  podly worker join           Paste an invitation from `podly cluster invite`
+  podly worker run            Run jobs. Leave this open
+  podly worker run --slots 4  Run up to four jobs at once
 
-The mailbox is a folder that all machines share. Scratch is a fast local folder.
-Add --gpus auto to offer NVIDIA GPUs.
-After a crash or reboot, run start again. Start and stop are safe to repeat.
+Jobs run without network access, each in a container of its own. If you stop
+the worker, running jobs go on, and the next `podly worker run` finds them.

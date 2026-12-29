@@ -4,19 +4,19 @@ This checkout builds the `podly` Rust CLI. Use `cargo run --locked -- commands -
 
 - Start with `src/cli.rs` for routing and help. Clap derives the command index from these definitions and the argument structs in the command modules.
 - Sandbox launch and re-entry live in `src/sandbox.rs`. Project and host settings resolve in `src/config.rs`.
-- For cluster work, read `docs/task-spec.md` or run `podly cluster spec`. Use `podly cluster workers --json` and `podly cluster submit --dry-run --json --cmd 'echo ok'` to check a configured mailbox without submitting. Use a temporary mailbox for tests. Use `worker run --unsandboxed-test` only for a temporary private fixture. It runs as the current user.
-- Keep JSON, task IDs and raw logs free of added styling. Human output helpers live in `src/output.rs`.
+- The cluster lives in `src/cluster`. Read `docs/cluster-redesign.md` for the design and the next steps. To try a server and a worker, set `PODLY_STATE_DIR` to a temporary folder.
+- The previous cluster, which used a shared folder, is on the branch `archive/nfs-mailbox`.
+- Keep JSON, job IDs and raw logs free of added styling. Human output helpers live in `src/output.rs`.
 
 Run the CI checks from the repository root.
 
 ```sh
 cargo +nightly fmt --all --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
-cargo test --locked -p podly-db --example share_probe
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
 
-The Rust tests use a simulated Podman runner and a real local worker subprocess. They need neither Podman nor a cluster. [Models and tests](verification/README.md) describes the models and the tests with real Podman, virtual machines and shared storage.
+These tests use a simulated Podman and need no real one. [Models and tests](verification/README.md) describes the model and the tests with real containers.
 
 Test sandboxes and networking on a host with rootless Podman and internet access. The script uses temporary settings. Pass any Podman options the host needs, such as `--security-opt=label=disable`.
 
@@ -25,20 +25,19 @@ Test sandboxes and networking on a host with rootless Podman and internet access
 PODLY_BIN="$PWD/target/release/podly" ./selftest.sh    # an absolute path to a particular binary
 ```
 
-Before you change one of these areas, read its page and run its tests. `./verification/check.sh` without an argument checks all models.
+Before you change the rules for starting jobs, read `verification/cluster/README.md`, and change the model first. Then run all of these.
 
-| Area | Code | Read | Run |
-|---|---|---|---|
-| Database library | `crates/podly-db` | `crates/podly-db/README.md` | `cargo test --locked -p podly-db`, `./verification/check.sh database` |
-| Database commands | `src/db.rs`, `src/db/write.rs` | `docs/database.md` | `cargo test --locked --test db` |
-| Scheduling rules | `src/scheduler` | `docs/internals.md` | `cargo test --locked --test scheduler --test scheduler_rules`, `./verification/check.sh scheduler` |
-| New cluster (`podly next`) | `src/cluster` | `verification/cluster/README.md`, `docs/cluster-redesign.md` | `cargo test --locked --lib cluster::`, `cargo test --locked --test cluster -- --ignored`, `./verification/check.sh cluster`, `cargo mutants -j 4` |
-| Workers and jobs | `src/worker.rs`, `src/worker_cmd` | `docs/internals.md`, `docs/workers.md` | `cargo test --locked --test runtime`, `./verification/check.sh runtime` |
+```sh
+cargo test --locked --lib cluster::                 # the rules, in every state of a small cluster
+cargo test --locked --test cluster -- --ignored     # crash tests with real containers
+./verification/check.sh                             # the model
+cargo mutants -j 4                                  # does a test notice each small mistake?
+```
 
-- Use a new temporary folder for each test database and mailbox.
-- `crates/podly-db` must not depend on the CLI, sandbox or scheduler.
-- A worker counts as dead only by the rule in `src/worker_cmd/place.rs`. Never retry a job automatically.
-- Before a release, run `cargo package --locked --workspace` in a clean checkout.
+- Use a new temporary folder for each test.
+- Never retry a job automatically.
+- Podman isolates, Podly remembers. The cluster may use only the exit code of `podman run`, `podman rm --force` and `podman container exists`.
+- Before a release, run `cargo package --locked` in a clean checkout.
 
 ## Inside a sandbox
 

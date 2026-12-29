@@ -1,11 +1,7 @@
 use std::{
-    ffi::CString,
     fs,
-    io::Read,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    process::Command,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -78,9 +74,6 @@ fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
 
 pub trait Podman: Send + Sync {
     fn output(&self, args: &[&str]) -> Result<CmdOutput>;
-    fn output_with_timeout(&self, args: &[&str], _timeout: Duration) -> Result<CmdOutput> {
-        self.output(args)
-    }
     fn status(&self, args: &[&str]) -> Result<i32>;
     fn available(&self) -> bool;
 
@@ -161,57 +154,6 @@ pub trait Podman: Send + Sync {
 
 pub struct OsPodman;
 
-fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Result<String>> {
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        pipe.context("missing Podman output pipe")?.read_to_end(&mut bytes)?;
-        Ok(String::from_utf8(bytes)?)
-    })
-}
-
-// A descendant may keep either pipe open after Podman exits. Accept its
-// inventory only after both readers reach EOF within the same timeout.
-fn capture(mut child: Child, timeout: Duration) -> Result<CmdOutput> {
-    let start = Instant::now();
-    let stdout = spawn_pipe_reader(child.stdout.take());
-    let stderr = spawn_pipe_reader(child.stderr.take());
-    loop {
-        let status = child.try_wait()?;
-        if let Some(st) = status
-            && stdout.is_finished()
-            && stderr.is_finished()
-        {
-            return Ok(CmdOutput {
-                code: st.code().context("podman terminated by signal")?,
-                stdout: stdout.join().ok().context("cannot read Podman stdout")??,
-                stderr: stderr.join().ok().context("cannot read Podman stderr")??,
-            });
-        }
-        if start.elapsed() >= timeout {
-            if status.is_none() {
-                child.kill()?;
-                child.wait()?;
-            }
-            // Let any remaining readers finish on EOF. Never trust partial output.
-            bail!("timed out after {timeout:?}");
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
-
-#[test]
-fn inherited_pipe_cannot_confirm_an_empty_inventory() {
-    let mut child = Command::new("sh")
-        .args(["-c", "sleep 1 & echo '[]'"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    assert!(child.wait().unwrap().success());
-    let error = capture(child, Duration::from_millis(100)).unwrap_err();
-    assert!(error.to_string().contains("timed out"));
-}
-
 impl Podman for OsPodman {
     fn output(&self, args: &[&str]) -> Result<CmdOutput> {
         let out = Command::new("podman")
@@ -225,17 +167,6 @@ impl Podman for OsPodman {
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
-    }
-
-    fn output_with_timeout(&self, args: &[&str], timeout: Duration) -> Result<CmdOutput> {
-        let child = Command::new("podman")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("failed to spawn `podman {}`", args.join(" ")))?;
-        capture(child, timeout).with_context(|| format!("command `podman {}` failed", args.join(" ")))
     }
 
     fn status(&self, args: &[&str]) -> Result<i32> {
@@ -257,12 +188,6 @@ pub enum SelinuxMode {
     Disabled,
     Permissive,
     Enforcing,
-}
-
-#[derive(Debug, Clone)]
-pub struct GpuInfo {
-    pub index: u32,
-    pub name: String,
 }
 
 /// Host environment hooks with real OS defaults so tests only override what they need.
@@ -289,30 +214,6 @@ pub trait HostEnv: Send + Sync {
         }
     }
 
-    fn linger_enabled(&self, user: &str) -> Option<bool> {
-        if cfg!(not(target_os = "linux")) {
-            return None;
-        }
-        match run_stdout("loginctl", &["show-user", user, "-p", "Linger", "--value"])?.trim() {
-            "yes" => Some(true),
-            "no" => Some(false),
-            _ => None,
-        }
-    }
-
-    fn host_gpus(&self) -> Vec<GpuInfo> {
-        let Some(stdout) = run_stdout("nvidia-smi", &["--query-gpu=index,name", "--format=csv,noheader"]) else {
-            return Vec::new();
-        };
-        stdout
-            .lines()
-            .filter_map(|line| {
-                let (idx, name) = line.split_once(',')?;
-                Some(GpuInfo { index: idx.trim().parse().ok()?, name: name.trim().to_string() })
-            })
-            .collect()
-    }
-
     fn env_var(&self, key: &str) -> Option<String> {
         std::env::var(key).ok()
     }
@@ -321,58 +222,10 @@ pub trait HostEnv: Send + Sync {
         let p = PathBuf::from(std::env::var("HOME").context("HOME environment variable is not set")?);
         Ok(fs::canonicalize(&p).unwrap_or(p))
     }
-
-    fn os_name(&self) -> &'static str {
-        std::env::consts::OS
-    }
 }
 
 pub struct OsHostEnv;
 impl HostEnv for OsHostEnv {}
-
-#[allow(unsafe_code)]
-pub fn username() -> String {
-    std::env::var("USER").unwrap_or_else(|_| format!("uid{}", unsafe { libc::geteuid() }))
-}
-
-pub fn logical_cpus() -> u32 {
-    std::thread::available_parallelism().ok().and_then(|n| u32::try_from(n.get()).ok()).unwrap_or(1)
-}
-
-/// The processor type and the vector instructions that jobs often ask for.
-pub fn cpu_tags() -> Vec<String> {
-    let info = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    let flags: Vec<_> = info.lines().find(|l| l.starts_with("flags")).unwrap_or("").split_whitespace().collect();
-    let known = [("avx2", "avx2"), ("avx512f", "avx512")];
-    let vector = known.iter().filter(|(flag, _)| flags.contains(flag)).map(|(_, tag)| *tag);
-    vector.chain([std::env::consts::ARCH]).map(Into::into).collect()
-}
-
-pub fn mem_gb() -> u64 {
-    fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|text| {
-            text.lines().find_map(|line| line.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse::<u64>().ok())
-        })
-        .map_or(8, |kb| (kb >> 20).max(1))
-}
-
-#[allow(unsafe_code)]
-pub fn free_bytes(path: &Path) -> Result<u64> {
-    let probe = if path.exists() { path } else { path.parent().unwrap_or(Path::new("/")) };
-    let cpath =
-        CString::new(probe.as_os_str().as_bytes()).with_context(|| format!("invalid path {}", probe.display()))?;
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(cpath.as_ptr(), &mut st) } != 0 {
-        return Err(std::io::Error::last_os_error()).with_context(|| format!("statvfs failed for {}", probe.display()));
-    }
-    let bytes = u128::from(st.f_bavail) * u128::from(st.f_frsize);
-    Ok(u64::try_from(bytes).unwrap_or(u64::MAX))
-}
-
-pub fn statvfs_free_gb(path: &Path) -> Result<u64> {
-    Ok(free_bytes(path)? >> 30)
-}
 
 #[test]
 fn podman_errors_are_short_and_explain_missing_gpus() {

@@ -4,9 +4,9 @@
   <img src="docs/assets/logo.webp" alt="podly" width="288">
 </p>
 
-`podly` is a sandbox for coding agents. Use it to run a single local sandbox (`podly run --help`), or to set up workers on multiple machines (`podly worker --help`) and then schedule jobs to them across a shared filesystem (`podly cluster --help`). The underpinning for the scheduler is a serverless transactional key-value database that lives on the shared filesystem.
+`podly` is a sandbox for coding agents (`podly run --help`), and a job queue for several machines (`podly cluster --help`).
 
-The local sandbox runs on Linux and macOS. Workers run only on Linux.
+The local sandbox runs on Linux and macOS. The job queue needs Linux.
 
 ## Install
 
@@ -55,56 +55,25 @@ The [sandbox guide](docs/sandbox.md) covers settings, sign-in, local models, off
 
 ## Jobs
 
-To run jobs across multiple machines, every machine needs the same folder mounted, for example [over NFS](docs/nfs.md).
-Start a podly worker on each machine that should run jobs.
+One machine runs the server. The others need no shared folder, and only the server needs a port that they can reach.
+Run `podly build` once on each worker, for the image of the jobs.
 
 ```sh
-mkdir -p /mnt/cluster/mailbox      # once, in the shared folder
-podly worker start --mailbox /mnt/cluster/mailbox --scratch /scratch/podly --gpus auto --save
+podly cluster serve                          # on the server machine. Leave it open
+podly cluster invite                         # prints an invitation. It works for ten minutes, for any number of workers
+
+podly worker join                            # on each worker. Paste the invitation
+podly worker run --slots 4                   # run up to four jobs at once. Leave it open
+
+podly cluster submit --cmd 'echo hello'      # on the server machine, or on one that joined with `podly cluster join`
+podly cluster status
+podly cluster logs ID
 ```
 
-Run `sudo loginctl enable-linger $USER` once on each worker machine, or logging out can stop the worker.
+**A job starts at most once,** even if a machine fails at the worst moment. Podly never repeats a job by itself.
+Running jobs go on without the server. If its machine is gone for good, start a server elsewhere and let the workers join it. It lists the jobs that waited as lost.
 
-Then submit from any machine that has the folder.
-
-```sh
-export PODLY_MAILBOX=/mnt/cluster/mailbox
-podly cluster submit --cmd 'echo hello > output/hello.txt' --wait  # block until the job finishes
-podly cluster submit --gpus 1 --input data.csv train.py            # schedule a job and provide data and a launch script
-podly cluster submit --worktree . --cmd 'cd worktree && make'      # send this git folder, including uncommitted changes
-podly cluster submit --after ID/model.pt ./evaluate.py             # start after job ID succeeds, with model.pt from its output
-podly cluster status           # see jobs and outcomes
-podly cluster dashboard        # watch machines and jobs in realtime
-```
-
-Jobs run in the image of the project where you start the worker. Add packages in its `.podly/Containerfile`.
-A script needs a shebang line such as `#!/usr/bin/env python3`, unless it is a Bash script.
-A script works in a folder of its own on a fast local disk. Data written back to `output/` is returned to the shared folder after the job.
-**A job starts at most once.** If a machine dies, its jobs are marked as crashed, and you can decide whether to run them again.
-
-To try it on one Linux machine without Podman, run `cargo build --locked && bash examples/demo.sh` in the repo.
-The guides to [jobs](docs/jobs.md) and [workers](docs/workers.md) cover setup, daily use, GPUs and what to do when something fails.
-
-## Database
-
-```sh
-podly db init ./database
-podly db put ./database greeting hello
-podly db get ./database greeting
-```
-
-Several processes and machines can use the same database at once. A reader sees one consistent version, which may be slightly old.
-The database is new and keeps its whole history, so it suits small amounts of important data rather than frequent updates.
-Check [whether your filesystem is suitable](docs/database.md#is-the-filesystem-suitable) before you share it.
-Use it from the [command line](docs/database.md) or as a [Rust library](crates/podly-db/README.md).
-
-## For coding agents
-
-Add this to your project's `AGENTS.md` or `CLAUDE.md`.
-
-> `podly commands` lists all commands. `podly commands cluster submit --json` describes the options of `podly cluster submit`. `podly cluster spec` explains job scripts.
-> A job cannot access your files. Send the project, including uncommitted changes, with `podly cluster submit --worktree .`. Send other files with `--input`.
-> Check `podly cluster workers --json` and preview with `podly cluster submit --dry-run --json ./run.sh` before submitting.
+Each job runs in a container of its own, without network access. **The job queue is being rebuilt and is not complete.** Files, limits for CPU and memory, dependencies, access from sandboxes and a dashboard are still missing. The [plan](docs/cluster-redesign.md) has the details.
 
 ## Safety and known limits
 
@@ -127,22 +96,16 @@ Treat a repo an agent has worked on as you would treat code from a stranger.
 - **Shared agent state per machine.** Sandboxes share Claude and Codex logins, settings and transcripts across the machine.
   An agent in one project can read conversations from others, and change settings that run commands in their sandboxes.
 - **Wider access you grant.** You can add podman options such as `--volume`, `--device`, `--cap-add` and `--security-opt` as needed, but these also weaken isolation.
-- **Cluster jobs.** Jobs on a worker can affect each other and the shared folder. Submit only code you trust, and [keep secrets out](docs/jobs.md#what-jobs-share).
-- **Failing hardware.** If a GPU drops out without a reboot, the remaining ones can be renumbered, and jobs can fail or share a GPU until you restart the worker.
-- **Cloned machines.** Workers on machines with the same `/etc/machine-id` can be mistaken for each other. Give each clone its own.
+- **Copied folders.** Never copy, restore or share `~/.local/state/podly/cluster`, also not with a snapshot of a virtual machine. A job could then start twice.
 
 ## Guides
 
-| Topic | Guide | How it works |
-|---|---|---|
-| Sandbox | [Guide](docs/sandbox.md) · [Example settings](examples/README.md) | [Safety](#safety-and-known-limits) |
-| Jobs | [Jobs](docs/jobs.md) · [Workers](docs/workers.md) · [Job scripts](docs/task-spec.md) | [Internals](docs/internals.md) · [What jobs share](docs/jobs.md#what-jobs-share) |
-| Database | [Guide](docs/database.md) | [Library](crates/podly-db/README.md) |
-| This project | [Development](AGENTS.md) | [Models and tests](verification/README.md) |
+- [Sandbox](docs/sandbox.md), with [example settings](examples/README.md)
+- [Development](AGENTS.md), with [models and tests](verification/README.md)
 
 ## Uninstall
 
-1. Run `podly ls` then `podly stop NAME` for each sandbox, and `podly worker stop` on each worker machine.
+1. Run `podly ls` then `podly stop NAME` for each sandbox. Stop the server and the workers with Ctrl+C.
 2. Delete the `podly` binary, or run `cargo uninstall podly`.
 3. Look through `podman ps -a`, `podman volume ls` and `podman images`, and remove anything that starts with `podly-` or `localhost/podly-`.
-4. Delete `~/.config/podly` and `~/.local/state/podly` (holds agent logins and transcripts).
+4. Delete `~/.config/podly` and `~/.local/state/podly` (holds agent logins, transcripts, and the jobs of the cluster).

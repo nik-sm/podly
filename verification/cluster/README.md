@@ -1,6 +1,6 @@
 # The cluster protocol
 
-The rules of the [new cluster](../../docs/cluster-redesign.md) for starting a job at most once. For now it runs under the hidden command `podly next`.
+The rules of the [cluster](../../docs/cluster-redesign.md) for starting a job at most once.
 
 - [Cluster.tla](Cluster.tla) defines every step of the servers and workers, and every failure. TLC visits all states of a small cluster: two workers, two servers one after the other, one job, one cancellation and an old copy of the job list. It then removes each rule once and must find a counterexample.
 - [src/cluster](../../src/cluster/mod.rs) is the real code. [Its tests](../../src/cluster/tests.rs) take it through the same cluster, with real SQLite databases, and must reach exactly as many states. Both read the numbers in [states.txt](states.txt).

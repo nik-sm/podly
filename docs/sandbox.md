@@ -87,13 +87,13 @@ podman volume ls             # podly-my-app-…-cache-…
 podman volume rm NAME        # delete one
 ```
 
-**To share a cache between projects,** mount a host folder instead. This line in `~/.config/podly/podman-options.txt` mounts it in every sandbox and worker:
+**To share a cache between projects,** mount a host folder instead. This line in `~/.config/podly/podman-options.txt` mounts it in every sandbox:
 
 ```text
 -v /home/me/podly-cache:/home/dev/cache
 ```
 
-The folder must exist. Every sandbox, and every job on this machine, can then change its contents. Append `:ro` to mount it read-only.
+The folder must exist. Every sandbox can then change its contents. Append `:ro` to mount it read-only.
 
 ## 4. Disposable sandboxes
 
@@ -142,9 +142,8 @@ Project settings are optional. `podly init` creates `.podly/` with example files
 | `allowlist.txt` | Allowed hosts. Replaces the default list |
 | `Containerfile` | Extra packages. Must start with `ARG BASE` and `FROM $BASE` |
 | `volumes.txt` | Volumes, as `NAME:/path` |
-| `env.txt` | Environment variables for sandboxes and [workers](workers.md), as `KEY=value`. Replaces the default file. Do not commit secrets |
-| `cluster_config.toml` | Defaults for `podly cluster submit` |
-| `name` | A fixed image name for [moving images between machines](workers.md#workers-without-internet-access) |
+| `env.txt` | Environment variables, as `KEY=value`. Replaces the default file. Do not commit secrets |
+| `name` | A fixed image name for [moving images between machines](#machines-without-internet-access) |
 
 **Compilers, Node.js and other packages.** The base image has Git, Python with pip and venv, `make`, `curl`, `jq`, SQLite and archive tools. The base image has no compilers and no Node.js. Add packages for a project in `.podly/Containerfile`:
 
@@ -158,7 +157,7 @@ RUN apt-get update \
 USER dev
 ```
 
-Then run `podly stop` and `podly run` to use the new image. A [worker](workers.md#2-start) started from this project runs jobs in the same image, so restart the worker too. An agent can edit `.podly/Containerfile`, but only you can approve the change and restart the sandbox.
+Then run `podly stop` and `podly run` to use the new image. An agent can edit `.podly/Containerfile`, but only you can approve the change and restart the sandbox.
 
 **New or changed settings need your approval,** because an agent can edit these files. Podly stores a copy of the approved settings in `~/.local/state/podly/approved/` and uses only that copy.
 In scripts, review the files first, then pass `--trust`.
@@ -183,8 +182,7 @@ These files are in `~/.config/podly/`. Podly creates them once and never overwri
 |---|---|
 | `allowlist.txt`, `env.txt` | Defaults for projects without their own file |
 | `dotfiles/` | Files such as `.zshrc`, copied to the sandbox's home folder at start |
-| `podman-options.txt` | Podman options for every sandbox and worker, one per line |
-| `worker_config.toml` | This machine's [worker](workers.md) |
+| `podman-options.txt` | Podman options for every sandbox, one per line |
 
 To set a variable for one sandbox, use `podly run -e NAME` or `-e NAME=value`.
 
@@ -249,6 +247,17 @@ podly tmp --offline --allow host.containers.internal:11434 \
 
 The token is a placeholder. For another server with an Anthropic-compatible API, change the host, port and model.
 [This example](../examples/local-llm) connects to a LiteLLM server on the local network.
+
+### Machines without internet access
+
+Build the images on a machine with internet access, then copy them.
+
+```sh
+podly images export images.tar      # in the project folder, with internet access
+podly images import images.tar      # in the same project on the other machine
+```
+
+A project with its own Containerfile needs a fixed name in `.podly/name`, and the same `.podly/` on both machines.
 
 ### GPUs
 

@@ -1,15 +1,13 @@
 name: Models
 
-# Only when the models or the traces they check change, and before each release.
+# Only when the model or the rules change, and before each release.
 on:
   push:
     branches: [main]
     paths:
       - .github/workflows/models.yml
       - verification/check.sh
-      - verification/*/*.sh
-      - verification/*/*.tla
-      - verification/cluster/states.txt
+      - verification/cluster/*
       - src/cluster/mod.rs
       - src/cluster/store.rs
       - src/cluster/server.rs
@@ -17,15 +15,11 @@ on:
       - src/cluster/link.rs
       - src/cluster/tests.rs
       - .cargo/mutants.toml
-      - tests/runtime/trace.jsonl
-      - tests/scheduler/*.jsonl
   pull_request:
     paths:
       - .github/workflows/models.yml
       - verification/check.sh
-      - verification/*/*.sh
-      - verification/*/*.tla
-      - verification/cluster/states.txt
+      - verification/cluster/*
       - src/cluster/mod.rs
       - src/cluster/store.rs
       - src/cluster/server.rs
@@ -33,8 +27,6 @@ on:
       - src/cluster/link.rs
       - src/cluster/tests.rs
       - .cargo/mutants.toml
-      - tests/runtime/trace.jsonl
-      - tests/scheduler/*.jsonl
   workflow_call:
 
 permissions:
@@ -48,12 +40,12 @@ jobs:
   tlc:
     name: TLC model checks
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: Check all models
+      - name: Check the model
         shell: bash
-        run: timeout 780 ./verification/check.sh 2>&1 | tee tlc.log
+        run: timeout 480 ./verification/check.sh 2>&1 | tee tlc.log
       - name: Keep the log with any counterexample
         if: failure()
         uses: actions/upload-artifact@v7
@@ -70,4 +62,5 @@ jobs:
       - name: Install cargo-mutants
         run: cargo install --locked cargo-mutants@27.1.0
       - name: Make small mistakes and expect a failing test for each
-        run: cargo mutants -j 3
+        # Exit code 3 means that every mistake was noticed, some because a test did not end.
+        run: cargo mutants -j 3 || [ $? = 3 ]

@@ -1,4 +1,4 @@
-//! The new cluster with real processes and containers. Every test kills
+//! A cluster with real processes and containers. Every test kills
 //! something and then compares what podly says with what really happened.
 //!
 //! The witness is a folder that podly knows nothing about. Each script adds a
@@ -84,7 +84,6 @@ exec {podman} \"$@\"
             .env("PODLY_STATE_DIR", self.path(machine))
             .env("PATH", format!("{}:{path}", self.path("bin").display()))
             .env_remove("PODLY_CRASH")
-            .arg("next")
             .args(args);
         command
     }
@@ -114,14 +113,14 @@ exec {podman} \"$@\"
             Some(serde_json::from_str::<serde_json::Value>(&text).unwrap()["addresses"].as_str()?.to_owned())
         });
         let _ = fs::remove_file(&member);
-        self.start(machine, &["serve", "--listen", address.as_deref().unwrap_or("127.0.0.1:0")], crash);
+        self.start(machine, &["cluster", "serve", "--listen", address.as_deref().unwrap_or("127.0.0.1:0")], crash);
         wait("the server starts", || member.exists().then_some(()));
-        wait("the server answers", || self.ask(machine, &["status"]).status.success().then_some(()));
+        wait("the server answers", || self.ask(machine, &["cluster", "status"]).status.success().then_some(()));
     }
 
     fn join(&self, server: &str, worker: &str) {
-        let invitation = self.run(server, &["invite"]);
-        let mut join = self.command(worker, &["join", "--name", worker]);
+        let invitation = self.run(server, &["cluster", "invite"]);
+        let mut join = self.command(worker, &["worker", "join", "--name", worker]);
         let mut join = join.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         writeln!(join.stdin.take().unwrap(), "{invitation}").unwrap();
         assert!(join.wait().unwrap().success());
@@ -131,7 +130,7 @@ exec {podman} \"$@\"
         let count = || self.log(machine).matches("ready for").count();
         let before = count();
         let image = std::env::var("PODLY_TEST_IMAGE").unwrap_or_else(|_| "localhost/podly-base".into());
-        self.start(machine, &["work", "--slots", &slots.to_string(), "--image", &image], crash);
+        self.start(machine, &["worker", "run", "--slots", &slots.to_string(), "--image", &image], crash);
         wait("the worker is ready", || (self.log(machine).matches("ready for").count() > before).then_some(()));
     }
 
@@ -163,7 +162,7 @@ exec {podman} \"$@\"
         let script = format!(
             "echo {id} >>/witness/starts\ni=0\nwhile [ $i -lt {tenths} ]; do echo {id} $i; i=$((i+1)); sleep 0.1; done\necho {id} >>/witness/ends"
         );
-        self.ask(server, &["submit", "--id", &self.id(id), &script])
+        self.ask(server, &["cluster", "submit", "--id", &self.id(id), "--cmd", &script])
     }
 
     fn output(id: &str, tenths: u32) -> String {
@@ -180,7 +179,7 @@ exec {podman} \"$@\"
     }
 
     fn status(&self, server: &str, id: &str) -> Option<Status> {
-        let out = self.ask(server, &["status", "--json"]);
+        let out = self.ask(server, &["cluster", "status", "--json"]);
         let all: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).ok()?;
         let job = all.into_iter().find(|job| job["id"] == self.id(id).as_str())?;
         let text = |key: &str| job[key].as_str().unwrap().to_owned();
@@ -200,7 +199,7 @@ exec {podman} \"$@\"
             assert_eq!((starts, ends), (1, 1), "{id} did not succeed");
             let complete = Self::output(id, tenths);
             wait(&format!("all output of {id}"), || {
-                (self.run(server, &["log", &self.id(id)]) + "\n" == complete).then_some(())
+                (self.run(server, &["cluster", "logs", &self.id(id)]) + "\n" == complete).then_some(())
             });
         }
         // Whatever it says, nothing may go on.
@@ -258,9 +257,9 @@ fn strangers_cannot_use_up_the_server() {
     let idle: Vec<_> = (0..200).map(|_| std::net::TcpStream::connect(address).unwrap()).collect();
     // The server drops all but 64 of them at once.
     wait("only some are left", || (threads() <= 70).then_some(()));
-    assert!(threads() >= 60 && !lab.ask("s1", &["status"]).status.success(), "{}", threads());
+    assert!(threads() >= 60 && !lab.ask("s1", &["cluster", "status"]).status.success(), "{}", threads());
     drop(idle);
-    wait("the server answers again", || lab.ask("s1", &["status"]).status.success().then_some(()));
+    wait("the server answers again", || lab.ask("s1", &["cluster", "status"]).status.success().then_some(()));
 }
 
 /// The first milestone of the redesign.
@@ -405,7 +404,7 @@ fn a_job_ends_whatever_happens_to_its_processes() {
                 if victim == "shutdown" {
                     // A job that ends well when it is told to stop. That is no success.
                     let script = format!("echo {id} >>/witness/starts\ntrap 'exit 0' TERM\nsleep 30 & wait");
-                    lab.run("s1", &["submit", "--id", &lab.id(&id), &script]);
+                    lab.run("s1", &["cluster", "submit", "--id", &lab.id(&id), "--cmd", &script]);
                 } else {
                     assert!(lab.submit("s1", &id, 10).status.success());
                 }
@@ -446,20 +445,20 @@ fn a_job_ends_when_it_is_canceled_or_takes_too_long() {
     lab.work("oak", 2, "");
     let submit = |name: &str, timeout, rest: &str| {
         let script = format!("echo {name} >>/witness/starts\n{rest}");
-        lab.run("s1", &["submit", "--id", &lab.id(name), "--timeout", timeout, &script]);
+        lab.run("s1", &["cluster", "submit", "--id", &lab.id(name), "--time-limit", timeout, "--cmd", &script]);
     };
     submit("slow", "2", "trap 'exit 0' TERM; sleep 30 & wait");
     submit("unwanted", "60", "trap 'exit 0' TERM; sleep 30 & wait");
     submit("never", "60", "");
     lab.started("unwanted");
-    lab.run("s1", &["cancel", &lab.id("never")]);
-    lab.run("s1", &["cancel", &lab.id("unwanted")]);
+    lab.run("s1", &["cluster", "cancel", &lab.id("never")]);
+    lab.run("s1", &["cluster", "cancel", &lab.id("unwanted")]);
     let end = |id| lab.end("s1", id, 0);
     // Both ended with exit code 0 when they were told to stop. That is no success.
     assert_eq!(end("slow"), Status { state: "failed".into(), reason: "stopped at its time limit".into() });
     assert_eq!(end("unwanted"), Status { state: "failed".into(), reason: "canceled".into() });
     assert_eq!(end("never"), Status { state: "not started".into(), reason: "canceled".into() });
-    assert!(!lab.ask("s1", &["cancel", &lab.id("never")]).status.success());
+    assert!(!lab.ask("s1", &["cluster", "cancel", &lab.id("never")]).status.success());
     // Nothing is left of the processes that the worker started.
     let worker = lab.running.iter().find(|(name, _)| name == "oak").unwrap().1.id();
     wait("the worker cleans up", || {
@@ -505,7 +504,7 @@ fn a_job_is_lost_if_its_worker_is_gone_for_good() {
     wait("the server hears of it", || is(&lab, "running").then_some(()));
     lab.kill("oak");
     assert!(is(&lab, "running"), "nobody knows better yet");
-    lab.run("s1", &["remove", "oak"]);
+    lab.run("s1", &["cluster", "remove", "oak"]);
     assert_eq!(lab.status("s1", "job").unwrap().state, "lost");
     // A server that starts again knows nothing about workers that do not ask.
     lab.kill("s1");
@@ -528,7 +527,7 @@ fn a_worker_takes_no_jobs_if_podman_does_not_isolate_them() {
     lab.join("s1", "oak");
     let image = std::env::var("PODLY_TEST_IMAGE").unwrap_or_else(|_| "localhost/podly-base".into());
     let refused = |without: &str, image: &str| -> String {
-        let mut worker = lab.command("oak", &["work", "--image", image]);
+        let mut worker = lab.command("oak", &["worker", "run", "--image", image]);
         let worker = worker.env("WITHOUT", without).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         let mut worker = worker.spawn().unwrap();
         let ended = wait_or_kill(&mut worker);

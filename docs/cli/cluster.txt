@@ -1,11 +1,9 @@
 Examples:
-  podly cluster submit --cmd 'echo hi' --wait    Run a command and wait for it
-  podly cluster submit --gpus 1 train.py         Queue a script
-  podly cluster status ID                        See what happened to a job
-  podly cluster logs -f ID                       Follow its output
-  podly cluster workers                          Show the workers and their free resources
+  podly cluster serve                    Run the server. Leave this open
+  podly cluster invite                   Print an invitation for workers
+  podly cluster submit --cmd 'echo hi'   Queue a command, and print the ID of the job
+  podly cluster status                   Show all jobs
+  podly cluster logs ID                  Print the output of a job
 
-ID is the name that submit prints, such as brisk-fern-482.
-Jobs travel through a shared folder, the mailbox. It comes from --mailbox,
-PODLY_MAILBOX, /mailbox in a sandbox or worker_config.toml, in that order.
-Read `podly cluster spec` for everything a job script can use.
+Only the server needs a port that the other machines can reach. The machine of
+the server can submit jobs. Others join with `podly cluster join`.

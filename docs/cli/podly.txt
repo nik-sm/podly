@@ -8,16 +8,12 @@ Sandbox:
   podly build, images      Rebuild images, or copy them to an offline host
 
 Jobs (Linux):
-  podly worker start       Let this machine run jobs
-  podly cluster submit     Queue a script or a command
+  podly cluster serve      Run the server of a cluster
+  podly worker join, run   Let this machine run jobs
+  podly cluster submit     Queue a command
   podly cluster status     Show jobs and how they ended
-  podly cluster dashboard  Watch machines and jobs
-
-Database:
-  podly db                 Keep keys and values in a shared folder, without a server
 
 More information:
   podly COMMAND --help     Options and examples of one command
   podly commands           List every command
   podly commands --json    Describe every command and option, for scripts and agents
-  podly cluster spec       Job scripts, task.json, JSON output and exit codes

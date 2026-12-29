@@ -13,21 +13,7 @@ use clap::{
 use serde::Serialize;
 
 #[cfg(target_os = "linux")]
-use crate::{
-    assets::TASK_SPEC_MD,
-    cluster_cmd::{
-        Age, ResubmitArgs, SubmitArgs, WaitOptions, cluster_cancel, cluster_cleanup, cluster_cleanup_older,
-        cluster_dashboard, cluster_logs, cluster_resubmit, cluster_status, cluster_submit, cluster_wait,
-        cluster_workers, no_mailbox_to_wait_for, parse_age, parse_seconds, require_mailbox,
-    },
-    config::resolve_mailbox_dir,
-    mailbox::Mailbox,
-    worker::run_worker,
-    worker_cmd::{
-        RegisterArgs, WorkerArgs, WorkerPathGpuArgs, resolve_worker_config, run_worker_doctor, start_worker,
-        stop_worker, worker_logs, worker_shell,
-    },
-};
+use crate::cluster::cli::{ClusterCommand, WorkerCommand};
 use crate::{
     config::AppPaths,
     output::{hint, print_json, print_table},
@@ -63,7 +49,7 @@ fn styled(help: &str) -> String {
     styles = HELP_STYLES,
     name = "podly",
     version,
-    about = "Podly: sandboxes for coding agents, a job queue for your machines and a small database",
+    about = "Podly: sandboxes for coding agents, and a job queue for your machines",
     help_template = "{about}{after-help}\n",
     after_help = styled(include_str!("../docs/cli/podly.txt"))
 )]
@@ -128,35 +114,19 @@ pub enum TopCommand {
         #[command(subcommand)]
         cmd: ImageCommand,
     },
-    /// Keep keys and values in a shared folder, without a server
-    #[command(after_help = styled(include_str!("../docs/cli/db.txt")))]
-    Db(crate::db::DbArgs),
-    /// The new cluster, which nobody should use yet
-    #[cfg(target_os = "linux")]
-    #[command(hide = true)]
-    Next {
-        #[command(subcommand)]
-        cmd: crate::cluster::cli::Next,
-    },
     /// Let this machine run jobs
     #[cfg(target_os = "linux")]
     #[command(after_help = styled(include_str!("../docs/cli/worker.txt")))]
     Worker {
-        /// Config (default: ~/.config/podly/worker_config.toml)
-        #[arg(long, global = true, value_name = "FILE")]
-        config: Option<PathBuf>,
         #[command(subcommand)]
-        cmd: WorkerSubcommand,
+        cmd: WorkerCommand,
     },
-    /// Submit jobs and follow them
+    /// Set up a cluster, submit jobs and follow them
     #[cfg(target_os = "linux")]
     #[command(after_help = styled(include_str!("../docs/cli/cluster.txt")))]
     Cluster {
-        /// Mailbox path (overrides PODLY_MAILBOX and config)
-        #[arg(long, global = true, value_name = "PATH")]
-        mailbox: Option<PathBuf>,
         #[command(subcommand)]
-        cmd: ClusterSubcommand,
+        cmd: ClusterCommand,
     },
 }
 
@@ -165,11 +135,8 @@ impl TopCommand {
     pub fn only_prints(&self) -> bool {
         match self {
             Self::Commands { .. } | Self::Ls { .. } | Self::Info { .. } => true,
-            Self::Db(args) => args.only_prints(),
             #[cfg(target_os = "linux")]
-            Self::Cluster { .. } => true,
-            #[cfg(target_os = "linux")]
-            Self::Worker { cmd, .. } => matches!(cmd, WorkerSubcommand::Doctor { .. } | WorkerSubcommand::Logs { .. }),
+            Self::Cluster { cmd } => cmd.only_prints(),
             _ => false,
         }
     }
@@ -193,189 +160,6 @@ pub enum ImageCommand {
         #[arg(long)]
         trust: bool,
     },
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Debug, Subcommand)]
-pub enum WorkerSubcommand {
-    #[command(hide = true)]
-    Supervise { stdout: PathBuf },
-    /// Check Podman, host settings, storage and GPUs
-    Doctor {
-        #[command(flatten)]
-        args: WorkerPathGpuArgs,
-        /// Emit checks and fixes as JSON (exit 1 on failure)
-        #[arg(long)]
-        json: bool,
-    },
-    /// Start a sandboxed worker on this host
-    Start(Box<RegisterArgs>),
-    /// Stop this host's worker
-    ///
-    /// Running jobs are canceled unless you add --drain. Safe to repeat.
-    Stop(crate::worker_cmd::StopArgs),
-    /// Show logs of this machine's worker container
-    Logs {
-        /// Worker name (default: the one on this machine)
-        #[arg(long, value_name = "NAME")]
-        name: Option<String>,
-        /// Follow live container log output
-        #[arg(short = 'f', long)]
-        follow: bool,
-        /// Show only the last N lines
-        #[arg(long, value_name = "N")]
-        tail: Option<usize>,
-    },
-    /// Open a shell or run a command in the worker
-    Shell {
-        /// Worker name (default: the one on this machine)
-        #[arg(long, value_name = "NAME")]
-        name: Option<String>,
-        /// Command to run after -- (default: zsh)
-        #[arg(last = true, value_name = "CMD")]
-        cmd: Vec<String>,
-    },
-    /// Worker container entry point and private test harness
-    ///
-    /// Use worker start for cluster work. A private test bypasses the
-    /// sandbox and runs every submitted script as the current user.
-    #[command(hide = true)]
-    Run {
-        /// Execute scripts here as your user. Only for isolated tests with a private mailbox
-        #[arg(long, conflicts_with = "binding")]
-        unsandboxed_test: bool,
-        #[command(flatten)]
-        worker: Box<WorkerArgs>,
-        /// GPU model string shown for this worker (e.g. "NVIDIA GPU")
-        #[arg(long, value_name = "MODEL", hide = true)]
-        gpu_model: Option<String>,
-        /// Set by `podly worker start`
-        #[arg(long, hide = true)]
-        binding: Option<String>,
-    },
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Debug, Subcommand)]
-pub enum ClusterSubcommand {
-    /// List workers, free resources and health
-    Workers {
-        /// Emit worker list as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Queue a script or a command
-    #[command(after_help = styled(include_str!("../docs/cli/submit.txt")))]
-    Submit(Box<SubmitArgs>),
-    /// Show recent and active jobs, or one job in detail
-    Status {
-        /// Job to show in full detail
-        #[arg(value_name = "ID")]
-        task_id: Option<String>,
-        /// Show every job, not just the next 20 queued and the latest 10 finished
-        #[arg(long)]
-        all: bool,
-        /// Show only jobs submitted from this project folder
-        #[arg(long, conflicts_with = "task_id")]
-        mine: bool,
-        /// Emit job status as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Wait for one or more jobs to finish
-    ///
-    /// Exit codes: 0 success, 1 failure, 2 worker lost or job canceled or replaced, 3 job or
-    /// mailbox not visible, 4 no live worker could run the job for 60 seconds, 5 an upstream
-    /// job did not succeed, 124 wait timeout. After 4, 5 and 124 the job still exists.
-    Wait {
-        /// One or more job IDs to wait for
-        #[arg(required = true, value_name = "ID")]
-        task_ids: Vec<String>,
-        /// Return as soon as any single listed job finishes
-        #[arg(long)]
-        any: bool,
-        /// Give up after this long, such as 10m, and exit 124
-        #[arg(long, value_name = "TIME", value_parser = parse_seconds)]
-        timeout: Option<u64>,
-        /// Emit the results as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Cancel one or more queued or running jobs
-    ///
-    /// Try each ID independently. Exit 1 if any request fails. To change a
-    /// queued job, use `podly cluster resubmit ID` instead: the new job keeps
-    /// the place in the queue.
-    Cancel {
-        /// One or more job IDs to cancel
-        #[arg(required = true, value_name = "ID")]
-        task_ids: Vec<String>,
-        /// Emit one outcome per job as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Change a job that has not started, or retry a job that did not succeed
-    ///
-    /// Submits a new job with the script, settings and files of the old job.
-    /// Options given here override the settings of the old job. The defaults
-    /// named below apply only to `submit`. Downstream jobs of the old job then
-    /// wait for the new job. If the old job has not started, the new job takes
-    /// the place of the old job in the queue, and the old job never starts.
-    #[command(after_help = styled(include_str!("../docs/cli/resubmit.txt")))]
-    Resubmit(Box<ResubmitArgs>),
-    /// Delete inputs and outputs of finished jobs, here and on the workers
-    ///
-    /// Copy any outputs you want to keep first. Scripts, results and job IDs
-    /// stay in the mailbox, and so do logs unless you add --logs. Nothing is
-    /// ever deleted automatically. Jobs that have not finished are left alone.
-    /// Workers that are away delete their files when they are back.
-    /// Each job is handled independently. Exit 1 if any fails.
-    Cleanup {
-        /// One or more finished job IDs
-        #[arg(required_unless_present = "older_than", value_name = "ID")]
-        task_ids: Vec<String>,
-        /// Every job that finished at least this long ago, such as 30d or 12h
-        #[arg(long, value_name = "AGE", conflicts_with = "task_ids", value_parser = parse_age)]
-        older_than: Option<Age>,
-        /// Also delete the logs. Results keep the last lines
-        #[arg(long)]
-        logs: bool,
-        /// List what would be removed
-        #[arg(long)]
-        dry_run: bool,
-        /// Do not ask before deleting with --older-than
-        #[arg(long, requires = "older_than")]
-        yes: bool,
-        /// Emit one outcome per job as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Print or follow stdout (or --stderr) logs for a job
-    Logs {
-        /// Job ID whose logs to view
-        #[arg(value_name = "ID")]
-        task_id: String,
-        /// Show stderr.log instead of stdout.log
-        #[arg(long)]
-        stderr: bool,
-        /// Follow log output until the job finishes
-        #[arg(short = 'f', long)]
-        follow: bool,
-        /// Show only the last N lines
-        #[arg(long, value_name = "N")]
-        tail: Option<usize>,
-    },
-    /// Watch workers and jobs, and open one for its load and output
-    ///
-    /// Move with the arrow keys, open with Enter, go back with Esc and quit
-    /// with q. It only shows things and never changes anything.
-    Dashboard {
-        /// Seconds between screen updates
-        #[arg(short = 'n', long, default_value_t = 2, value_name = "SEC")]
-        interval: u64,
-    },
-    /// Read the full guide for job scripts and task.json
-    Spec,
 }
 
 #[derive(Serialize)]
@@ -471,7 +255,7 @@ fn collect_commands(cmd: &mut Command, entries: &mut Vec<CommandInfo>) {
 
 fn list_commands(only: &[String], json: bool) -> Result<()> {
     let mut cmd = Cli::command();
-    cmd.build(); // Propagate inherited flags such as --mailbox to each subcommand.
+    cmd.build();
     let mut entries = Vec::new();
     collect_commands(&mut cmd, &mut entries);
     let only = only.join(" ");
@@ -486,7 +270,7 @@ fn list_commands(only: &[String], json: bool) -> Result<()> {
     let mut rows = Vec::new();
     for entry in entries {
         // Separate the command groups.
-        if matches!(entry.command.as_str(), "podly db" | "podly worker" | "podly cluster") {
+        if matches!(entry.command.as_str(), "podly worker" | "podly cluster") {
             rows.push(Default::default());
         }
         rows.push([entry.command, entry.about]);
@@ -509,7 +293,6 @@ pub fn dispatch(cli: Cli, runner: Arc<dyn Podman>, env: &dyn HostEnv, cwd: &Path
     let paths = || AppPaths::resolve(env);
     let app = |paths| App { runner: r, env, paths, cwd };
     match cli.command {
-        Some(TopCommand::Db(args)) => return crate::db::run(args),
         Some(TopCommand::Commands { command, json }) => list_commands(&command, json)?,
         None => Cli::command().print_help()?,
         Some(TopCommand::Run(a)) => return run_sandbox(app(&paths()?), a),
@@ -528,46 +311,9 @@ pub fn dispatch(cli: Cli, runner: Arc<dyn Podman>, env: &dyn HostEnv, cwd: &Path
             import_images(app(&paths()?), &file, trust)?
         }
         #[cfg(target_os = "linux")]
-        Some(TopCommand::Next { cmd }) => crate::cluster::cli::run(cmd, &paths()?.state_dir, env)?,
+        Some(TopCommand::Worker { cmd }) => crate::cluster::cli::worker(cmd, &paths()?.state_dir, env)?,
         #[cfg(target_os = "linux")]
-        Some(TopCommand::Worker { config, cmd }) => {
-            let mut paths = paths()?;
-            if let Some(config) = config {
-                paths.worker_config_path = config;
-            }
-            let app = app(&paths);
-            match cmd {
-                WorkerSubcommand::Supervise { stdout } => crate::worker::supervisor::run(&stdout)?,
-                WorkerSubcommand::Doctor { args, json } => return run_worker_doctor(app, args, json),
-                WorkerSubcommand::Start(args) => start_worker(app, *args)?,
-                WorkerSubcommand::Stop(args) => stop_worker(app, args)?,
-                WorkerSubcommand::Logs { name, follow, tail } => {
-                    return worker_logs(app, name.as_deref(), follow, tail);
-                }
-                WorkerSubcommand::Shell { name, cmd } => return worker_shell(app, name.as_deref(), &cmd),
-                WorkerSubcommand::Run { worker, gpu_model, unsandboxed_test, binding } => {
-                    let registered = binding.is_some()
-                        && Path::new("/run/.containerenv").is_file()
-                        && env.env_var("PODLY_SANDBOX").as_deref() == Some("1");
-                    anyhow::ensure!(
-                        registered || unsandboxed_test,
-                        "use `podly worker start` to run jobs in a sandbox. Direct execution requires --unsandboxed-test and a private test mailbox"
-                    );
-                    if unsandboxed_test {
-                        eprintln!("podly: unsandboxed test worker. Every job runs as your current user");
-                    }
-                    let mut cfg = resolve_worker_config(app, *worker, gpu_model, true)?.0;
-                    cfg.instance_prefix = binding.as_ref().and_then(|b| b.rsplit('/').next()).map(str::to_owned);
-                    cfg.binding = binding;
-                    // A direct worker must never clean a host Podman store.
-                    let nested = (registered && env.env_var("XDG_RUNTIME_DIR").is_some()).then_some(runner);
-                    let _ = signal_hook::flag::register(signal_hook::consts::SIGUSR1, cfg.drain.clone());
-                    run_worker(cfg, nested, install_stop_flag())?
-                }
-            }
-        }
-        #[cfg(target_os = "linux")]
-        Some(TopCommand::Cluster { mailbox, cmd }) => return dispatch_cluster(cmd, mailbox.as_deref(), env, cwd),
+        Some(TopCommand::Cluster { cmd }) => crate::cluster::cli::cluster(cmd, &paths()?.state_dir, env)?,
     }
     Ok(0)
 }
@@ -579,59 +325,4 @@ pub(crate) fn install_stop_flag() -> Arc<AtomicBool> {
         let _ = signal_hook::flag::register(sig, Arc::clone(&stop));
     }
     stop
-}
-
-/// The other pages are not part of the program, so link to those of this version.
-#[cfg(target_os = "linux")]
-fn spec_text() -> String {
-    let docs = concat!("](", env!("CARGO_PKG_REPOSITORY"), "/blob/v", env!("CARGO_PKG_VERSION"), "/docs/");
-    TASK_SPEC_MD.replace("](", docs)
-}
-
-#[cfg(target_os = "linux")]
-fn dispatch_cluster(cmd: ClusterSubcommand, mailbox: Option<&Path>, env: &dyn HostEnv, cwd: &Path) -> Result<i32> {
-    let mb = || {
-        let path = resolve_mailbox_dir(mailbox, env)?;
-        // A typo must not look like an empty cluster or start a new one.
-        anyhow::ensure!(
-            path.is_dir(),
-            "there is no mailbox folder at {}. Check the path and the mount",
-            path.display()
-        );
-        anyhow::Ok(Mailbox::new(path))
-    };
-    let used = || {
-        let mailbox = mb()?;
-        require_mailbox(&mailbox)?;
-        anyhow::Ok(mailbox)
-    };
-    match cmd {
-        ClusterSubcommand::Spec => print!("{}", spec_text()),
-        ClusterSubcommand::Workers { json } => cluster_workers(&used()?, json)?,
-        ClusterSubcommand::Submit(sub) => return cluster_submit(&mb()?, cwd, *sub),
-        ClusterSubcommand::Status { task_id, all, mine, json } => {
-            cluster_status(&used()?, task_id.as_deref(), all, mine.then_some(cwd), json)?
-        }
-        ClusterSubcommand::Wait { task_ids, any, timeout, json } => {
-            let opts = WaitOptions { any, timeout_sec: timeout, json, ..WaitOptions::default() };
-            // Exit code 1 would say that the job failed.
-            return match mb().and_then(|mailbox| mailbox.refuse_old().map(|()| mailbox)) {
-                Ok(mailbox) => cluster_wait(&mailbox, &task_ids, opts),
-                Err(e) => no_mailbox_to_wait_for(&e, json),
-            };
-        }
-        ClusterSubcommand::Resubmit(args) => return cluster_resubmit(&used()?, cwd, *args),
-        ClusterSubcommand::Cancel { task_ids, json } => return cluster_cancel(&used()?, &task_ids, json),
-        ClusterSubcommand::Cleanup { task_ids, older_than, logs, dry_run, yes, json } => {
-            return match older_than {
-                Some(age) => cluster_cleanup_older(&used()?, &age, logs, dry_run, yes, json),
-                None => cluster_cleanup(&used()?, &task_ids, logs, dry_run, json),
-            };
-        }
-        ClusterSubcommand::Logs { task_id, stderr, follow, tail } => {
-            cluster_logs(&used()?, &task_id, stderr, tail, follow)?
-        }
-        ClusterSubcommand::Dashboard { interval } => cluster_dashboard(mb()?, interval, &install_stop_flag())?,
-    }
-    Ok(0)
 }

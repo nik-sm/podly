@@ -1,5 +1,5 @@
-//! Short task IDs that people can read, remember and type, such as
-//! `brisk-fern-482`. There are 36 million, and a taken one is never reused.
+//! Job IDs that people can read and tell apart, such as `brisk-fern-k3f9a2x7`.
+//! They are unique without asking anybody.
 use anyhow::Result;
 
 const ADJECTIVES: &[&str] = &[
@@ -43,42 +43,35 @@ const PLANTS: &[&str] = &[
     "zinnia",
 ];
 
-/// Unique without asking anybody, such as `brisk-fern-k3f9a2x7`.
-pub(crate) fn unique() -> Result<String> {
-    let mut bytes = [0; 8];
+pub(super) fn job_id() -> Result<String> {
+    let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("cannot generate a job ID: {e}"))?;
-    let mut rest = u64::from_le_bytes(bytes);
-    let end = (0..8).filter_map(|_| {
-        let digit = u32::try_from(rest % 36).ok()?;
-        rest /= 36;
-        char::from_digit(digit, 36)
-    });
-    let end: String = end.collect();
-    let words = random()?;
-    let words = words.rsplit_once('-').map_or(words.as_str(), |(words, _)| words);
-    Ok(format!("{words}-{end}"))
-}
-
-pub(super) fn random() -> Result<String> {
-    // Submitters on different machines must not repeat each other's choices.
-    let mut seed = [0; 8];
-    getrandom::fill(&mut seed).map_err(|e| anyhow::anyhow!("cannot generate a job ID: {e}"))?;
-    let mut rng = fastrand::Rng::with_seed(u64::from_le_bytes(seed));
-    let adjective = rng.choice(ADJECTIVES).copied().unwrap_or("quiet");
-    let plant = rng.choice(PLANTS).copied().unwrap_or("elm");
-    Ok(format!("{adjective}-{plant}-{}", rng.u32(100..1000)))
+    let mut rest = u128::from_le_bytes(bytes);
+    let mut next = |choices: usize| {
+        let choices = choices as u128;
+        let choice = rest % choices;
+        rest /= choices;
+        usize::try_from(choice).unwrap_or_default()
+    };
+    let adjective = ADJECTIVES.get(next(ADJECTIVES.len())).copied().unwrap_or_default();
+    let plant = PLANTS.get(next(PLANTS.len())).copied().unwrap_or_default();
+    let end: String = (0..8).filter_map(|_| char::from_digit(u32::try_from(next(36)).ok()?, 36)).collect();
+    Ok(format!("{adjective}-{plant}-{end}"))
 }
 
 #[test]
-fn words_are_unique_short_and_plain() -> Result<()> {
+fn job_ids_are_readable_and_differ() -> Result<()> {
     for words in [ADJECTIVES, PLANTS] {
         assert_eq!(words.len(), 200);
-        assert!(words.is_sorted_by(|a, b| a < b));
+        assert!(words.windows(2).all(|w| w[0] < w[1]));
         assert!(words.iter().all(|w| (2..=8).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_lowercase())));
     }
-    assert_ne!(random()?, random()?);
-    let id = unique()?;
-    let parts: Vec<_> = id.split('-').collect();
-    assert!(parts.len() == 3 && parts[2].len() == 8, "{id}");
+    let ids: std::collections::HashSet<_> = (0..1000).map(|_| job_id()).collect::<Result<_>>()?;
+    assert_eq!(ids.len(), 1000);
+    for id in &ids {
+        super::check_id(id)?;
+        let parts: Vec<_> = id.split('-').collect();
+        assert!(parts.len() == 3 && parts[2].len() == 8, "{id}");
+    }
     Ok(())
 }

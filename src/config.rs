@@ -7,11 +7,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::{
     assets::{GLOBAL_DEFAULTS, PROJECT_TEMPLATES},
-    mailbox::{TaskSpec, atomic_write_bytes},
     output::notice,
     runner::HostEnv,
 };
@@ -26,7 +25,6 @@ pub struct AppPaths {
     pub state_dir: PathBuf,
     pub claude_dir: PathBuf,
     pub codex_dir: PathBuf,
-    pub worker_config_path: PathBuf,
 }
 
 fn env_path(env: &dyn HostEnv, key: &str) -> Option<PathBuf> {
@@ -45,7 +43,6 @@ impl AppPaths {
         Ok(Self {
             claude_dir: state_dir.join("agents/claude"),
             codex_dir: state_dir.join("agents/codex"),
-            worker_config_path: config_dir.join("worker_config.toml"),
             config_dir,
             state_dir,
         })
@@ -69,79 +66,8 @@ impl AppPaths {
     }
 }
 
-/// Host-only cluster worker configuration stored in `~/.config/podly/worker_config.toml`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WorkerSettings {
-    pub project: Option<PathBuf>,
-    pub name: Option<String>,
-    pub mailbox: Option<PathBuf>,
-    pub shared_data: Option<PathBuf>,
-    pub scratch: Option<PathBuf>,
-    pub scratch_gb: Option<u64>,
-    pub cpus: Option<u32>,
-    pub ram_gb: Option<u64>,
-    pub gpus: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
-    pub offline: Option<bool>,
-}
-
-impl WorkerSettings {
-    pub fn load(path: &Path) -> Result<Self> {
-        load_toml_file(path)
-    }
-
-    // A bare source name tells Podman to create a named volume.
-    pub(crate) fn resolve_storage(&mut self, cwd: &Path) -> Result<()> {
-        for path in [&mut self.mailbox, &mut self.shared_data, &mut self.scratch].into_iter().flatten() {
-            ensure!(!path.as_os_str().is_empty(), "storage paths cannot be empty");
-            *path = cwd.join(&*path);
-            if path.components().any(|c| c == std::path::Component::ParentDir) && path.is_dir() {
-                *path = path.canonicalize()?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn check_mounts(&self) -> Result<()> {
-        for path in [&self.mailbox, &self.shared_data].into_iter().flatten() {
-            ensure!(path.is_dir(), "expected an existing directory at {}", path.display());
-        }
-        Ok(())
-    }
-
-    pub fn save(&self, path: &Path) -> Result<()> {
-        let header = "# Host-only Podly worker settings.\n# Command-line options override this file. PODLY_MAILBOX also overrides mailbox.\n\n";
-        let body = toml::to_string_pretty(self).context("serialize worker config")?;
-        atomic_write_bytes(path, format!("{header}{body}").as_bytes())
-    }
-}
-
-/// Optional project-local safe cluster submission defaults in `.podly/cluster_config.toml`.
-/// Never contains host paths or device options (`deny_unknown_fields` rejects them).
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct LocalClusterConfig {
-    pub default_worker: Option<String>,
-    pub default_cpus: Option<u32>,
-    pub default_ram_gb: Option<u64>,
-    pub default_gpus: Option<u32>,
-    pub default_disk_gb: Option<u64>,
-    pub default_time_limit_sec: Option<u64>,
-    pub default_tags: Vec<String>,
-}
-
 fn read_text(path: &Path) -> Result<String> {
     fs::read_to_string(path).with_context(|| format!("read {}", path.display()))
-}
-
-fn load_toml_file<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
-    if !path.exists() {
-        return Ok(T::default());
-    }
-    let text = read_text(path)?;
-    toml::from_str(&text).with_context(|| format!("parse {}", path.display()))
 }
 
 pub fn slug(input: &str) -> String {
@@ -261,16 +187,14 @@ pub fn resolve_settings(
     if let Some(ref project) = loc.local_dir {
         let local = loc.approved.as_ref().unwrap_or(project);
         ensure!(!local.is_symlink(), "{} must be a real directory", local.display());
-        for name in ["Containerfile", "name", "allowlist.txt", "env.txt", "volumes.txt", "cluster_config.toml"] {
+        for name in ["Containerfile", "name", "allowlist.txt", "env.txt", "volumes.txt"] {
             let f = local.join(name);
             ensure!(!f.is_symlink(), "{} must not be a symlink", f.display());
             ensure!(!f.exists() || f.is_file(), "{} must be a file", f.display());
         }
-        for forbidden in ["podman-options.txt", "worker_config.toml"] {
-            let f = local.join(forbidden);
-            if f.exists() || f.is_symlink() {
-                notices.push(format!("ignoring {} (host settings only)", f.display()));
-            }
+        let forbidden = local.join("podman-options.txt");
+        if forbidden.exists() || forbidden.is_symlink() {
+            notices.push(format!("ignoring {} (host settings only)", forbidden.display()));
         }
 
         let local_file = |n: &str| {
@@ -522,57 +446,4 @@ pub fn init_project(paths: &AppPaths, cwd: &Path) -> Result<(PathBuf, Written)> 
         }
     }
     Ok((dir, created))
-}
-
-fn container_mailbox(enabled: bool) -> Option<PathBuf> {
-    (enabled && Path::new("/mailbox").is_dir()).then(|| PathBuf::from("/mailbox"))
-}
-
-fn mailbox_override(cli: Option<&Path>, env: &dyn HostEnv, in_container: bool) -> Option<PathBuf> {
-    cli.map(PathBuf::from)
-        .or_else(|| env_path(env, "PODLY_MAILBOX"))
-        .or_else(|| container_mailbox(in_container && env.env_var("PODLY_SANDBOX").as_deref() == Some("1")))
-}
-
-/// Explicit paths and a sandbox mount take priority over saved settings.
-pub fn resolve_optional_mailbox(
-    cli_mailbox: Option<&Path>,
-    saved: &WorkerSettings,
-    env: &dyn HostEnv,
-    in_container_fallback: bool,
-) -> Option<PathBuf> {
-    mailbox_override(cli_mailbox, env, in_container_fallback)
-        .or_else(|| saved.mailbox.clone())
-        .or_else(|| container_mailbox(in_container_fallback))
-}
-
-/// A head client with a mailbox override needs neither HOME nor worker settings.
-pub fn resolve_mailbox_dir(cli_mailbox: Option<&Path>, env: &dyn HostEnv) -> Result<PathBuf> {
-    if let Some(path) = mailbox_override(cli_mailbox, env, true) {
-        return Ok(path);
-    }
-    let paths = AppPaths::resolve(env)?;
-    let saved = WorkerSettings::load(&paths.worker_config_path)?;
-    saved.mailbox.or_else(|| container_mailbox(true)).with_context(|| {
-        format!(
-            "no mailbox path configured; pass --mailbox PATH, set PODLY_MAILBOX, or configure `mailbox` in {}",
-            paths.worker_config_path.display()
-        )
-    })
-}
-
-/// Resolves a baseline `TaskSpec` with priority: local `.podly/cluster_config.toml` > defaults.
-pub fn resolve_submit_defaults(cwd: &Path) -> Result<TaskSpec> {
-    let local: LocalClusterConfig = match WorkspaceLocation::locate(cwd).local_dir {
-        Some(dir) => load_toml_file(&dir.join("cluster_config.toml"))?,
-        None => LocalClusterConfig::default(),
-    };
-    let mut spec = TaskSpec { target_worker: local.default_worker, ..TaskSpec::default() };
-    spec.resources.cpus = local.default_cpus.unwrap_or(spec.resources.cpus);
-    spec.resources.ram_gb = local.default_ram_gb.unwrap_or(spec.resources.ram_gb);
-    spec.resources.gpus = local.default_gpus.unwrap_or(spec.resources.gpus);
-    spec.resources.disk_gb = local.default_disk_gb.unwrap_or(spec.resources.disk_gb);
-    spec.resources.require_tags = local.default_tags;
-    spec.time_limit_sec = local.default_time_limit_sec.unwrap_or(spec.time_limit_sec);
-    Ok(spec)
 }

@@ -22,11 +22,10 @@ use crate::{
     assets::materialize,
     cli::App,
     config::{
-        ALLOWED_PODMAN_PREFIXES, AppPaths, BASE_IMAGE, PROXY_IMAGE, ResolvedSettings, VolumeEntry, WorkerSettings,
-        WorkspaceLocation, allowlist_squid_text, hostports_squid_text, init_project, resolve_optional_mailbox,
-        resolve_settings, save_allowlist,
+        ALLOWED_PODMAN_PREFIXES, AppPaths, BASE_IMAGE, PROXY_IMAGE, ResolvedSettings, VolumeEntry, WorkspaceLocation,
+        allowlist_squid_text, hostports_squid_text, init_project, resolve_settings, save_allowlist,
     },
-    mailbox::{atomic_write_json, generate_instance_id, read_json},
+    files::{random_id, read_json, write_json},
     output::{
         confirm, format_duration, heading, hint, kv, kv_join, kv_opt, notice, plain, print_json, print_table, state,
     },
@@ -35,18 +34,16 @@ use crate::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SessionKind<'a> {
+enum SessionKind {
     Sandbox,
     SingleUse,
-    Worker(&'a str),
 }
 
-impl SessionKind<'_> {
+impl SessionKind {
     fn label(self) -> &'static str {
         match self {
             Self::Sandbox => "sandbox",
             Self::SingleUse => "single-use",
-            Self::Worker(_) => "worker",
         }
     }
 }
@@ -84,7 +81,7 @@ impl SessionNames {
 // name could already describe a replacement container.
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-pub(crate) struct Container {
+struct Container {
     pub id: String,
     pub state: ContainerState,
     pub config: ContainerConfig,
@@ -93,29 +90,28 @@ pub(crate) struct Container {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-pub(crate) struct ContainerState {
+struct ContainerState {
     pub running: bool,
-    pub status: String,
 }
 
 #[derive(Deserialize)]
-pub(crate) struct ContainerConfig {
+struct ContainerConfig {
     #[serde(rename = "Labels")]
     pub labels: BTreeMap<String, String>,
 }
 
 impl Container {
-    pub(crate) fn label(&self, key: &str) -> Option<&String> {
+    fn label(&self, key: &str) -> Option<&String> {
         self.config.labels.get(key)
     }
 
-    pub(crate) fn has_bind(&self, source: &Path, destination: &str, writable: bool) -> bool {
+    fn has_bind(&self, source: &Path, destination: &str, writable: bool) -> bool {
         self.mounts
             .iter()
             .any(|m| m.kind == "bind" && m.destination == destination && m.source == source && m.writable == writable)
     }
 
-    pub(crate) fn inspect(runner: &dyn Podman, name: &str) -> Result<Option<Self>> {
+    fn inspect(runner: &dyn Podman, name: &str) -> Result<Option<Self>> {
         let out = runner.output(&["container", "inspect", "-f", "{{json .}}", name])?;
         if !out.success() && runner.output(&["container", "exists", name])?.code == 1 {
             return Ok(None);
@@ -146,7 +142,7 @@ impl Container {
         match agent.config.labels.get("podly.kind").map(String::as_str) {
             Some("sandbox" | "single-use") => agent.check_workspace(ws)?,
             Some("worker") => {
-                bail!("{} is a cluster worker container. Run `podly worker stop` to stop it", names.agent)
+                bail!("{} is a worker of an older podly. Stop it with that version", names.agent)
             }
             _ => bail!("cannot confirm {} is a Podly sandbox", names.agent),
         }
@@ -228,9 +224,6 @@ pub struct SandboxLaunchArgs {
     pub trust: bool,
     #[command(flatten)]
     pub podman: PodmanOptArgs,
-    /// Mount /mailbox and optional read-only /shared-data
-    #[arg(long, help_heading = "Cluster Integration")]
-    pub cluster: bool,
     /// Command to run after -- (default: zsh)
     #[arg(last = true, value_name = "CMD")]
     pub cmd: Vec<String>,
@@ -285,7 +278,7 @@ fn a_duplicate_descriptor_does_not_extend_the_session_lock() -> Result<()> {
 }
 
 impl SessionLock {
-    /// Commands for one sandbox or worker take turns. Most need a second or two.
+    /// Commands for one sandbox take turns. Most need a second or two.
     pub fn acquire(names: &SessionNames) -> Result<Self> {
         Self::within(names, Duration::from_secs(20))
     }
@@ -525,36 +518,18 @@ fn save_hosts(loc: &WorkspaceLocation, hosts: &[String], allow_file: &Path) -> R
     Ok(())
 }
 
-// A named stop can find an orphaned sandbox with no remaining workspace
-// label. It can clear that session, but must not touch a checkout.
-#[derive(Clone, Copy)]
-pub(crate) enum SessionOwner<'a> {
-    Sandbox(Option<&'a Path>),
-    Worker(&'a str),
-}
-
-impl SessionOwner<'_> {
-    fn label(self) -> Option<String> {
-        match self {
-            Self::Worker(worker) => Some(format!("worker:{worker}")),
-            Self::Sandbox(ws) => ws.map(|path| {
-                let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
-                format!("sandbox:{digest:x}")
-            }),
-        }
-    }
+fn owner_label(ws: &Path) -> String {
+    format!("sandbox:{:x}", Sha256::digest(ws.as_os_str().as_encoded_bytes()))
 }
 
 // Call only after removing the original agent or confirming its absence.
 // Never use network rm -f: it would also kill attached containers.
-pub(crate) fn cleanup_session(runner: &dyn Podman, names: &SessionNames, owner: SessionOwner<'_>) -> Result<()> {
+// A named stop can find an orphaned sandbox with no remaining workspace
+// label. It can clear that session, but must not touch a checkout.
+fn cleanup_session(runner: &dyn Podman, names: &SessionNames, ws: Option<&Path>) -> Result<()> {
     ensure!(runner.output(&["container", "exists", &names.agent])?.code == 1, "cannot confirm {} is gone", names.agent);
-    let ws = match owner {
-        SessionOwner::Sandbox(ws) => ws,
-        SessionOwner::Worker(_) => None,
-    };
     let contents =
-        names.session_dir.try_exists()?.then(|| session_contents(names, owner)).transpose().with_context(|| {
+        names.session_dir.try_exists()?.then(|| session_contents(names, ws)).transpose().with_context(|| {
             format!("check ownership and contents of {} before retrying", names.session_dir.display())
         })?;
     if let Some(proxy) = Container::session_proxy(runner, names, ws)? {
@@ -611,18 +586,15 @@ fn remove_network(runner: &dyn Podman, names: &SessionNames, key: &str, owner: &
 
 // Check the whole session before removing anything. A sandbox name alone
 // is not evidence that we own an options file, or policy.
-fn session_contents(names: &SessionNames, owner: SessionOwner<'_>) -> Result<Vec<walkdir::DirEntry>> {
+fn session_contents(names: &SessionNames, ws: Option<&Path>) -> Result<Vec<walkdir::DirEntry>> {
     let dir = &names.session_dir;
     ensure!(dir.symlink_metadata()?.is_dir(), "expected a plain session directory");
     let marker_path = dir.join("owner.json");
     let marked = marker_path.try_exists()?;
     if marked {
         let stored: String = read_json(&marker_path)?;
-        let matches = match owner.label() {
-            Some(label) => stored == label,
-            None => stored.starts_with("sandbox:"),
-        };
-        ensure!(matches, "{} belongs to a different workspace or worker", names.agent);
+        let matches = ws.map_or_else(|| stored.starts_with("sandbox:"), |ws| stored == owner_label(ws));
+        ensure!(matches, "{} belongs to a different workspace", names.agent);
     }
     let mut entries = Vec::new();
     let mut marker = None;
@@ -675,7 +647,7 @@ fn add_persistent_volumes(
             let recorded = labels.as_ref().and_then(|l| l.get("podly.owner"));
             ensure!(
                 recorded.map(String::as_str) == Some(owner),
-                "cannot confirm ownership of volume {vol_name} for {owner}. Preserve it and choose a distinct checkout path, worker or volume name"
+                "cannot confirm ownership of volume {vol_name} for {owner}. Preserve it and choose a distinct checkout path or volume name"
             );
             ""
         };
@@ -685,15 +657,15 @@ fn add_persistent_volumes(
 }
 
 /// Owns cleanup from the first session directory write through successful startup.
-pub(crate) struct SessionGuard<'a> {
+struct SessionGuard<'a> {
     runner: &'a dyn Podman,
     names: &'a SessionNames,
-    owner: SessionOwner<'a>,
+    ws: &'a Path,
     persistent: bool,
 }
 
 impl SessionGuard<'_> {
-    pub fn persist(mut self) {
+    fn persist(mut self) {
         self.persistent = true;
     }
 }
@@ -701,7 +673,7 @@ impl SessionGuard<'_> {
 impl Drop for SessionGuard<'_> {
     fn drop(&mut self) {
         if !self.persistent
-            && let Err(err) = cleanup_session(self.runner, self.names, self.owner)
+            && let Err(err) = cleanup_session(self.runner, self.names, Some(self.ws))
         {
             notice(format_args!("retained session {}: {err:#}", self.names.agent));
         }
@@ -710,7 +682,7 @@ impl Drop for SessionGuard<'_> {
 
 // Preparing a tag does not reserve it. Another checkout can rebuild the
 // same named image before launch. Verify the ID we will actually run.
-pub(crate) fn image_id(runner: &dyn Podman, settings: &ResolvedSettings) -> Result<String> {
+fn image_id(runner: &dyn Podman, settings: &ResolvedSettings) -> Result<String> {
     let image = &settings.image;
     let id = runner.inspect("image", "{{.Id}}", image).with_context(|| format!("cannot inspect image {image}"))?;
     ensure!(id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()), "missing image ID for {image}");
@@ -724,76 +696,25 @@ pub(crate) fn image_id(runner: &dyn Podman, settings: &ResolvedSettings) -> Resu
     Ok(id)
 }
 
-pub(crate) type Bind = (PathBuf, &'static str, &'static str);
-
-// Even a valid root bind can be hidden in part by a later volume.
-fn check_extra_destinations(settings: &ResolvedSettings, binds: &[Bind]) -> Result<()> {
-    let options = settings.all_opts.iter().filter_map(|v| {
-        let spec = v.strip_prefix("--volume=").or_else(|| v.strip_prefix("--device="))?;
-        Some(
-            spec.split(':')
-                .nth(1)
-                .filter(|p| p.starts_with('/'))
-                .unwrap_or_else(|| spec.split(':').next().unwrap_or(spec)),
-        )
-    });
-    for dest in settings.volumes.iter().map(|v| v.dest.as_str()).chain(options) {
-        let path = Path::new(dest);
-        ensure!(!path.components().any(|p| p == std::path::Component::ParentDir), "ambiguous mount destination {dest}");
-        for (_, root, _) in binds {
-            ensure!(
-                !path.starts_with(root) && !Path::new(root).starts_with(path),
-                "mount at {dest} conflicts with Podly's cluster mount at {root}"
-            );
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn build_session_run_args<'a>(
+fn build_session_run_args<'a>(
     app: App<'a>,
     loc: &'a WorkspaceLocation,
     settings: &ResolvedSettings,
     names: &'a SessionNames,
-    kind: SessionKind<'a>,
+    kind: SessionKind,
     envs: &[String],
-    extra_binds: &[Bind],
 ) -> Result<(ArgList, SessionGuard<'a>)> {
     let App { runner, paths, .. } = app;
-    if !extra_binds.is_empty() {
-        check_extra_destinations(settings, extra_binds)?;
-    }
     fs::create_dir_all(paths.state_dir.join("sessions"))?;
     fs::create_dir(&names.session_dir)?;
-    let guard = SessionGuard {
-        runner,
-        names,
-        owner: match kind {
-            SessionKind::Worker(worker) => SessionOwner::Worker(worker),
-            _ => SessionOwner::Sandbox(Some(&loc.ws)),
-        },
-        persistent: false,
-    };
+    let guard = SessionGuard { runner, names, ws: &loc.ws, persistent: false };
     fs::create_dir_all(names.session_dir.join("squid"))?;
-    let worker = matches!(kind, SessionKind::Worker(_));
-    let owner = guard.owner.label().context("missing session owner")?;
-    atomic_write_json(&names.session_dir.join("owner.json"), &owner)?;
+    let owner = owner_label(&loc.ws);
+    write_json(&names.session_dir.join("owner.json"), &owner)?;
 
     let mut args = ArgList::new();
     // Podman would otherwise copy the host's proxy variables, which can hold a password.
-    args.extend_str(["run", "--pull=never", "--init", "--http-proxy=false"]);
-    // Do not let image VOLUME directives create mounts inside cluster binds.
-    if !extra_binds.is_empty() {
-        args.push("--image-volume=ignore");
-    }
-    if worker {
-        // Keep the original container and logs for inspection even on early exit.
-        // Jobs get a fresh /proc of their own, which the kernel allows only
-        // if this one hides nothing. File permissions still protect it.
-        args.extend_str(["--pid=private", "--restart=no", "--security-opt=unmask=ALL"]);
-    } else {
-        args.push("--rm");
-    }
+    args.extend_str(["run", "--pull=never", "--init", "--http-proxy=false", "--rm"]);
     args.kv("--name", &names.agent)
         .kv("--label", format!("podly.workspace={}", loc.ws.display()))
         .kv("--label", format!("podly.kind={}", kind.label()))
@@ -805,38 +726,31 @@ pub(crate) fn build_session_run_args<'a>(
         .env("COLORTERM")
         .env("PODLY_SANDBOX=1");
 
-    if !worker {
-        let dotfiles = paths.config_dir.join("dotfiles");
-        for entry in walkdir::WalkDir::new(&dotfiles).min_depth(1).into_iter().flatten() {
-            if entry.path_is_symlink() && entry.path().read_link().is_ok_and(|path| path.is_absolute()) {
-                notice(format_args!(
-                    "{} is an absolute symlink. Use a regular file if the target is only on the host",
-                    entry.path().display()
-                ));
-            }
+    let dotfiles = paths.config_dir.join("dotfiles");
+    for entry in walkdir::WalkDir::new(&dotfiles).min_depth(1).into_iter().flatten() {
+        if entry.path_is_symlink() && entry.path().read_link().is_ok_and(|path| path.is_absolute()) {
+            notice(format_args!(
+                "{} is an absolute symlink. Use a regular file if the target is only on the host",
+                entry.path().display()
+            ));
         }
-        args.vol(&dotfiles, "/home/dev/.dotfiles", "ro");
-        args.kv("-w", &loc.workdir).vol(&paths.claude_dir, "/home/dev/.claude", "rw").vol(
-            &paths.codex_dir,
-            "/home/dev/.codex",
-            "rw",
-        );
-        if let Some(parent) = settings.history_path.parent() {
-            fs::create_dir_all(parent)?;
-            args.vol(parent, "/home/dev/.local/state/podly", "rw")
-                .env("HISTFILE=/home/dev/.local/state/podly/zsh_history");
-        }
-        mount_workspace(loc, &mut args);
-        for dir in [&paths.config_dir, &paths.state_dir] {
-            protect_own_files(dir, loc, &mut args)?;
-        }
+    }
+    args.vol(&dotfiles, "/home/dev/.dotfiles", "ro");
+    args.kv("-w", &loc.workdir).vol(&paths.claude_dir, "/home/dev/.claude", "rw").vol(
+        &paths.codex_dir,
+        "/home/dev/.codex",
+        "rw",
+    );
+    if let Some(parent) = settings.history_path.parent() {
+        fs::create_dir_all(parent)?;
+        args.vol(parent, "/home/dev/.local/state/podly", "rw").env("HISTFILE=/home/dev/.local/state/podly/zsh_history");
+    }
+    mount_workspace(loc, &mut args);
+    for dir in [&paths.config_dir, &paths.state_dir] {
+        protect_own_files(dir, loc, &mut args)?;
     }
     if !settings.volumes.is_empty() {
-        let prefix = if worker { names.agent.clone() } else { format!("podly-{}", loc.name) };
-        add_persistent_volumes(runner, &mut args, &prefix, &owner, &settings.volumes)?;
-    }
-    for (src, dst, mode) in extra_binds {
-        args.vol(src, dst, mode);
+        add_persistent_volumes(runner, &mut args, &format!("podly-{}", loc.name), &owner, &settings.volumes)?;
     }
     args.extend_str(settings.all_opts.iter().cloned());
     if settings.env_file.is_file() {
@@ -851,8 +765,8 @@ pub(crate) fn build_session_run_args<'a>(
     if !settings.uses_proxy {
         args.kv("--network", "none").kv("--label", "podly.proxy-ip=none");
     } else {
-        let owner = generate_instance_id()?;
-        atomic_write_json(&names.session_dir.join("network.json"), &owner)?;
+        let owner = random_id()?;
+        write_json(&names.session_dir.join("network.json"), &owner)?;
         runner.checked(
             &[
                 "network",
@@ -911,8 +825,8 @@ fn announce(loc: &WorkspaceLocation, paths: &AppPaths) {
     }
 }
 
-/// What the user added to every sandbox and worker, as `podly info` shows it.
-pub(crate) fn announce_options(settings: &ResolvedSettings) {
+/// What the user added to every sandbox, as `podly info` shows it.
+fn announce_options(settings: &ResolvedSettings) {
     if !settings.all_opts.is_empty() {
         notice(format_args!("Podman options: {}", settings.all_opts.join(" ")));
     }
@@ -934,12 +848,10 @@ struct SavedOptions {
     allow: Vec<String>,
     podman_opts: Vec<String>,
     offline: bool,
-    // A bind can still refer to the old inode after a directory swap or
-    // an atomic upgrade at the same path. Podman reports the path only.
-    sources: SourceIds,
+    // The bind can still refer to the old folder after a new one took its
+    // place. Podman reports the path only.
+    workspace: (u64, u64),
 }
-
-type SourceIds = BTreeMap<PathBuf, (u64, u64)>;
 
 fn source_identity(path: &Path) -> Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
@@ -955,47 +867,7 @@ fn read_saved_options(session_dir: &Path) -> Result<SavedOptions> {
 fn write_saved_options(session_dir: &Path, mut normalized: SavedOptions) -> Result<()> {
     normalized.allow.sort_unstable();
     normalized.allow.dedup();
-    atomic_write_json(&session_dir.join("options.json"), &normalized)
-}
-
-fn requested_cluster(app: App<'_>, requested: bool) -> Result<Option<WorkerSettings>> {
-    if !requested {
-        return Ok(None);
-    }
-    ensure!(app.env.os_name() == "linux", "--cluster needs a Linux host. Run podly there, for example over SSH");
-    let cfg = resolve_cluster_config(app, WorkerSettings::load(&app.paths.worker_config_path)?)?;
-    cfg.check_mounts()?;
-    Ok(Some(cfg))
-}
-
-fn resolve_cluster_config(app: App<'_>, mut cfg: WorkerSettings) -> Result<WorkerSettings> {
-    cfg.mailbox = resolve_optional_mailbox(None, &cfg, app.env, false);
-    cfg.resolve_storage(app.cwd)?;
-    // Podman may report the original source spelling even after a symlink
-    // points somewhere else. Save the actual target in the bind arguments.
-    for path in [&mut cfg.mailbox, &mut cfg.shared_data].into_iter().flatten() {
-        if path.is_dir() {
-            *path = path.canonicalize()?;
-        }
-    }
-    Ok(cfg)
-}
-
-fn cluster_extra_binds(app: App<'_>, cluster: bool) -> Result<Vec<Bind>> {
-    let paths = app.paths;
-    let Some(worker_cfg) = requested_cluster(app, cluster)? else { return Ok(Vec::new()) };
-    let mb = worker_cfg.mailbox.with_context(|| {
-        format!(
-            "cluster mount requested, but no mailbox configured; set PODLY_MAILBOX or configure `mailbox` in {}",
-            paths.worker_config_path.display()
-        )
-    })?;
-    let exe = std::env::current_exe().context("cannot locate podly for --cluster")?;
-    let mut binds = vec![(mb, "/mailbox", "rw"), (exe, "/usr/local/bin/podly", "ro")];
-    if let Some(sd) = worker_cfg.shared_data {
-        binds.push((sd, "/shared-data", "ro"));
-    }
-    Ok(binds)
+    write_json(&session_dir.join("options.json"), &normalized)
 }
 
 fn init_launch(app: App<'_>, trust: bool) -> Result<WorkspaceLocation> {
@@ -1008,63 +880,15 @@ fn init_launch(app: App<'_>, trust: bool) -> Result<WorkspaceLocation> {
     Ok(loc)
 }
 
-#[derive(Default)]
-struct ClusterMounts {
-    mailbox: Option<PathBuf>,
-    shared_data: Option<PathBuf>,
-    client: Option<PathBuf>,
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-pub(crate) struct Mount {
+struct Mount {
     #[serde(rename = "Type")]
     pub kind: String,
     pub source: PathBuf,
     pub destination: String,
     #[serde(rename = "RW")]
     pub writable: bool,
-}
-
-fn cluster_mounts(agent: &Container) -> Result<ClusterMounts> {
-    let mut mounts = ClusterMounts::default();
-    for m in &agent.mounts {
-        let (target, writable) = match m.destination.as_str() {
-            "/mailbox" => (&mut mounts.mailbox, true),
-            "/shared-data" => (&mut mounts.shared_data, false),
-            "/usr/local/bin/podly" => (&mut mounts.client, false),
-            dest if Path::new(dest).starts_with("/mailbox") || Path::new(dest).starts_with("/shared-data") => {
-                bail!("unexpected cluster mount at {dest}. Run `podly stop` then `podly run --cluster`");
-            }
-            _ => continue,
-        };
-        if m.kind != "bind" || m.writable != writable || target.replace(m.source.clone()).is_some() {
-            bail!("unexpected cluster mount at {}. Run `podly stop` then `podly run --cluster`", m.destination);
-        }
-    }
-    Ok(mounts)
-}
-
-fn check_cluster_mounts(app: App<'_>, agent: &Container, sources: &SourceIds, requested: bool) -> Result<()> {
-    let Some(cfg) = requested_cluster(app, requested)? else { return Ok(()) };
-    let mounts = cluster_mounts(agent)?;
-    if mounts.mailbox.is_none() || mounts.mailbox != cfg.mailbox || mounts.shared_data != cfg.shared_data {
-        bail!("cluster mounts missing or changed. Run `podly stop` then `podly run --cluster`");
-    }
-    let client = std::env::current_exe()?;
-    if mounts.client.as_ref() != Some(&client) || sources.get(&client) != Some(&source_identity(&client)?) {
-        notice(
-            "podly was updated since this sandbox started, which still has the old version inside. `podly stop` and `podly run --cluster` bring in the new one",
-        );
-    }
-    for path in [mounts.mailbox, mounts.shared_data].into_iter().flatten() {
-        ensure!(
-            sources.get(&path) == Some(&source_identity(&path)?),
-            "cannot confirm original cluster mount at {}. Run `podly stop` then `podly run --cluster`",
-            path.display()
-        );
-    }
-    Ok(())
 }
 
 fn reenter_sandbox(
@@ -1079,8 +903,7 @@ fn reenter_sandbox(
     if !req.envs.is_empty() || !podman_opts.is_empty() || (req.offline && !saved.offline) {
         bail!("{} is currently running; use `podly stop` first to start it with these options", names.agent);
     }
-    check_cluster_mounts(app, agent, &saved.sources, req.cluster)?;
-    if saved.sources.get(&loc.ws) != Some(&source_identity(&loc.ws)?) || !agent.has_bind(&loc.ws, &loc.cws, true) {
+    if saved.workspace != source_identity(&loc.ws)? || !agent.has_bind(&loc.ws, &loc.cws, true) {
         bail!("the project folder was replaced. Run `podly stop` then `podly run` to refresh mounts");
     }
     let settings = resolve_settings(app.paths, loc, saved.offline, &saved.allow, &saved.podman_opts)?;
@@ -1221,28 +1044,15 @@ fn launch_fresh_session(
         notice(format_args!("starting {} in the background", names.agent));
     }
     prepare_images(runner, paths, &settings)?;
-    if req.cluster || settings.recipe_dir.is_some() {
+    if settings.recipe_dir.is_some() {
         settings.image = image_id(runner, &settings)?;
     }
-    let extra_binds = cluster_extra_binds(app, req.cluster)?;
-    let sessions = paths.state_dir.join("sessions");
-    if sessions.try_exists()? {
-        let root = sessions.canonicalize()?;
-        for (path, _, _) in &extra_binds {
-            ensure!(!path.canonicalize()?.starts_with(&root), "keep cluster mounts outside {}", root.display());
-        }
-    }
     if kind == SessionKind::Sandbox {
-        cleanup_session(runner, names, SessionOwner::Sandbox(Some(&loc.ws)))?;
+        cleanup_session(runner, names, Some(&loc.ws))?;
     }
-    let sources = extra_binds
-        .iter()
-        .map(|(src, _, _)| src)
-        .chain([&loc.ws])
-        .map(|src| Ok((src.clone(), source_identity(src)?)))
-        .collect::<Result<BTreeMap<_, _>>>()?;
+    let workspace = source_identity(&loc.ws)?;
     let signals = (kind == SessionKind::SingleUse).then(|| Signals::new([SIGINT, SIGTERM, SIGHUP])).transpose()?;
-    let (mut args, guard) = build_session_run_args(app, loc, &settings, names, kind, &req.envs, &extra_binds)?;
+    let (mut args, guard) = build_session_run_args(app, loc, &settings, names, kind, &req.envs)?;
     if let Some(lock) = lock {
         args.extend_str(["-d", &settings.image, "sleep", "infinity"]);
         // Losing the launch response may leave the sandbox running. Preserve
@@ -1253,11 +1063,8 @@ fn launch_fresh_session(
         let agent = Container::sandbox(runner, names, Some(&loc.ws))?.context("sandbox disappeared during startup")?;
         ensure!(agent.id == launch.stdout.trim(), "sandbox changed during startup");
         wait_sandbox_ready(runner, &agent.id)?;
-        if !extra_binds.is_empty() {
-            check_cluster_mounts(app, &agent, &sources, true)?;
-        }
         let allow = allow.to_vec();
-        write_saved_options(&names.session_dir, SavedOptions { allow, podman_opts, offline: req.offline, sources })?;
+        write_saved_options(&names.session_dir, SavedOptions { allow, podman_opts, offline: req.offline, workspace })?;
 
         drop(lock);
         return podman_exec(app, &agent.id, Some(&loc.workdir), &req.cmd);
@@ -1396,7 +1203,7 @@ pub fn stop_sandbox(runner: &dyn Podman, paths: &AppPaths, cwd: &Path, name_arg:
     if let Some(proxy) = proxy {
         warn_blocked(runner, &proxy.id);
     }
-    cleanup_session(runner, &names, SessionOwner::Sandbox(ws))?;
+    cleanup_session(runner, &names, ws)?;
     notice(format_args!("stopped {}", names.agent));
     Ok(())
 }
@@ -1449,8 +1256,7 @@ pub fn list_sandboxes(runner: &dyn Podman, json: bool) -> Result<()> {
     let rows: Vec<_> =
         boxes.into_iter().map(|b| [b.kind.into(), b.name.into(), ago(b.started), b.folder.into()]).collect();
     print_table(["KIND", "NAME", "STARTED", "FOLDER"], &rows);
-    println!("\nSandbox   {} or {}", hint("podly attach NAME"), hint("podly stop NAME"));
-    println!("Worker    {} or {}", hint("podly worker shell"), hint("podly worker stop"));
+    println!("\nUse {} or {}", hint("podly attach NAME"), hint("podly stop NAME"));
     Ok(())
 }
 
@@ -1488,14 +1294,8 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
         "allowlist"
     };
 
-    let worker_cfg = resolve_cluster_config(app, WorkerSettings::load(&paths.worker_config_path)?)?;
-    let project_cluster_cfg = loc.local_dir.as_ref().map(|d| d.join("cluster_config.toml")).filter(|p| p.is_file());
     let codex_config = paths.codex_dir.join("config.toml");
     let claude_config = paths.claude_dir.join("settings.json");
-    let mounts = running.as_ref().map(cluster_mounts).transpose()?.unwrap_or_default();
-    let cluster_mounted = mounts.mailbox.is_some();
-    let active_mailbox = mounts.mailbox.or_else(|| resolve_optional_mailbox(None, &worker_cfg, env, true));
-    let shared_data = if cluster_mounted { mounts.shared_data } else { worker_cfg.shared_data };
     let blocked = (up && settings.uses_proxy).then(|| blocked_list(runner, &names.proxy, 10)).filter(|s| !s.is_empty());
     if inside {
         notice(
@@ -1524,10 +1324,6 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
             unapproved: &'a [String],
             podman_options: &'a [String],
             volumes: &'a [VolumeEntry],
-            cluster_mounted: bool,
-            mailbox: Option<&'a Path>,
-            shared_data: Option<&'a Path>,
-            cluster_defaults: Option<&'a Path>,
             inside_sandbox: bool,
         }
         return print_json(&Description {
@@ -1550,10 +1346,6 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
             unapproved: &unapproved,
             podman_options: &settings.all_opts,
             volumes: &settings.volumes,
-            cluster_mounted,
-            mailbox: active_mailbox.as_deref(),
-            shared_data: shared_data.as_deref(),
-            cluster_defaults: project_cluster_cfg.as_deref(),
             inside_sandbox: inside,
         });
     }
@@ -1589,18 +1381,6 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
     kv_join("Podman options", &settings.all_opts, " ");
     let vols: Vec<String> = settings.volumes.iter().map(|v| format!("{}:{}", v.name, v.dest)).collect();
     kv_join("Volumes", &vols, ", ");
-
-    let worker_config = paths.worker_config_path.is_file().then_some(&paths.worker_config_path);
-    if worker_config.is_some() || project_cluster_cfg.is_some() || active_mailbox.is_some() {
-        println!("\n{}", heading("Cluster"));
-        kv_opt("Worker config", worker_config.map(|p| p.display()));
-        kv_opt("Project defaults", project_cluster_cfg.as_deref().map(Path::display));
-        kv_opt("Mailbox", active_mailbox.as_deref().map(Path::display));
-        if up {
-            kv("Mailbox mounted", if cluster_mounted { "yes" } else { "no" });
-        }
-        kv_opt("Shared data", shared_data.as_deref().map(Path::display));
-    }
     Ok(())
 }
 

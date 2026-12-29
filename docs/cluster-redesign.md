@@ -1,10 +1,10 @@
 # A Podly cluster with one server and independent workers
 
-**Design proposal, updated 29 December 2026.** Steps 1 and 2 are done. The new code runs jobs under the hidden command `podly next`. An independent review of the design is worked in.
+**Design proposal, updated 29 December 2026.** Steps 1 and 2 are done, and the old cluster is removed. An independent review of the design is worked in.
 
 This replaces the unreleased 0.4.0 cluster. The old design is on the local branch `archive/nfs-mailbox` at `cb99b3a7fc9f2edcffd55c74bad8aaeab5d7af81`. Choose the release number after deciding the compatibility boundary.
 
-[Goals](#what-we-need-to-make-easy) · [Daily use](#setup-and-daily-use) · [Failures](#when-something-fails) · [Security](#boundaries) · [Files](#reuse-files-without-sharing-writable-builds) · [Starting a job](#how-a-job-starts-at-most-once) · [Confidence](#confidence-plan) · [Performance](#performance-gates) · [Migration](#what-to-keep-and-what-to-retire) · [Order](#implementation-order)
+[Goals](#what-we-need-to-make-easy) · [Daily use](#setup-and-daily-use) · [Failures](#when-something-fails) · [Security](#boundaries) · [Shared volume](#shared-volume) · [Files](#reuse-files-without-sharing-writable-builds) · [Starting a job](#how-a-job-starts-at-most-once) · [Confidence](#confidence-plan) · [Performance](#performance-gates) · [Migration](#what-to-keep-and-what-to-retire) · [Order](#implementation-order)
 
 ## Decision in brief
 
@@ -13,7 +13,8 @@ One small server inside the `podly` binary schedules jobs, serves immutable file
 - **A worker owns a job once it has accepted it.** It finishes the job and keeps the result, with or without the server.
 - **A job starts at most once.** Podly never retries a job by itself.
 - **There is no backup to set up.** Every worker keeps a copy of the job list. If the server is gone for good, set up a new one and let the workers join it.
-- **There is one of everything.** One protocol, one kind of storage and one kind of record. No database service, shared mount, broker, election, backup service or cache service.
+- **Machines need no shared folder.** Programs, code and small results travel through Podly with the job. A cluster can have a shared volume for large files.
+- **There is one of everything.** One protocol, one kind of storage and one kind of record. No database service, broker, election, backup service or cache service.
 
 `podly run` and `podly tmp` stay independent of the cluster. The shared mailbox and the custom database are retired.
 
@@ -46,10 +47,10 @@ For one Rust edit in the large tree, a local simulation estimated about 102 KB o
 
 ```sh
 # On the server machine, once. Prints an invitation.
-podly cluster init
+podly cluster init --shared-data /mnt/nfs/podly     # leave the option out if you have no shared volume
 
 # On each worker. Paste the invitation when asked.
-podly worker join
+podly worker join --shared-data /mnt/nfs/podly
 
 # On the development machine
 podly cluster workers
@@ -59,6 +60,18 @@ podly run --cluster
 `init` starts the server and offers to make this machine a worker too. `join` shows what jobs may use (CPUs, memory, scratch space, GPUs, image and network), asks for approval and starts the worker. A development machine that is not the server joins once as a client. `podly cluster invite` prints another invitation. After a reboot, everything starts again by itself.
 
 Support a foreground mode and user services on Linux. Show whether jobs survive logout and whether the service starts at boot, and how to fix it if not. `doctor` checks the connection, Podman, resource limits and storage without scheduling a job. Never silently open the firewall or relax a sandbox setting.
+
+To set up many machines, send the invitation over SSH. Podly itself does not need SSH, and workers never connect to each other.
+
+```sh
+invitation=$(podly cluster invite)
+for host in node1 node2 node3
+do
+  ssh "$host" podly worker join --shared-data /mnt/nfs/podly <<< "$invitation"
+done
+```
+
+**Networks that allow only SSH.** The guide describes a tunnel. Each worker keeps `ssh -N -L 7312:localhost:7312 SERVER` running and uses `localhost:7312` as the address of the server. Podly has no SSH feature of its own.
 
 ### From inside the agent sandbox
 
@@ -103,6 +116,24 @@ The old server does not have to be off. If it still runs, it reaches only the wo
 ### The one thing not to do
 
 **Never restore, copy or share the folder of a server or a worker**, also not with a snapshot of a virtual machine. A job can then start twice. A new folder is always safe. Podly notices most mistakes: only one process can use a folder, and a server grants nothing any more once a worker knows of a job or grant that the server forgot.
+
+## Shared volume
+
+A cluster has a shared volume or not. If it has one, the server and every worker must have it, so that every job can count on it. Without one, everything works except sharing large files. Podly needs only a folder that all machines see, for example on NFS.
+
+| A job sees | Content |
+|---|---|
+| `output/` | Small results. They come back through Podly |
+| `shared-output/` | Large results, written directly to the volume, in a folder that belongs to this job |
+| `/shared-data/` | The whole volume, read-only: datasets, and the results of other jobs in `output/JOB-ID/` |
+
+- **The agent puts datasets there itself,** outside Podly. Programs and code belong to the job. Otherwise a rebuilt program would change jobs that still wait.
+- **A job can write only to its own folder.** It cannot change datasets or the results of other jobs. We tried these mounts with a real container on a local folder. NFS still needs a test.
+- **Large results are visible while the job runs.** A new job can continue from the files of a failed one.
+- **The worker ends a job whose folder exceeds a limit.** Neither Podman nor NFS limits the size of one folder.
+- **A marker file shows that all machines see the same folder.** If the volume is not mounted after a reboot, the worker waits. Otherwise jobs would read an empty folder, or write results to the local disk.
+- **Each worker names the folder itself.** The server cannot choose what a worker mounts.
+- A volume that hangs must not stop the worker from watching its other jobs.
 
 ## Boundaries
 
@@ -184,6 +215,8 @@ Keep these experiments out of the base protocol. Compare actual programs, tests 
 
 [The model](../verification/cluster/README.md) lists each rule, what goes wrong without it, and what the rules assume. The code is in [`src/cluster`](../src/cluster/mod.rs).
 
+**Local disk.** The folders of the server and of a worker must be on a local disk. SQLite does not support this mode on a network file system, and file locks can get lost there. The server and the worker refuse to start on one, and `doctor` says the same.
+
 **Storage.** The server's list, a worker's journal and a worker's copy of the list are SQLite files with the same table. Each is used by one process at a time, with [WAL](https://www.sqlite.org/wal.html) and [FULL synchronization](https://www.sqlite.org/pragma.html#pragma_synchronous). The database itself refuses to delete a job or to change a grant or an end. Cleanup deletes files, never records. Copies drop the command of a job that is over, because it can contain secrets. Files of another version are refused.
 
 **Messages.** Each request is one connection over TLS 1.3 with a line of JSON, maybe followed by bytes. The answer has the same form. Every half second, a worker sends what changed in its journal and gets new grants, cancellations and changes of the job list. If the worker has just joined, the same message carries its old jobs and its copy of the old list. So there is no separate recovery protocol. Only the worker that had a job can say how it ended. Different versions refuse to talk to each other. Each request has a time limit, and strangers can only send 4 KB.
@@ -206,7 +239,7 @@ Nobody should have to read the code to trust it. So the checks have to cover the
 | Several machines | Cut links, pull the power, log out, restart services, replace the server | Step 4 |
 | Long runs | 24 hours of mixed jobs through reconnects and full disks | Step 4 |
 
-Placement and dependencies get the same treatment when they move over: the test of every state for the real rules exists already in `tests/scheduler_rules.rs`.
+Placement and dependencies get the same treatment when they move over: the test of every state for the real rules exists already in `tests/scheduler_rules.rs` on the archive branch.
 
 ## Performance gates
 
@@ -239,6 +272,13 @@ Remove stale examples, packaging, CI and instructions together with each retired
 ## Implementation order
 
 1. **Rules.** Model the smallest useful cluster and break each rule on purpose. *Done.*
-2. **Recovery demonstration.** A job survives the loss of its server, with real processes and containers. *Done*, under `podly next`.
-3. **Replace the old cluster.** Move placement, dependencies, approved profiles, the proxy and the CLI. Add file transfer, log following and collection. Remove the old components. The standalone sandbox works at every step.
+2. **Recovery demonstration.** A job survives the loss of its server, with real processes and containers. *Done.*
+3. **Replace the old cluster.** The standalone sandbox works at every step.
+   1. Remove the old components, and give the new commands their final names. *Done.*
+   2. Refuse folders on network file systems. Remember which address of the server works.
+   3. Files that travel with a job: `--input`, `--worktree`, `output/` and `--collect`.
+   4. The shared volume.
+   5. CPU, memory and GPU limits, placement and dependencies. Port the rules and their exhaustive test from the archive.
+   6. Access for agents in sandboxes through the proxy.
+   7. `init` and services that start at boot, `doctor`, log following, `wait`, cleanup and the dashboard.
 4. **Harden and measure.** Retention, several machines, long runs, performance and cache experiments. Then write the new guides against the actual commands.

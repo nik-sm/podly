@@ -103,7 +103,7 @@ impl Containers {
         let Permit { job: id } = permit;
         let folder = self.job(&id);
         Command::new(&self.podly)
-            .args(["next", "job-helper"])
+            .args(["worker", "job-helper"])
             .arg(&folder)
             .args(run_args(&id, &folder, &self.image)?)
             .stdin(prepared.lock)

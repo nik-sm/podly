@@ -3,18 +3,8 @@
 set -eu
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-suite=${1:-all}
-case "$suite" in
-    all|foundations|database|scheduler|runtime|cluster) ;;
-    *) echo "usage: $0 [all|foundations|database|scheduler|runtime|cluster]" >&2; exit 2 ;;
-esac
 root=$(dirname "$0")
-cp "$root"/foundations/*.tla "$root"/foundations/cases.sh "$root"/database/*.tla "$root"/database/database.sh "$work"
-cp "$root"/runtime/*.tla "$root"/runtime/runtime.sh "$work"
-cp "$root"/../tests/runtime/trace.jsonl "$work"/runtime.jsonl
-cp "$root"/scheduler/*.tla "$root"/scheduler/scheduler.sh "$work"
 cp "$root"/cluster/*.tla "$root"/cluster/cluster.sh "$root"/cluster/states.txt "$work"
-cp "$root"/../tests/scheduler/*.jsonl "$work"
 cd "$work"
 
 curl -fsSL -o jre.tar.gz \
@@ -46,16 +36,8 @@ CFG
 
     case "$expected" in
         0)  message="Model checking completed. No error has been found." ;;
-        12) if [ "${6:-}" = initial ]; then
-                message="Error: Invariant ${property#INVARIANT } is violated by the initial state:"
-            else
-                message="Error: Invariant ${property#INVARIANT } is violated."
-            fi ;;
-        13) if [ "$spec" = Check ] || [ "$spec" = Spec ] || [ "$spec" = Async ] || [ "$spec" = Combined ] || [ "$spec" = Race ]; then
-                message="Error: Action property ${property#PROPERTY } is violated."
-            else
-                message="Error: Temporal properties were violated."
-            fi ;;
+        12) message="Error: Invariant ${property#INVARIANT } is violated." ;;
+        13) message="Error: Action property ${property#PROPERTY } is violated." ;;
     esac
     if [ "$status" != "$expected" ] || ! grep -Fxq "$message" log; then
         cat log >&2
@@ -70,24 +52,4 @@ CFG
     fi
 }
 
-if [ "$suite" = all ] || [ "$suite" = cluster ]; then
-    . ./cluster.sh
-    if [ "$suite" = cluster ]; then exit 0; fi
-fi
-
-if [ "$suite" = all ] || [ "$suite" = runtime ]; then
-    . ./runtime.sh
-    if [ "$suite" = runtime ]; then exit 0; fi
-fi
-
-if [ "$suite" = all ] || [ "$suite" = scheduler ]; then
-    . ./scheduler.sh
-    if [ "$suite" = scheduler ]; then exit 0; fi
-fi
-
-if [ "$suite" = all ] || [ "$suite" = database ]; then
-    . ./database.sh
-    if [ "$suite" = database ]; then exit 0; fi
-fi
-
-. ./cases.sh
+. ./cluster.sh
