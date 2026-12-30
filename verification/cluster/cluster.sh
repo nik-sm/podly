@@ -61,3 +61,7 @@ run_tlc Placement Spec 'INVARIANT Capacity Distinct Protected' 0 'CONSTANT Fault
 run_tlc Placement Spec 'INVARIANT Capacity' 12 'CONSTANT Fault = "forget"'
 run_tlc Placement Spec 'INVARIANT Distinct' 12 'CONSTANT Fault = "gpu"'
 run_tlc Placement Spec 'INVARIANT Protected' 12 'CONSTANT Fault = "bypass"'
+run_tlc Drain Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
+for fault in late cancel early; do
+    run_tlc Drain Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
+done
