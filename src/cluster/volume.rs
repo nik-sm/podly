@@ -1,5 +1,6 @@
 //! The operator chooses the local path. The server can only compare volume IDs.
 use std::{
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::Write,
     os::fd::AsRawFd,
@@ -223,11 +224,11 @@ impl Probe {
 #[derive(Default)]
 pub struct Sizes {
     // A surviving container still has the mounts of its original membership.
-    volumes: std::collections::HashMap<String, Volume>,
-    scan: Option<thread::JoinHandle<Vec<String>>>,
-    finishing: std::collections::HashMap<String, (super::Gone, thread::JoinHandle<Result<bool>>)>,
+    volumes: HashMap<String, Volume>,
+    scans: HashMap<String, thread::JoinHandle<bool>>,
+    finishing: HashMap<String, (super::Gone, thread::JoinHandle<Result<bool>>)>,
     next: Option<Instant>,
-    pub exceeded: Vec<String>,
+    pub exceeded: HashSet<String>,
 }
 
 impl Sizes {
@@ -244,7 +245,12 @@ impl Sizes {
     pub fn finish(&mut self, job: &super::Job, gone: super::Gone, gb: u32) {
         let volume = self.volume(job);
         let id = gone.job.clone();
+        let exceeded = self.exceeded.remove(&id);
+        let previous = self.scans.remove(&id);
         let task = thread::spawn(move || {
+            if exceeded || previous.is_some_and(|scan| scan.join().unwrap_or_default()) {
+                return Ok(true);
+            }
             volume.context("missing original volume settings")?.over_limit(&id, u64::from(gb) * 1_000_000_000)
         });
         self.finishing.insert(gone.job.clone(), (gone, task));
@@ -268,41 +274,36 @@ impl Sizes {
     }
 
     pub fn check(&mut self, running: &[super::Job]) {
-        if self.scan.as_ref().is_some_and(|t| t.is_finished()) {
-            self.exceeded = self.scan.take().and_then(|t| t.join().ok()).unwrap_or_default();
+        if self.volumes.is_empty() {
+            return;
         }
-        if self.volumes.is_empty()
-            || running.is_empty()
-            || self.scan.is_some()
-            || self.next.is_some_and(|t| Instant::now() < t)
-        {
+        for (id, scan) in self.scans.extract_if(|_, scan| scan.is_finished()) {
+            if scan.join().unwrap_or_default() {
+                self.exceeded.insert(id);
+            }
+        }
+        self.exceeded.retain(|id| running.iter().any(|job| &job.id == id));
+        if running.is_empty() || self.next.is_some_and(|t| Instant::now() < t) {
             return;
         }
         self.next = Some(Instant::now() + Duration::from_secs(1));
-        let limits: Vec<_> = running
-            .iter()
-            .filter_map(|job| {
-                if self.checking(&job.id) {
-                    return None;
-                }
-                let spec = serde_json::from_str::<super::container::Spec>(&job.spec).ok()?;
-                Some((self.volume(job)?, job.id.clone(), u64::from(spec.shared_output_gb?) * 1_000_000_000))
-            })
-            .collect();
-        if limits.is_empty() {
-            return;
-        }
-        self.scan = Some(thread::spawn(move || {
-            let mut exceeded = Vec::new();
-            for (volume, job, limit) in limits {
-                match volume.over_limit(&job, limit) {
-                    Ok(true) => exceeded.push(job),
-                    Ok(false) => {}
-                    Err(error) => eprintln!("cannot check shared output for {job}: {error:#}"),
-                }
+        for job in running {
+            let id = &job.id;
+            if self.checking(id) || self.scans.contains_key(id) || self.exceeded.contains(id) {
+                continue;
             }
-            exceeded
-        }));
+            let Some(volume) = self.volume(job) else { continue };
+            let Ok(spec) = serde_json::from_str::<super::container::Spec>(&job.spec) else { continue };
+            let Some(gb) = spec.shared_output_gb else { continue };
+            let id = id.clone();
+            let scan = thread::spawn(move || {
+                volume.over_limit(&id, u64::from(gb) * 1_000_000_000).unwrap_or_else(|error| {
+                    eprintln!("cannot check shared output for {id}: {error:#}");
+                    false
+                })
+            });
+            self.scans.insert(job.id.clone(), scan);
+        }
     }
 }
 
@@ -351,5 +352,48 @@ fn preparation_never_adopts_an_unknown_or_used_folder() -> Result<()> {
     fs::write(output.join("file"), "keep")?;
     assert!(volume.prepare("job", "a").is_err());
     assert_eq!(fs::read(output.join("file"))?, b"keep");
+    Ok(())
+}
+
+#[test]
+fn a_final_scan_keeps_earlier_violations_even_when_the_file_has_gone() -> Result<()> {
+    use super::{End, Gone, Job, Outcome, container::Spec};
+    let root = tempfile::tempdir()?;
+    let volume = Volume::server(root.path(), Some(root.path()))?.unwrap();
+    volume.prepare("job", "s")?;
+    let spec = Spec { shared_output_gb: Some(1), ..Default::default() };
+    let job = Job {
+        id: "job".into(),
+        server: "s".into(),
+        spec: serde_json::to_string(&spec)?,
+        worker: Some("oak".into()),
+        devices: vec![],
+        end: None,
+        canceled: false,
+    };
+    for poll in [false, true] {
+        let mut sizes = Sizes::default();
+        sizes.register("oak".into(), volume.clone());
+        let file = root.path().join("output/job/file");
+        File::create(&file)?.set_len(1_000_000_001)?;
+        sizes.check(std::slice::from_ref(&job));
+        while !sizes.scans["job"].is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        fs::remove_file(file)?;
+        if poll {
+            sizes.check(std::slice::from_ref(&job));
+            assert!(sizes.exceeded.contains("job"));
+        }
+        let gone = Gone { job: job.id.clone(), end: End { outcome: Outcome::Succeeded, reason: String::new() } };
+        sizes.finish(&job, gone, 1);
+        let result = loop {
+            if let Some(gone) = sizes.checked("job") {
+                break gone;
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(result.end, End::failed("shared output exceeded its limit"));
+    }
     Ok(())
 }
