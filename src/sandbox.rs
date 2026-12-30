@@ -1302,7 +1302,7 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
     let project_socket =
         env.env_var("PODLY_CLUSTER_DIR").is_some_and(|folder| Path::new(&folder).join("socket").exists());
     if inside && !available && project_socket && json {
-        return print_json(&serde_json::json!({"inside_sandbox": true, "cluster_access": true}));
+        return print_json(&std::collections::BTreeMap::from([("inside_sandbox", true), ("cluster_access", true)]));
     }
     ensure!(
         available || !inside,

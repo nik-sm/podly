@@ -1196,7 +1196,7 @@ fn saved_worker_resources_and_job_requests_control_real_jobs() {
         assert_eq!(fs::read(&saved).unwrap() != before, save);
     }
     let data: serde_json::Value = serde_json::from_slice(&fs::read(saved).unwrap()).unwrap();
-    assert!(data["scratch_gb"].is_null() && data["tags"] == serde_json::json!([]));
+    assert!(data["scratch_gb"].is_null() && data["tags"].as_array().unwrap().is_empty());
 }
 
 #[test]
