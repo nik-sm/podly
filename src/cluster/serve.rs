@@ -796,7 +796,7 @@ impl Service {
         Ok(Reply::Done)
     }
 
-    fn clean(self: &Arc<Self>, job: String, dry_run: bool, shared: bool, logs: bool) -> Result<Reply> {
+    fn clean(self: &Arc<Self>, job: String, dry_run: bool, shared: bool, remove_logs: bool) -> Result<Reply> {
         let known = self.server.lock().store().get(&job)?.with_context(|| format!("there is no job {job}"))?;
         let end = known.end.as_ref().with_context(|| format!("job {job} is not over. Cancel it first"))?;
         ensure!(
@@ -813,25 +813,23 @@ impl Service {
         let _using = self.using.read();
         let mut server = self.server.lock();
         server.check_cleanup(&job)?;
-        let logs = logs && !server.logs_deleted(&job)?;
-        if logs && !dry_run {
-            // A worker that missed the acknowledgement can still repeat an upload.
-            for stream in [Stream::Stdout, Stream::Stderr] {
-                match fs::remove_file(self.outputs.join(format!("{}.{}", known.id, stream.file()))) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            server.store().0.execute("UPDATE finished SET logs_deleted=1 WHERE job=?", [&job])?;
-        }
+        let logs = remove_logs && !server.logs_deleted(&job)?;
         let lists = server.lists(&known)?;
         let present = !lists.is_empty() || server.results(&job)?.is_none();
-        if !dry_run && present {
-            server.clean(&job)?;
+        if !dry_run {
+            if present || logs {
+                server.clean(&job, logs)?;
+            }
             drop(server);
-            self.clone().sweep(lists.into_iter().collect());
-            step("cleaned");
+            if present {
+                self.clone().sweep(lists.into_iter().collect());
+                step("cleaned");
+            }
+            if remove_logs {
+                for stream in [Stream::Stdout, Stream::Stderr] {
+                    Self::unlink_log(&self.outputs.join(format!("{}.{}", known.id, stream.file())))?;
+                }
+            }
         }
         Ok(Reply::Cleaned { server: present, shared, logs })
     }
@@ -1026,6 +1024,29 @@ impl Service {
         Ok(())
     }
 
+    fn unlink_log(path: &Path) -> Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => step("erased_log"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
+    /// A crash may have left either stream after the deletion was committed.
+    fn recover_logs(&self) -> Result<()> {
+        for entry in fs::read_dir(&self.outputs)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some((job, "stdout" | "stderr")) = name.to_str().and_then(|s| s.split_once('.'))
+                && self.server.lock().logs_deleted(job)?
+            {
+                Self::unlink_log(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
     fn output(&self, job: &str, stream: Stream) -> Result<PathBuf> {
         // Only an ID that is in the list becomes a path.
         let job = self.server.lock().store().get(job)?.with_context(|| format!("there is no job {job}"))?;
@@ -1061,13 +1082,17 @@ impl Service {
     }
 
     fn read(&self, job: &str, stream: Stream, from: u64) -> Result<Vec<u8>> {
-        ensure!(!self.server.lock().logs_deleted(job)?, "the logs of job {job} were deleted");
+        let path = self.output(job, stream)?;
+        // Cleanup cannot unlink the log between the check and the open.
+        let server = self.server.lock();
+        ensure!(!server.logs_deleted(job)?, "the logs of job {job} were deleted");
         let mut bytes = Vec::new();
-        let mut file = match File::open(self.output(job, stream)?) {
+        let mut file = match File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(bytes),
             Err(e) => return Err(e).context("cannot open the server log"),
         };
+        drop(server);
         file.seek(SeekFrom::Start(from))?;
         file.take(PIECE).read_to_end(&mut bytes)?;
         Ok(bytes)
@@ -1102,10 +1127,14 @@ impl Service {
     fn recover_files(self: Arc<Self>) -> Result<()> {
         let (started, ready) = std::sync::mpsc::channel();
         thread::Builder::new().spawn(move || {
-            let _using = self.using.write();
+            let using = self.using.write();
             let _ = started.send(());
             if let Err(error) = self.sweep_now(None) {
                 eprintln!("podly server: cannot delete old files: {error:#}");
+            }
+            drop(using);
+            if let Err(error) = self.recover_logs() {
+                eprintln!("podly server: cannot delete old logs: {error:#}");
             }
         })?;
         Ok(ready.recv()?)

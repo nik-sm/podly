@@ -657,7 +657,7 @@ fn replacement_chain_keeps_place_and_never_redirects_a_started_job() -> anyhow::
     successor.learn(&[s.latest("b")?, s.latest("fixed")?], &["node".into()])?;
     successor.deliver(&s.results("fixed")?.unwrap())?;
     assert_eq!(successor.sources("b")?, [("fixed".to_owned(), list)]);
-    s.clean("fixed")?;
+    s.clean("fixed", false)?;
     assert_eq!(s.pending(&spec("a/file").after, None)?, Some(Blocked("fixed".into())));
     s.grant("d", "node")?;
     s.remove("oak")?;

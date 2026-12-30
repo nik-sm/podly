@@ -122,6 +122,8 @@ The server can assign replacement B while worker Oak is offline. Original job A 
 | The worker delivers files to a successor and returns to the original server | Recovery `origin` | `the_original_server_knows_when_another_server_received_the_results` |
 | A packing failure briefly hides a pending delivery | Recovery `hidden` | `a_temporary_packing_error_does_not_report_lost_results` |
 | A worker sends a partially deleted result after a crash | Retire `inPlace`, `unsynced`, `startup` | `a_worker_never_sends_partially_deleted_results` |
+| Restart forgets cleanup or needs an already deleted manifest | Reclaim `forget`, `manifest`, `shared` | `cleanup_never_reports_a_confirmed_skip_after_losing_the_reply` |
+| A deleted log appears to be complete | Reclaim `logs` | `interrupted_log_cleanup_never_exposes_a_partial_pair_of_streams` |
 | The worker checks a surviving job against a different volume | SharedOutput `wrongVolume` | `a_surviving_job_uses_its_original_shared_volume_for_the_final_check` |
 | A short job exceeds the limit between periodic scans | SharedOutput `skip` | `shared_output_limits_apply_to_new_jobs_even_after_a_server_restart` |
 | Stop overlooks an assignment that the worker never received | Drain `localOnly` | `stop_reconciles_an_assignment_that_never_reached_the_journal` |

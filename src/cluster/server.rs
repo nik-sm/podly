@@ -326,15 +326,21 @@ impl Server {
         Ok(self
             .store
             .0
-            .query_row("SELECT EXISTS(SELECT 1 FROM finished WHERE job=? AND logs_deleted)", [id], |r| r.get(0))?)
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM finished WHERE job=? AND logs_deleted)")?
+            .query_row([id], |r| r.get(0))?)
     }
 
     /// Nobody needs the files of a job any more. Its record stays.
-    pub fn clean(&mut self, job: &str) -> Result<()> {
+    pub fn clean(&mut self, job: &str, logs: bool) -> Result<()> {
         ensure!(self.is_over(job)?, "job {job} is not over. Cancel it first");
-        let sql = "INSERT INTO results VALUES (?, NULL, 0, 0, '') ON CONFLICT (job) DO UPDATE SET list = NULL";
-        self.store.0.execute(sql, [job])?;
-        Ok(())
+        self.store.together(|store| {
+            let sql = "INSERT INTO results VALUES (?, NULL, 0, 0, '') ON CONFLICT (job) DO UPDATE SET list = NULL";
+            store.0.execute(sql, [job])?;
+            if logs {
+                store.0.execute("UPDATE finished SET logs_deleted=1 WHERE job=?", [job])?;
+            }
+            Ok(())
+        })
     }
 
     fn is_over(&self, job: &str) -> Result<bool> {
@@ -455,7 +461,7 @@ fn the_finish_time_survives_repeated_reports_and_database_reopen() -> Result<()>
     server.cancel("b")?;
     assert_eq!(server.older_than(0, "", None, false)?, [("a".into(), false), ("b".into(), false)]);
     assert_eq!(server.older_than(0, "a", None, false)?, [("b".into(), false)]);
-    server.clean("a")?;
+    server.clean("a", false)?;
     assert_eq!(server.older_than(0, "", Some("a"), false)?, [("a".into(), true)]);
     assert_eq!(server.older_than(0, "", Some("a"), true)?, [("a".into(), false)]);
     server.store.0.execute("UPDATE finished SET at=1 WHERE job='a'", [])?;

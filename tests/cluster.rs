@@ -2919,6 +2919,44 @@ fn cleanup_never_reports_a_confirmed_skip_after_losing_the_reply() {
 }
 
 #[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn interrupted_log_cleanup_never_exposes_a_partial_pair_of_streams() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "erased_log");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let submit = |script: &str| {
+        let id = lab.run("s1", &["cluster", "submit", "--force", "--cmd", script]);
+        lab.run("s1", &["cluster", "collect", &id, lab.path(&id).to_str().unwrap()]);
+        id
+    };
+    let kept = submit("echo kept");
+    lab.run("s1", &["cluster", "cleanup", &kept]);
+    let id = submit("echo out; echo err >&2");
+    assert_eq!(lab.run("s1", &["cluster", "logs", &id]), "out");
+    assert_eq!(lab.run("s1", &["cluster", "logs", &id, "--stderr"]), "err");
+    let args = ["cluster", "cleanup", &id, "--logs", "--json"];
+    assert!(!lab.ask("s1", &args).status.success());
+    lab.crashed("s1");
+    let logs = lab.path("s1/cluster/server/outputs");
+    let stdout = logs.join(format!("{id}.stdout"));
+    let stderr = logs.join(format!("{id}.stderr"));
+    assert!(!stdout.exists());
+    assert_eq!(fs::read(&stderr).unwrap(), b"err\n");
+    lab.serve("s1", "");
+    for flags in [&["--follow"][..], &["--stderr"]] {
+        let out = lab.ask("s1", &[&["cluster", "logs", &id][..], flags].concat());
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("deleted"), "{out:?}");
+    }
+    wait("both log files disappear", || (!stdout.exists() && !stderr.exists()).then_some(()));
+    assert_eq!(lab.run("s1", &["cluster", "logs", &kept]), "kept");
+    let retry: serde_json::Value = serde_json::from_str(&lab.run("s1", &args)).unwrap();
+    assert_eq!(retry[0]["logs"], false);
+    assert_eq!(retry[0]["server"], false);
+}
+
+#[test]
 fn closing_the_cleanup_pipe_cannot_interrupt_the_batch() {
     let mut lab = Lab::new();
     lab.fake_default_image();

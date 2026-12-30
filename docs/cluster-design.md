@@ -39,7 +39,7 @@ The worker streams logs and sends ordinary results after the job ends. Each stre
 
 The low-space threshold on each machine is the smaller of 5% of disk capacity and 20 GB. Below the threshold the server pauses uploads. A worker reclaims idle workspaces, oldest first, and refuses new jobs while space remains low. Explicit cleanup removes selected files and preserves job records.
 
-Cleanup removes the job's file references before deleting content in the background. After a restart the server checks all remaining jobs and published images before deleting unreferenced files. Uploads wait for this check. Workers resend any missing results. A client may need to repeat an interrupted upload.
+Cleanup removes the job's file references before deleting content in the background. After a restart the server checks all remaining jobs and published images before deleting unreferenced files. Uploads wait for this check. Workers resend any missing results. A client may need to repeat an interrupted upload. With `cleanup --logs`, the server records the deletion of both streams before removing either file. A restart finishes the deletion.
 
 ## Failure and recovery
 
