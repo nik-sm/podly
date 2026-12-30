@@ -2000,7 +2000,7 @@ fn stopping_without_a_worker_never_starts_jobs_or_falsely_confirms_a_drain() {
     let refused = lab.ask("oak", &["worker", "stop", "--drain", "--wait"]);
     assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("resume supervision"));
     assert!(lab.submit("s1", "queued", 1).status.success());
-    lab.run("oak", &["worker", "stop", "--wait"]);
+    assert!(!lab.ask("oak", &["worker", "stop", "--wait"]).status.success());
     assert_eq!(lab.seen("starts", "queued"), 0);
     let name = format!("podlyjob-{}", lab.id("alive"));
     assert_eq!(Command::new("podman").args(["container", "exists", &name]).status().unwrap().code(), Some(1));
@@ -2214,4 +2214,39 @@ fn a_worker_announces_readiness_only_after_the_server_accepts_capacity() {
     assert!(lab.run("s1", &["cluster", "workers"]).contains("online"));
     let out = lab.ask("oak", &["worker", "stop", "--drain", "--wait"]);
     assert!(out.status.success() && String::from_utf8_lossy(&out.stderr).contains("server confirmation"));
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn stop_reconciles_an_assignment_that_never_reached_the_journal() {
+    for offline in [false, true] {
+        let mut lab = Lab::new();
+        lab.serve("s1", "granted");
+        lab.join("s1", "oak");
+        lab.work("oak", 1, "");
+        assert!(lab.submit("s1", "unseen", 1).status.success());
+        lab.crashed("s1");
+        lab.kill("oak");
+        if !offline {
+            lab.serve("s1", "");
+            let out = lab.ask("oak", &["worker", "stop", "--drain", "--wait"]);
+            assert!(!out.status.success(), "{out:?}");
+            assert_eq!(lab.status("s1", "unseen").unwrap().state, "starting");
+        }
+        let out = lab.ask("oak", &["worker", "stop", "--wait"]);
+        assert_eq!(out.status.success(), !offline, "{out:?}");
+        assert_eq!(lab.seen("starts", "unseen"), 0);
+        if offline {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("confirm"));
+            lab.serve("s1", "");
+        } else {
+            assert_eq!(lab.end("s1", "unseen", 1).state, "not started");
+            lab.run("oak", &["worker", "service"]);
+        }
+        assert!(lab.submit("s1", "later", 1).status.success());
+        lab.work("oak", 1, "");
+        assert!(succeeded(&lab.end("s1", "later", 1)));
+        assert_eq!(lab.end("s1", "unseen", 1).reason, "canceled");
+        assert_eq!(lab.seen("starts", "unseen"), 0);
+    }
 }

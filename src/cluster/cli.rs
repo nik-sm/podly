@@ -487,13 +487,15 @@ pub enum WorkerCommand {
     },
     /// Stop taking jobs and cancel current jobs, or finish them with --drain
     ///
-    /// Stop can cancel surviving jobs after a worker interruption. A drain
-    /// reports any unfinished jobs or pending deliveries if the worker exited.
+    /// A running worker acknowledges the request before finishing the stop.
+    /// After a crash, stop contacts the server to check outstanding assignments.
+    /// Stop never starts a worker. Unconfirmed stops return an error.
+    /// The next explicit start handles pending work before offering capacity.
     Stop {
         /// Finish jobs already assigned to this worker
         #[arg(long)]
         drain: bool,
-        /// Wait until the worker has returned the results and exited
+        /// Wait for result delivery, server confirmation and worker exit. Requires a server connection.
         #[arg(long)]
         wait: bool,
     },
@@ -613,7 +615,7 @@ pub fn worker(command: WorkerCommand, state: &Path) -> Result<()> {
 fn run_worker(state: &Path, offer: super::resources::Offer, save: bool, explicit: bool) -> Result<()> {
     let program = PathBuf::from("/proc/self/exe");
     let dir = folder(state, "worker")?;
-    let _running = super::work::running(&dir, explicit)?;
+    let Some(_running) = super::work::running(&dir, explicit)? else { return Ok(()) };
     let offer = offer.resolve(&dir)?;
     let mut worker = super::work::Worker::open(&dir, program, &offer)?;
     let checked = worker.check();

@@ -39,85 +39,9 @@ const LOOK_AT_DISK: Duration = Duration::from_secs(10);
 /// How much output one request contains.
 const PIECE: u64 = 1 << 20;
 
-#[derive(Copy, Clone, PartialEq)]
-enum Mode {
-    Run,
-    Drain,
-    Cancel,
-}
-
-fn lock_file(dir: &Path) -> Result<File> {
-    super::store::local(dir)?;
-    Ok(File::options().create(true).truncate(false).read(true).write(true).open(dir.join("running"))?)
-}
-
-/// Keep the lock through the last delivery and closure of the journal.
-pub(super) fn running(dir: &Path, explicit: bool) -> Result<File> {
-    let lock = lock_file(dir)?;
-    lock.try_lock().context("a worker is already running")?;
-    if !explicit {
-        return Ok(lock);
-    }
-    for request in ["cancel", "drain"] {
-        match fs::remove_file(dir.join(request)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    File::open(dir)?.sync_all()?;
-    Ok(lock)
-}
-
-pub(super) fn stop(dir: &Path, drain: bool, wait: bool) -> Result<()> {
-    let lock = lock_file(dir)?;
-    let active = match lock.try_lock() {
-        Ok(()) => false,
-        Err(TryLockError::WouldBlock) => true,
-        Err(TryLockError::Error(error)) => return Err(error.into()),
-    };
-    File::create(dir.join(if drain { "drain" } else { "cancel" }))?.sync_all()?;
-    File::open(dir)?.sync_all()?;
-    if active {
-        if !wait {
-            return Ok(());
-        }
-        eprintln!(
-            "Waiting for assigned jobs, result delivery and server confirmation. The worker needs a connection to the server."
-        );
-        lock.lock()?;
-    }
-    // An interrupted supervisor can leave the helper and container alive.
-    // Inspect the journal under the same lock even if the process died while
-    // this command was waiting. Never start a worker to service a stop.
-    let path = dir.join("journal.db");
-    if !path.try_exists()? {
-        return Ok(());
-    }
-    let journal = Journal::open(&path)?;
-    let jobs = dir.join("jobs");
-    let open = journal.store().open_jobs()?;
-    if !drain {
-        for job in &open {
-            let folder = jobs.join(&job.id);
-            while Containers::look_in(&folder, &job.id)?.is_none() {
-                Containers::stop_in(&folder, &job.id, "canceled")?.wait()?;
-                thread::sleep(TICK);
-            }
-        }
-    }
-    if !open.is_empty() || (jobs.try_exists()? && fs::read_dir(jobs)?.next().transpose()?.is_some()) {
-        if drain {
-            bail!(
-                "the worker is stopped with unfinished jobs or pending results. Run podly worker start to resume supervision, then repeat the drain"
-            );
-        }
-        eprintln!(
-            "Local jobs have stopped. The next podly worker start will report their outcomes and return pending results."
-        );
-    }
-    Ok(())
-}
+mod control;
+use control::Mode;
+pub(super) use control::{running, stop};
 
 pub struct Worker {
     mode: Mode,
@@ -185,13 +109,7 @@ impl Worker {
         let journal = Journal::open(&folder.join("journal.db"))?;
         // Commit one generation per start. Within a generation the worker
         // increments the second number without writing to disk.
-        let db = &journal.store().0;
-        db.execute("CREATE TABLE IF NOT EXISTS generation (n INTEGER NOT NULL) STRICT", [])?;
-        let generation = db.query_row(
-            "INSERT INTO generation(rowid,n) VALUES(1,1) ON CONFLICT(rowid) DO UPDATE SET n=n+1 RETURNING n",
-            [],
-            |r| r.get(0),
-        )?;
+        let generation = control::next_generation(&journal)?;
         let copies = Store::open(&folder.join("copies.db"))?;
         let mut memberships = journal.memberships()?.into_iter();
         let server =
@@ -267,19 +185,8 @@ impl Worker {
         let (mut looked, mut synced) = (None::<Instant>, None::<Instant>);
         let due = |last: Option<Instant>, pause| last.is_none_or(|last| last.elapsed() >= pause);
         while !stop.load(Ordering::Relaxed) {
-            let before = self.mode;
-            if dir.join("cancel").try_exists()? {
-                self.mode = Mode::Cancel;
-            } else if dir.join("drain").try_exists()? {
-                self.mode = Mode::Drain;
-            }
-            if before != self.mode {
+            if self.update_mode(dir)? {
                 synced = None;
-                if self.mode == Mode::Cancel {
-                    for item in self.preparing.values() {
-                        item.canceled.store(true, Ordering::Relaxed);
-                    }
-                }
             }
             // Do not bother Podman or the server too much while they have a problem.
             if due(looked, if self.problems.contains_key(PODMAN) { PAUSE } else { TICK }) {
@@ -292,7 +199,7 @@ impl Worker {
             self.note(RESULTS, trouble);
             let troubled = self.problems.contains_key(SERVER);
             if due(synced, if troubled { PAUSE } else { SYNC }) || (!troubled && !self.news.is_empty()) {
-                let result = self.sync().and_then(|(accepting, idle)| {
+                let result = self.sync(dir).and_then(|(accepting, idle)| {
                     if accepting && !announced {
                         println!(
                             "ready for jobs with {} and {} GB RAM, runtime {}",
@@ -303,7 +210,7 @@ impl Worker {
                         announced = true;
                     }
                     self.send_outputs()?;
-                    Ok(idle)
+                    Ok(!accepting && idle)
                 });
                 if self.mode != Mode::Run
                     && matches!(result, Ok(true))
@@ -313,6 +220,7 @@ impl Worker {
                     && self.outputs.is_empty()
                     && self.delivery.moving().is_empty()
                     && self.delivery.trouble().is_ok()
+                    && control::confirmed(dir)? == Mode::Stopped
                 {
                     return Ok(());
                 }
@@ -322,6 +230,17 @@ impl Worker {
             thread::sleep(TICK);
         }
         Ok(())
+    }
+
+    fn update_mode(&mut self, dir: &Path) -> Result<bool> {
+        let before = self.mode;
+        self.mode = control::mode(dir)?;
+        if self.mode != before && self.mode == Mode::Cancel {
+            for item in self.preparing.values() {
+                item.canceled.store(true, Ordering::Relaxed);
+            }
+        }
+        Ok(self.mode != before)
     }
 
     fn note(&mut self, about: &'static str, result: Result<()>) {
@@ -414,7 +333,7 @@ impl Worker {
     }
 
     /// Tell the server what is new, and do what it says.
-    fn sync(&mut self) -> Result<(bool, bool)> {
+    fn sync(&mut self, dir: &Path) -> Result<(bool, bool)> {
         let mut news = Vec::new();
         for (own, id) in self.news.iter().take(500) {
             let store = if *own { self.journal.store() } else { &self.copies };
@@ -445,7 +364,7 @@ impl Worker {
             self.capacity.devices.keys().copied().collect(),
         );
         let state = match self.mode {
-            Mode::Cancel => "stopping",
+            Mode::Cancel | Mode::Stopped => "stopping",
             Mode::Drain => "draining",
             Mode::Run if !available => "checking shared volume",
             Mode::Run if capacity.is_none() => "disk full",
@@ -469,6 +388,7 @@ impl Worker {
         let Reply::Work { accepting, idle, jobs, list, seen } = self.ask(&Request::Sync(sync), &[])? else {
             bail!("unexpected answer")
         };
+        self.update_mode(dir)?;
         self.news.drain(..count);
         self.copies.copy(&list)?;
         self.seen = seen;
