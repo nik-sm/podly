@@ -3,43 +3,50 @@
 \* cause a grant. Preparation checks the actual marker again before launch.
 \* A container holds its mounts even if the original mount goes away.
 EXTENDS Naturals
+\* Expected is fixed at submission. "none" means no shared output budget.
 CONSTANTS Expected, Fault
 \* The operator keeps the mount stable during container creation. A worker
 \* can die after creating a folder but before accepting its assignment.
-VARIABLES mounted, advertised, stage, bound, folder
-vars == <<mounted, advertised, stage, bound, folder>>
+VARIABLES enabled, mounted, advertised, stage, bound, folder
+vars == <<enabled, mounted, advertised, stage, bound, folder>>
 Init ==
+    /\ enabled = (Expected # "none")
     /\ mounted = "absent" /\ advertised = FALSE
     /\ stage = "queued" /\ bound = "none" /\ folder \in {"absent", "foreign", "used"}
+Enable ==
+    /\ stage = "queued" /\ ~enabled
+    /\ enabled' = TRUE /\ advertised' = FALSE
+    /\ UNCHANGED <<mounted, stage, bound, folder>>
 VolumeChanges ==
     /\ mounted' \in {"absent", "right", "other"}
-    /\ UNCHANGED <<advertised, stage, bound, folder>>
+    /\ UNCHANGED <<enabled, advertised, stage, bound, folder>>
 Probe ==
-    /\ advertised' = (Expected = "none" \/ mounted = Expected)
-    /\ UNCHANGED <<mounted, stage, bound, folder>>
+    /\ advertised' = (~enabled \/ mounted = "right")
+    /\ UNCHANGED <<enabled, mounted, stage, bound, folder>>
 Grant ==
     /\ stage = "queued" /\ advertised
     /\ stage' = "granted"
-    /\ UNCHANGED <<mounted, advertised, bound, folder>>
+    /\ UNCHANGED <<enabled, mounted, advertised, bound, folder>>
+JobVolume == IF Fault = "upgrade" /\ enabled THEN "right" ELSE Expected
 Prepare ==
     /\ stage = "granted"
-    /\ Expected = "none" \/ mounted = Expected \/ Fault = "stale"
-    /\ Expected = "none" \/ folder \in {"absent", "mine"} \/ Fault = "adopt"
-    /\ folder' = IF folder = "absent" THEN "mine" ELSE folder
-    /\ bound' = IF Expected = "none" THEN "none" ELSE mounted
+    /\ JobVolume = "none" \/ mounted = JobVolume \/ Fault = "stale"
+    /\ JobVolume = "none" \/ folder \in {"absent", "mine"} \/ Fault = "adopt"
+    /\ folder' = IF JobVolume # "none" /\ folder = "absent" THEN "mine" ELSE folder
+    /\ bound' = IF JobVolume = "none" THEN "none" ELSE mounted
     /\ stage' = "prepared"
-    /\ UNCHANGED <<mounted, advertised>>
+    /\ UNCHANGED <<enabled, mounted, advertised>>
 Crash ==
     /\ stage = "prepared"
     /\ stage' = "granted"
     /\ bound' = "none"
-    /\ UNCHANGED <<mounted, advertised, folder>>
+    /\ UNCHANGED <<enabled, mounted, advertised, folder>>
 Launch ==
     /\ stage = "prepared"
-    /\ Expected = "none" \/ mounted = Expected \/ Fault = "reopen"
+    /\ JobVolume = "none" \/ mounted = JobVolume \/ Fault = "reopen"
     /\ stage' = "running"
     /\ bound' = IF Fault = "reopen" THEN mounted ELSE bound
-    /\ UNCHANGED <<mounted, advertised, folder>>
-Spec == Init /\ [][VolumeChanges \/ Probe \/ Grant \/ Prepare \/ Crash \/ Launch]_vars
-CorrectVolume == stage = "running" => bound = Expected /\ (Expected = "none" \/ folder = "mine")
+    /\ UNCHANGED <<enabled, mounted, advertised, folder>>
+Spec == Init /\ [][Enable \/ VolumeChanges \/ Probe \/ Grant \/ Prepare \/ Crash \/ Launch]_vars
+CorrectVolume == stage = "running" => bound = Expected /\ ((Expected # "none") <=> (folder = "mine"))
 ======================================================================

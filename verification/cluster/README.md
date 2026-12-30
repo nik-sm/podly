@@ -90,7 +90,7 @@ The cluster check also runs the following models and verifies counterexamples wi
 | [Affinity](Affinity.tla) | Bounded preference for the previous build worker |
 | [Workspace](Workspace.tla) | Serial builds across recovery and reuse after success |
 | [Drain](Drain.tla) | Assignments in transit, late reports, refusal without a supervisor, separate termination, result delivery, confirmation and explicit restart |
-| [Volume](Volume.tla) | Shared volume identity, interrupted preparation and mount changes before launch |
+| [Volume](Volume.tla) | Shared volume identity, enabling sharing after submission, interrupted preparation and mount changes before launch |
 | [Reclaim](Reclaim.tla) | Cleanup commits, interrupted deletion, log visibility, shared files, published images and new uploads after restart |
 
 The [SharedOutput model](SharedOutput.tla) checks the decision to report success during one worker process. A periodic scan can finish after the command exits. The worker waits for the pending scan and remembers any excess. A periodic read error leaves the final check responsible for the decision. The final check must read the original volume and find the output within the limit. The model assumes a stable job directory after exit. A worker crash can lose an observation held only in memory. The restarted worker checks the original directory again before reporting success.
@@ -131,6 +131,7 @@ The server can assign replacement B while worker Oak is offline. Original job A 
 | Restart forgets cleanup or needs an already deleted manifest | Reclaim `forget`, `manifest`, `shared` | `cleanup_never_reports_a_confirmed_skip_after_losing_the_reply` |
 | A live file keeps a worker’s partial upload with the same digest after restart | Reclaim `duplicate` | [The duplicate upload test](../../src/cluster/files.rs) |
 | A deleted log appears to be complete | Reclaim `logs` | `interrupted_log_cleanup_never_exposes_a_partial_pair_of_streams` |
+| A queued job gains shared storage without a limit | Volume `upgrade` | `enabling_shared_storage_applies_only_to_new_jobs` |
 | The worker checks a surviving job against a different volume | SharedOutput `wrongVolume` | `a_surviving_job_uses_its_original_shared_volume_for_the_final_check` |
 | A short job exceeds the limit between periodic scans | SharedOutput `skip` | `shared_output_limits_apply_to_new_jobs_even_after_a_server_restart` |
 | Stop overlooks an assignment that the worker never received | Drain `localOnly` | `stop_reconciles_an_assignment_that_never_reached_the_journal` |
