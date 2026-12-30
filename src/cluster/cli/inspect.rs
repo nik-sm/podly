@@ -2,6 +2,19 @@
 use super::*;
 use crate::cluster::after::Pending;
 
+impl Spec {
+    pub(super) fn command_text(&self) -> Result<String> {
+        if let Some(direct) = &self.runtime.direct {
+            let program = direct.program.as_deref().unwrap_or("image entrypoint");
+            Ok(format!("{program} {}", serde_json::to_string(&direct.args)?))
+        } else if self.command_file {
+            Ok("bash -euo pipefail /job/command".into())
+        } else {
+            Ok(self.script.clone())
+        }
+    }
+}
+
 impl Line {
     pub(super) fn explain(&mut self, pending: Option<Pending>, workers: &[Worker]) {
         if self.state != "queued" {
@@ -229,7 +242,7 @@ pub(super) fn print_lines(lines: &[Line], single: bool, json: bool) -> Result<()
         for after in &spec.after {
             println!("After {}", String::from(after.clone()));
         }
-        println!("Command {:?}", spec.script);
+        println!("Command {}", crate::output::plain(&spec.command_text()?));
     }
     Ok(())
 }

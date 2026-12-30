@@ -85,6 +85,7 @@ fn job_view(client: &mut Client, id: &str, view: &View) -> Result<Vec<String>> {
             let job = client.lookup(id)?;
             rows.push(summary(&job));
             if let Some(s) = job.details {
+                let command = s.command_text()?;
                 let r = &s.resources;
                 rows.push(format!(
                     "Request   {} CPU   {} GB RAM   {} GPU   {} GB scratch",
@@ -102,10 +103,7 @@ fn job_view(client: &mut Client, id: &str, view: &View) -> Result<Vec<String>> {
                         s.after.into_iter().map(String::from).collect::<Vec<_>>().join(", ")
                     ));
                 }
-                rows.push(format!("Command   {}", s.script));
-                if s.runtime.direct.is_some() {
-                    rows.push(format!("Entrypoint {}", serde_json::to_string(&s.runtime)?));
-                }
+                rows.push(format!("Command   {}", plain(&command)));
             }
             if let Some(result) = job.results {
                 rows.push(format!("Results   {} {}", result.state, result.text()));

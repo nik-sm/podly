@@ -145,6 +145,7 @@ pub enum ClusterCommand {
   podly cluster submit ./run.py
   podly cluster submit --input ./run.py --cmd './input/run.py'
   podly cluster submit --after ID/app:runner --cmd './input/runner'
+  podly cluster submit --input ./build.sh --entrypoint /job/input/build.sh -- --test
   podly cluster submit --entrypoint /usr/bin/printf -- '%s' hello
   podly cluster submit --image game --image-entrypoint --wait
   printf 'echo hello\\n' | podly cluster submit -
@@ -157,6 +158,7 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     /// Replace a queued, unsuccessful or lost job. Downstream jobs follow the replacement.
     ///
     /// Podly prints a new ID and keeps unchanged settings, images and inputs.
+    /// To send edited sources, use podly cluster resubmit ID --worktree .
     /// A queued job keeps its place. Supply missing inputs again after disk loss.
     /// Check a lost worker before resubmitting. The original job might still run.
     Resubmit {
@@ -399,7 +401,7 @@ pub struct Submission {
     /// Executable script to send, or - to read shell commands from standard input
     #[arg(value_name = "SCRIPT")]
     script: Option<PathBuf>,
-    /// Arguments passed literally to the program
+    /// Literal arguments for --entrypoint or --image-entrypoint only
     #[arg(last = true, value_name = "ARG")]
     arguments: Vec<String>,
     /// Shell command or script text
@@ -998,9 +1000,7 @@ impl Client {
             spec.env.insert(key.into(), value.into());
         }
         let mut capture = Capture::default();
-        if let Some(name) = options.name {
-            spec.name = Some(name);
-        }
+
         if !options.mounts.is_empty() {
             spec.runtime.mounts = options.mounts;
         }
@@ -1009,6 +1009,13 @@ impl Client {
         }
         let direct = options.entrypoint.is_some() || options.image_entrypoint;
         let changed_command = direct || options.script.is_some() || options.cmd.is_some();
+        if let Some(name) = options.name {
+            spec.name = Some(name);
+            spec.automatic_name = false;
+        } else if spec.name.is_none() || changed_command && spec.automatic_name {
+            spec.name = None;
+            spec.automatic_name = true;
+        }
         if changed_command {
             spec.command_file = false;
         }
@@ -1049,7 +1056,8 @@ impl Client {
             _ => bail!("submit a script or use --cmd"),
         }
         if spec.name.is_none() {
-            spec.name = spec.script.lines().find(|s| !s.trim().is_empty()).map(|s| s.chars().take(128).collect());
+            spec.name =
+                spec.command_text()?.lines().find(|s| !s.trim().is_empty()).map(|s| s.chars().take(128).collect());
         }
         for path in &options.input {
             sources::input(path, &mut capture)?;

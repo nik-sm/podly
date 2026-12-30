@@ -1313,6 +1313,9 @@ fn resubmit_redirects_waiters_and_keeps_inputs_and_settings() {
     lab.run("s1", &args);
     assert!(lab.collect("s1", "test", "ok").status.success());
     assert_eq!(fs::read_to_string(lab.path("ok/result")).unwrap(), format!("{fixed} it's ok 2 unchanged\n"));
+    let changed: serde_json::Value =
+        serde_json::from_str(&lab.run("s1", &["cluster", "status", &fixed, "--json"])).unwrap();
+    assert!(changed["name"].as_str().unwrap().starts_with("echo "));
     assert!(!lab.ask("s1", &["cluster", "resubmit", &fixed]).status.success());
     for (machine, args, message) in [
         ("s1", vec!["resubmit", &fixed], "successful job"),
@@ -1516,6 +1519,10 @@ fn direct_tools_receive_literal_arguments_and_only_podly_managed_mounts() {
     let out = lab.collect("s1", "entry", "results");
     assert!(out.status.success(), "{out:?}: {}", lab.run("s1", &["cluster", "logs", "--stderr", &id]));
     assert_eq!(fs::read_to_string(lab.path("results/item")).unwrap(), "hello world --privileged $HOME\n");
+    let status = lab.run("s1", &["cluster", "status", &id]);
+    assert!(status.contains("Command /bin/sh") && status.contains("--privileged"), "{status}");
+    let line: serde_json::Value = serde_json::from_str(&lab.run("s1", &["cluster", "status", &id, "--json"])).unwrap();
+    assert!(line["name"].as_str().unwrap().starts_with("/bin/sh"));
 }
 
 #[test]
