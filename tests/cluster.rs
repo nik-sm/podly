@@ -2903,3 +2903,77 @@ fn cluster_state_is_private_on_creation_and_restart() {
     assert!(lab.path("fresh/cluster/worker").is_dir());
     let _: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_successor_uses_the_recorded_producer_and_waits_for_the_surviving_job() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 2, "");
+    let a = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "exit 5"]);
+    assert_eq!(lab.ask("s1", &["cluster", "wait", &a]).status.code(), Some(1));
+    let b = lab.id("b");
+    lab.run(
+        "s1",
+        &[
+            "cluster",
+            "submit",
+            "--force",
+            "--id",
+            &b,
+            "--after",
+            &a,
+            "--time-limit",
+            "30s",
+            "--cmd",
+            "echo b >>/witness/starts; while ! test -f /witness/release; do sleep .1; done",
+        ],
+    );
+    let x = lab.run("s1", &["cluster", "resubmit", &a, "--force", "--cmd", "true"]);
+    lab.started("b");
+    lab.kill("oak");
+    lab.kill("s1");
+    lab.serve("s2", "");
+    lab.join("s2", "oak");
+    lab.work("oak", 2, "");
+    wait("the successor sees b", || lab.status("s2", "b").filter(|s| s.state == "running"));
+    let info: serde_json::Value = serde_json::from_str(&lab.run("s2", &["cluster", "status", &b, "--json"])).unwrap();
+    assert_eq!(info["resolved_after"][0], x);
+    let c = lab.run("s2", &["cluster", "submit", "--force", "--after", &b, "--cmd", "echo passed"]);
+    let result = lab.ask("s2", &["cluster", "wait", &c, "--timeout", "1s"]);
+    fs::write(lab.path("witness/release"), "").unwrap();
+    assert_eq!(result.status.code(), Some(124), "{result:?}");
+    lab.run("s2", &["cluster", "wait", &c, "--timeout", "10s"]);
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn an_indirect_copy_allows_replacement_only_in_the_original_project() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let id = lab.id("failed");
+    lab.run("s1", &["cluster", "submit", "--force", "--id", &id, "--cmd", "exit 5"]);
+    assert_eq!(lab.collect("s1", "failed", "failed").status.code(), Some(1));
+    lab.join("s1", "elm");
+    lab.work("elm", 1, "");
+    // An assignment to Elm confirms a sync after the completion.
+    let proof = lab.run("s1", &["cluster", "submit", "--force", "--worker", "elm", "--cmd", "true"]);
+    lab.run("s1", &["cluster", "wait", &proof, "--timeout", "12s"]);
+    lab.kill("oak");
+    lab.kill("elm");
+    lab.kill("s1");
+    lab.serve("s2", "");
+    lab.join("s2", "elm");
+    lab.work("elm", 1, "");
+    wait("the successor sees a lost job", || lab.status("s2", "failed").filter(|s| s.state == "lost"));
+    let args = ["cluster", "resubmit", &id, "--force", "--cmd", "true"];
+    let wrong = lab.command("s2", &args).current_dir(lab.path("witness")).output().unwrap();
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("same project"), "{wrong:?}");
+    lab.run("s2", &[&args[..], &["--dry-run"]].concat());
+    let replacement = lab.run("s2", &args);
+    lab.run("s2", &["cluster", "wait", &replacement, "--timeout", "10s"]);
+}
