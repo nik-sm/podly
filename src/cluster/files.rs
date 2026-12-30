@@ -666,7 +666,7 @@ pub fn results(folder: &Path) -> Result<(Capture, Vec<String>)> {
                 _ => problems.push(format!("{name} is a link to something outside")),
             }
         } else if kind.is_file() {
-            if File::open(path).is_err() {
+            if File::open(path).is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied) {
                 // Capture reads the executable bit after reopening the file.
                 let mode = entry.metadata()?.permissions().mode();
                 fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o400))?;
