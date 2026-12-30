@@ -95,3 +95,12 @@ for fault in omit stale forget launch; do
     run_tlc Rejoin Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Rejoin Fair 'PROPERTY Settles' 13 'CONSTANT Fault = "ignore"'
+
+run_tlc Batch Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
+for fault in early error; do
+    run_tlc Batch Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
+done
+run_tlc Producers Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
+for fault in forget project lost traverse; do
+    run_tlc Producers Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
+done
