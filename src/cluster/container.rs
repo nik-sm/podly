@@ -198,6 +198,11 @@ impl Containers {
         options.extend(spec.runtime.options(&folder, self.volume.as_ref(), &job.id)?);
         let image = spec.image.as_deref().map(super::images::hash).transpose()?.unwrap_or(&self.image);
         let mut args = run_args(&job.id, &folder, image, self.volume.as_ref(), spec.runtime.direct.as_ref())?;
+        // Shell jobs export overrides in /job/script. A direct program gets
+        // its environment from Podman, with exactly one value for HOME.
+        if spec.runtime.direct.is_none() || !spec.env.contains_key("HOME") {
+            options.push("--env=HOME=/job".into());
+        }
         if spec.runtime.direct.is_some() {
             for (key, value) in &spec.env {
                 options.push(format!("--env={key}={value}"));
@@ -450,7 +455,6 @@ fn run_args(
         "--security-opt=no-new-privileges",
         "--userns=keep-id",
         "--workdir=/job",
-        "--env=HOME=/job",
     ]
     .map(String::from)
     .into();

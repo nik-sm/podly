@@ -46,6 +46,8 @@ podly cluster submit --wait --input ./build.sh --entrypoint /job/input/build.sh 
 
 The first submission sends the executable to `input/run.py` and runs the file with its shebang interpreter. The next submission shows the equivalent explicit paths. A command or standard input runs in Bash with `set -euo pipefail`. A failed pipeline fails the job. Use `${NAME:-default}` for an optional variable.
 
+Use `--env NAME=VALUE` once per variable. Shell commands and direct programs both default to `HOME=/job`. Set `--env HOME=/custom` to override the default. Podly reserves names starting with `PODLY_`. Each job receives its ID in `PODLY_TASK_ID` and its resource request in `PODLY_CPUS` and `PODLY_RAM_GB`.
+
 The client follows links in `--input`. The client sends tracked and unignored files from `--worktree` to `worktree/`. Each new `--worktree` selects files again. Repeat `--exclude bar` to omit `bar` on every refresh. A positional script has a separate copy. Use `podly cluster resubmit JOB_ID --worktree . ./run.sh` to refresh both copies. The client and worker transfer only missing content. Each job gets private writable copies.
 
 ## Build once and test several times

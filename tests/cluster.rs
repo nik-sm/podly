@@ -2000,6 +2000,35 @@ fn direct_tools_receive_literal_arguments_and_only_podly_managed_mounts() {
 
 #[test]
 #[ignore = "requires rootless Podman and the podly base image"]
+fn direct_and_shell_jobs_share_home_defaults_and_overrides() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    for command in [["--cmd", "env"], ["--entrypoint", "/usr/bin/env"]] {
+        for home in ["/job", "/custom"] {
+            let mut args =
+                vec!["cluster", "submit", "--force", "--wait", "--quiet", "--env", "FOO=it's $HOME --privileged"];
+            if home == "/custom" {
+                args.extend(["--env", "HOME=/custom"]);
+            }
+            args.extend(command);
+            let id = lab.run("s1", &args);
+            let env = lab.run("s1", &["cluster", "logs", &id, "--follow"]);
+            for expected in
+                [format!("HOME={home}"), format!("PODLY_TASK_ID={id}"), "FOO=it's $HOME --privileged".into()]
+            {
+                assert!(env.lines().any(|line| line == expected), "{command:?} missing {expected}");
+            }
+        }
+    }
+    let reserved = lab.ask("s1", &["cluster", "submit", "--env", "PODLY_TASK_ID=fake", "--cmd", "env"]);
+    assert!(!reserved.status.success());
+    assert!(String::from_utf8_lossy(&reserved.stderr).contains("reserved"));
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
 fn two_real_sandboxes_only_control_their_own_jobs() {
     let mut lab = Lab::new();
     lab.serve("s1", "");
