@@ -135,6 +135,7 @@ def shared_volume(podly):
         elm.machine.do("mkdir /mnt/jobs && mount -t nfs4 10.7.0.1:/ /mnt/jobs")
         oak.start(f"podly cluster serve --image {IMAGE} --shared-data /export", "server.log")
         wait("server online", lambda: oak.machine.ask("podly cluster status", user="dev")[0] == 0)
+        oak.do("podly cluster config set shared-output-gb 200")
         oak.do("echo data >/export/data/example")
         elm.do("podly cluster join --no-start --shared-data /mnt/jobs", text=oak.do("podly cluster invite") + "\n")
         elm.work()
@@ -288,7 +289,8 @@ def services(podly):
             host.do("mkdir -p .config/systemd/user && echo untouched >.config/systemd/user/other.service")
         oak.machine.do("loginctl disable-linger dev")
         try:
-            message = oak.do(f"podly cluster init --install-services --image {IMAGE}")
+            oak.do(f"podman tag {IMAGE} localhost/podly-base")
+            message = oak.do("podly cluster init --install-services")
             print(message, flush=True)
             changed = oak.machine.do("loginctl show-user dev --property=Linger --value") == "yes"
             assert "Enabling linger" in message
@@ -298,11 +300,12 @@ def services(podly):
             invite = oak.do("podly cluster invite")
             code, text = elm.machine.ask("podly cluster join --install-services --cpus 2", user="dev")
             assert code and "--save" in text, text
-            print(elm.do(f"podly cluster join --install-services --save --cpus 2 --image {IMAGE}",
+            print(elm.do("podly cluster join --install-services --cpus 2 --ram-gb 8 --save",
                          text=invite + "\n"), flush=True)
             def ready():
                 return oak.machine.ask("podly cluster workers | grep -q online", user="dev")[0] == 0
             wait("first start", ready)
+            oak.do("podly cluster doctor")
             for host, role in ((oak, "cluster"), (elm, "worker")):
                 checks = json.loads(host.do(f"podly {role} doctor --json"))
                 assert all(item["ok"] for item in checks), checks
