@@ -61,6 +61,8 @@ If SSH disconnects, running jobs can finish. The worker waits to deliver results
 
 ## Set capacity
 
+Run one worker per machine. Two workers with different `PODLY_STATE_DIR` directories would each offer the whole machine.
+
 By default a worker leaves one CPU for the host and offers at least one CPU. The worker offers up to 95% of RAM and leaves at least 2 GB for the host when possible. The worker offers no GPUs by default. The next example sets a budget on a stopped worker. The worker remembers options only with `--save`.
 
 ```sh
@@ -183,6 +185,10 @@ Keep the shared filesystem mounted at a stable path while Podman creates contain
 ## Free server disk space
 
 The server pauses uploads when free space falls below the smaller of 5% of disk capacity and 20 GB. On the server host, preview old jobs across all projects with `podly cluster cleanup --older-than 7d --dry-run`. Collect any results you need, then replace `--dry-run` with `--yes`. The server removes references to the selected inputs and results, then deletes unused files in the background.
+
+Every rebuild of a job image leaves the previous version on the server. Add `--images` to the same command to remove images that nobody has published or used for that long. Podly keeps every image with a name, the cluster default and the images of unfinished jobs.
+
+A worker below the same threshold deletes cached files, then unused images that Podly fetched, then idle build directories. A worker never removes an image that you built, pulled or tagged. If the space stays low, the worker takes no new jobs.
 
 If an upload stops before the server records the result, unreferenced files can remain until a later cleanup sweep finds them more than 24 hours old. Repeating cleanup on already cleaned jobs schedules no sweep.
 

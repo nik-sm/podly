@@ -45,7 +45,9 @@ The worker sends the final log bytes before the result manifest. A read error de
 
 Cleanup skips jobs awaiting delivery from registered workers, even offline. After the server confirms delivery, the worker renames the local job directory and syncs the parent directory before deleting any files. A restarted worker discards renamed directories without sending their contents. If the worker misses the confirmation, the server acknowledges the previous delivery even after cleanup.
 
-The low-space threshold on each machine is the smaller of 5% of disk capacity and 20 GB. Below the threshold the server pauses uploads. A worker reclaims idle workspaces, oldest first, and refuses new jobs while space remains low. Explicit cleanup removes selected files and preserves job records.
+The low-space threshold on each machine is the smaller of 5% of disk capacity and 20 GB. Below the threshold the server pauses uploads. A worker reclaims cached files, unused images that Podly fetched and idle workspaces, each oldest first. The worker refuses new jobs while space remains low. Explicit cleanup removes selected files and preserves job records.
+
+The server records the time of each publication. Cleanup with `--images` forgets an image if the last publication and the last job with the image are old enough. The server keeps an image that has a name, is the default or belongs to an unfinished job. A project only gives up its own claim. The files go after the last claim. Cleanup of images waits for submissions in progress, because a submission checks the image before the server commits the job.
 
 Cleanup removes the job's file references before deleting content in the background. After a restart the server checks all remaining jobs and published images before deleting unreferenced files. Uploads wait for this check. Workers resend any missing results. A client may need to repeat an interrupted upload. With `cleanup --logs`, the server records the deletion of both streams before removing either file. A restart finishes the deletion.
 
@@ -61,7 +63,9 @@ If the supervisor has exited, the stop command obtains the worker lock and check
 
 The worker can resume shared folder preparation after a crash before journal acceptance. The worker requires an empty folder with a matching owner. Podman requires a marker specific to the volume and job when creating the mounts. The operator keeps the mount stable during container creation.
 
-The job helper enforces explicit time limits locally while the worker waits for server replies. A disconnected worker can finish accepted work and deliver results later. A cancellation can take time to reach the worker. The worker waits for the launcher and container to disappear before reporting an end. An unreadable launcher lock delays that report. A crash can leave the outcome uncertain. A failure report can mean that the worker lost proof of success.
+Every record of an ended job has a cause, such as an exit code or a cancellation, and a separate message for people. Every delivery has a state and a list of missing logs. No part of Podly reads the messages.
+
+The job helper enforces explicit time limits locally while the worker waits for server replies. At the limit the job receives SIGTERM and has ten seconds to finish, as after a cancellation. A disconnected worker can finish accepted work and deliver results later. A cancellation can take time to reach the worker. The worker waits for the launcher and container to disappear before reporting an end. An unreadable launcher lock delays that report. A crash can leave the outcome uncertain. A failure report can mean that the worker lost proof of success.
 
 ### Worker removal
 
