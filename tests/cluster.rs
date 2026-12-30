@@ -402,6 +402,46 @@ fn a_job_survives_the_complete_loss_of_its_server() {
 
 #[test]
 #[ignore = "requires rootless Podman and the podly base image"]
+fn a_restarting_worker_reports_pending_output_before_replaying_history() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "finished");
+    assert!(lab.submit("s1", "recent", 1).status.success());
+    lab.crashed("oak");
+    lab.kill("s1");
+
+    // Put more than a page of old, already delivered jobs before the real one.
+    let db = rusqlite::Connection::open(lab.path("oak/cluster/worker/journal.db")).unwrap();
+    db.execute(
+        r#"WITH RECURSIVE old(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM old WHERE n<501)
+           INSERT INTO jobs(rowid,id,server,spec,canceled,worker,"end",changed,devices,project,producers)
+           SELECT -n,'old-'||n,server,spec,canceled,worker,"end",changed+n,devices,project,producers
+           FROM jobs,old WHERE id=?"#,
+        [lab.id("recent")],
+    )
+    .unwrap();
+    drop(db);
+
+    // A successor loses the reply to the first page. It must already know
+    // the pending job, and must still receive all the old records on restart.
+    lab.serve("s2", "learned");
+    lab.join("s2", "oak");
+    lab.work("oak", 1, "");
+    lab.crashed("s2");
+    lab.kill("oak");
+    lab.serve("s2", "");
+    assert!(lab.status("s2", "recent").is_some());
+    lab.work("oak", 1, "");
+    lab.run("oak", &["worker", "stop", "--drain", "--wait"]);
+    assert!(succeeded(&lab.end("s2", "recent", 1)));
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(&lab.run("s2", &["cluster", "status", "--all", "--json"])).unwrap();
+    assert_eq!(rows.len(), 502);
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
 fn a_job_can_end_while_there_is_no_server() {
     let mut lab = Lab::new();
     lab.serve("s1", "");

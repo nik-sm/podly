@@ -53,6 +53,8 @@ Cleanup removes the job's file references before deleting content in the backgro
 
 The worker records a new generation on disk at startup and numbers reports within each generation. The server ignores reports older than the latest accepted report. A late report cannot undo a drain. The stop command saves the stop request on the worker’s disk. The server confirms that the worker has no outstanding assignments. The worker records a completed stop only after the server confirms the last delivery. Automatic service starts respect a completed stop.
 
+On restart the worker reports open jobs and pending deliveries first. While catching up, the worker alternates pages of current updates and older records. The server must acknowledge a job report before the worker sends the corresponding logs or results. A drain waits for both queues.
+
 If the supervisor has exited, the stop command obtains the worker lock and checks the journal. An empty journal can miss an assignment that the server saved before a crash. The stop command can ask the server about outstanding assignments without offering capacity. A cancellation records a refusal for each unaccepted assignment. A drain leaves the assignments for the supervisor. An explicit start reconciles any pending stop before offering new capacity.
 
 The worker can resume shared folder preparation after a crash before journal acceptance. The worker requires an empty folder with a matching owner. Podman requires a marker specific to the volume and job when creating the mounts. The operator keeps the mount stable during container creation.

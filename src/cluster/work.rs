@@ -64,8 +64,11 @@ pub struct Worker {
     full: Option<(Instant, bool)>,
     server: Membership,
     former: Vec<String>,
-    /// Records that the server has not confirmed yet, and whether they are from the journal.
+    /// Unconfirmed records and whether they are from the journal. Keep live
+    /// jobs and pending deliveries separate from the history sent at startup.
     news: VecDeque<(bool, String)>,
+    history: VecDeque<(bool, String)>,
+    history_next: bool,
     seen: i64,
     /// Jobs that somebody wants to end.
     canceled: HashSet<String>,
@@ -122,8 +125,6 @@ impl Worker {
         let former = memberships.map(|old| old.token).collect();
         // The server may be a new one, or may have missed something.
         let own = journal.store().jobs()?;
-        let mut news: VecDeque<_> = own.iter().map(|job| (true, job.id.clone())).collect();
-        news.extend(copies.jobs()?.into_iter().map(|job| (false, job.id)));
         fs::create_dir_all(folder.join("jobs"))?;
         File::open(folder)?.sync_all()?;
         let volume = Volume::load(&folder.join(format!("volume-{}.json", server.id())))?;
@@ -156,10 +157,16 @@ impl Worker {
             leftovers.insert(entry?.path());
         }
         let mut outputs = VecDeque::new();
+        let mut news = VecDeque::new();
+        let mut history = VecDeque::new();
         for job in own {
-            if leftovers.remove(&containers.job(&job.id))
-                && let Some(end) = job.end
-            {
+            let present = leftovers.remove(&containers.job(&job.id));
+            if job.end.is_some() && !present {
+                history.push_back((true, job.id));
+                continue;
+            }
+            news.push_back((true, job.id.clone()));
+            if let Some(end) = job.end {
                 let required = if end.outcome == super::Outcome::Succeeded {
                     Some(serde_json::from_str::<super::container::Spec>(&job.spec)?.required)
                 } else {
@@ -168,6 +175,7 @@ impl Worker {
                 outputs.push_back(Finished { id: job.id, required });
             }
         }
+        history.extend(copies.jobs()?.into_iter().map(|job| (false, job.id)));
         for path in leftovers {
             remove_all(&path)?;
         }
@@ -192,6 +200,8 @@ impl Worker {
             server,
             former,
             news,
+            history,
+            history_next: false,
             seen,
             canceled,
             helpers,
@@ -233,7 +243,8 @@ impl Worker {
             let trouble = self.delivery.trouble();
             self.note(RESULTS, trouble);
             let troubled = self.problems.contains_key(SERVER);
-            if due(synced, if troubled { PAUSE } else { SYNC }) || (!troubled && !self.news.is_empty()) {
+            let pending = !self.news.is_empty() || !self.history.is_empty();
+            if due(synced, if troubled { PAUSE } else { SYNC }) || (!troubled && pending) {
                 let result = self.sync(dir).and_then(|(accepting, idle)| {
                     if accepting && !announced {
                         println!(
@@ -250,6 +261,7 @@ impl Worker {
                 if self.mode != Mode::Run
                     && matches!(result, Ok(true))
                     && self.news.is_empty()
+                    && self.history.is_empty()
                     && self.preparing.is_empty()
                     && self.journal.store().open_jobs()?.is_empty()
                     && self.outputs.is_empty()
@@ -368,14 +380,18 @@ impl Worker {
 
     /// Tell the server what is new, and do what it says.
     fn sync(&mut self, dir: &Path) -> Result<(bool, bool)> {
+        // Alternate acknowledged pages when both queues have records. Neither
+        // ongoing work nor a long history can hold up the other indefinitely.
+        let replay = !self.history.is_empty() && (self.news.is_empty() || self.history_next);
+        let pending = if replay { &self.history } else { &self.news };
         let mut news = Vec::new();
-        for (own, id) in self.news.iter().take(500) {
+        for (own, id) in pending.iter().take(500) {
             let store = if *own { self.journal.store() } else { &self.copies };
-            news.extend(store.get(id)?);
+            news.push(store.get(id)?.context("missing worker record")?);
         }
         shorten(&mut news);
         let mut returned = Vec::new();
-        for (job, (own, _)) in news.iter().zip(&self.news) {
+        for (job, (own, _)) in news.iter().zip(pending) {
             // A job can return to the accepting server after delivery
             // to a different server. The recipient keeps any result it has.
             if *own
@@ -442,7 +458,9 @@ impl Worker {
             }
         }
         self.update_mode(dir)?;
-        self.news.drain(..count);
+        let sent = if replay { &mut self.history } else { &mut self.news };
+        sent.drain(..count);
+        self.history_next = !replay;
         self.copies.copy(&list)?;
         self.seen = seen;
         jobs.iter().try_for_each(|job| self.receive(job))?;
@@ -592,6 +610,11 @@ impl Worker {
     }
 
     fn send_both(&mut self, id: &str) -> Result<bool> {
+        // A successor must learn the job before it can accept logs. The
+        // server also needs the outcome before the worker sends results.
+        if self.news.iter().any(|(_, pending)| pending == id) {
+            return Ok(false);
+        }
         Ok(self.send_output(id, Stream::Stdout)? & self.send_output(id, Stream::Stderr)?)
     }
 
