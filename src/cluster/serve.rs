@@ -155,7 +155,7 @@ pub struct Sync {
     pub former: Vec<String>,
     /// Records from the worker's journal and from its copy of the list.
     pub news: Vec<Job>,
-    /// Completed journal entries whose files were returned to a different server.
+    /// Completed journal entries whose files are no longer on the worker.
     pub returned: Vec<String>,
     /// The worker's open jobs, and how many it takes at once.
     pub open: Vec<String>,
@@ -839,10 +839,9 @@ impl Service {
         server.learn(&sync.news, &ids)?;
         for job in sync.returned {
             ensure!(
-                sync.news.iter().any(|j| j.id == job
-                    && j.server != server.id()
-                    && j.end.is_some()
-                    && j.worker.as_ref().is_some_and(|key| ids.contains(key))),
+                sync.news
+                    .iter()
+                    .any(|j| j.id == job && j.end.is_some() && j.worker.as_ref().is_some_and(|key| ids.contains(key))),
                 "invalid previous delivery"
             );
             server.deliver(&Results {

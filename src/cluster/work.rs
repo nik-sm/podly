@@ -354,8 +354,9 @@ impl Worker {
         shorten(&mut news);
         let mut returned = Vec::new();
         for (job, (own, _)) in news.iter().zip(&self.news) {
+            // A job can return to the accepting server after delivery
+            // to a different server. The recipient keeps any result it has.
             if *own
-                && job.server != self.server.server
                 && job.end.as_ref().is_some_and(|end| end.outcome != super::Outcome::NotStarted)
                 && !self.containers.job(&job.id).try_exists()?
             {

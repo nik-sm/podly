@@ -2555,3 +2555,38 @@ fn a_replacement_cancels_an_assignment_missing_from_a_recovered_queue() {
     assert_eq!(lab.end("s2", "old", 0).reason, "canceled");
     assert_eq!(lab.seen("starts", "old"), 1);
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn the_original_server_knows_when_another_server_received_the_results() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let old = lab.id("old");
+    let script =
+        "echo old >>/witness/starts; while [ ! -e /witness/release ]; do sleep .1; done; echo ready > output/app";
+    lab.run("s1", &["cluster", "submit", "--force", "--id", &old, "--cmd", script]);
+    lab.started("old");
+    let consumer =
+        lab.run("s1", &["cluster", "submit", "--force", "--after", &format!("{old}/app"), "--cmd", "cat input/app"]);
+    lab.kill("oak");
+    lab.kill("s1");
+    lab.serve("s2", "");
+    lab.join("s2", "oak");
+    lab.work("oak", 1, "");
+    fs::write(lab.path("witness/release"), "").unwrap();
+    wait("the new server learns about the original", || lab.status("s2", "old"));
+    assert!(lab.collect("s2", "old", "second").status.success());
+    lab.run("oak", &["worker", "stop", "--drain", "--wait"]);
+    lab.kill("oak");
+    lab.kill("s2");
+    lab.serve("s1", "");
+    lab.run("s1", &["cluster", "remove", "oak"]);
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    wait("the original server learns the outcome", || lab.status("s1", "old").filter(|s| s.state == "succeeded"));
+    let out = lab.ask("s1", &["cluster", "wait", &consumer, "--timeout", "4s"]);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    assert_eq!(fs::read(lab.path("second/app")).unwrap(), b"ready\n");
+}
