@@ -544,16 +544,16 @@ impl Service {
                 let tree = manifest.map(|list| self.files.tree(&list)).transpose()?.unwrap_or_default();
                 Reply::Ids(tree.0.into_keys().skip(skip).take(100).collect())
             }
-            Request::Page { skip } => {
-                let jobs = self.server.lock().store.select(
+            Request::Page { skip } => self.list(|server| {
+                let jobs = server.store.select(
                     r#"WHERE (?1 IS NULL OR project=?1)
                        ORDER BY ("end" IS NOT NULL), (worker IS NULL AND "end" IS NULL),
                        CASE WHEN "end" IS NULL THEN coalesce((SELECT place FROM replacements WHERE new=jobs.id),rowid)
                             ELSE -(SELECT rowid FROM finished WHERE job=jobs.id) END LIMIT 51 OFFSET ?2"#,
                     rusqlite::params![project, i64::try_from(skip)?],
                 )?;
-                self.page(jobs, skip)?
-            }
+                Self::page(jobs, skip)
+            })?,
             Request::DefaultImage => Reply::ImageId(self.default_image.clone()),
             Request::Image { id } => Reply::Image(self.export_image(&id)?),
             Request::Publish { name, image } => {
@@ -642,15 +642,12 @@ impl Service {
                 );
                 Reply::Done
             }
-            Request::Overview { skip } => {
-                let jobs = self.server.lock().overview(project)?;
-                self.page(jobs.into_iter().skip(skip).collect(), skip)?
-            }
+            Request::Overview { skip } => self.list(|server| {
+                let jobs = server.overview(project)?;
+                Self::page(jobs.into_iter().skip(skip).collect(), skip)
+            })?,
             Request::Workers | Request::Doctor => Reply::Workers(self.worker_list(&self.server.lock())?),
-            Request::List { seen } => {
-                let (jobs, seen) = self.server.lock().store().project_changes(seen, project)?;
-                self.list(jobs, seen)?
-            }
+            Request::List { seen } => self.list(|server| server.store().project_changes(seen, project))?,
             Request::First(ids) => {
                 use rusqlite::OptionalExtension;
                 // One snapshot, including jobs that ended during the client’s poll.
@@ -660,10 +657,10 @@ impl Service {
                 ).optional()?;
                 Reply::First(first)
             }
-            Request::Look { job } => {
-                let found = self.server.lock().store().get(&job)?;
-                self.list(vec![found.with_context(|| format!("there is no job {job}"))?], 0)?
-            }
+            Request::Look { job } => self.list(|server| {
+                let found = server.store().get(&job)?.with_context(|| format!("there is no job {job}"))?;
+                Ok((vec![found], 0))
+            })?,
             Request::Read { job, stream, from } => return Ok((Reply::Output, self.read(&job, stream, from)?)),
             Request::Invite => {
                 Reply::Invitation { secret: self.server.lock().invite()?, addresses: self.addresses.clone() }
@@ -1231,16 +1228,18 @@ impl Service {
 
     // An unchanged offset ends the list. A full page can contain fewer than
     // 50 jobs when the serialized records reach the byte limit.
-    fn page(&self, mut jobs: Vec<Job>, skip: usize) -> Result<Reply> {
+    fn page(mut jobs: Vec<Job>, skip: usize) -> Result<(Vec<Job>, i64)> {
         let total = jobs.len();
         jobs.truncate(50);
         super::store::shorten(&mut jobs);
         let next = if jobs.len() < total { skip + jobs.len() } else { skip };
-        self.list(jobs, i64::try_from(next)?)
+        Ok((jobs, i64::try_from(next)?))
     }
 
-    fn list(&self, jobs: Vec<Job>, seen: i64) -> Result<Reply> {
+    // Select jobs and read their history and results under the same lock.
+    fn list(&self, select: impl FnOnce(&Server) -> Result<(Vec<Job>, i64)>) -> Result<Reply> {
         let server = self.server.lock();
+        let (jobs, seen) = select(&server)?;
         let workers = self.worker_list(&server)?;
         let mut results = Vec::new();
         let mut pending = HashMap::new();

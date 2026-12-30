@@ -71,6 +71,35 @@ fn ids(jobs: &[Job]) -> Vec<&str> {
 }
 
 #[test]
+fn status_matches_the_finish_time_before_and_after_cancellation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path());
+    let agent = Member { id: "project".into(), role: Role::Agent, name: "agent".into() };
+    let spec = Spec { project: agent.id.clone(), ..Default::default() };
+    service.server.lock().submit(&service.key.id, "job", &serde_json::to_string(&spec)?)?;
+    submit(&service, "other");
+    for finished in [false, true] {
+        if finished {
+            service.clone().answer(&agent, Request::Cancel { job: "job".into() }, &[])?;
+        }
+        for request in [
+            Request::Overview { skip: 0 },
+            Request::Page { skip: 0 },
+            Request::List { seen: 0 },
+            Request::Look { job: "job".into() },
+        ] {
+            let Reply::List { jobs, history, .. } = service.clone().answer(&agent, request, &[])?.0 else {
+                panic!("expected a job list")
+            };
+            assert_eq!(ids(&jobs), ["job"]);
+            assert_eq!(jobs[0].end.is_some(), finished);
+            assert_eq!(history["job"].finished_at.is_some(), finished);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn log_cleanup_discards_late_uploads_even_after_a_server_restart() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let oak = {
@@ -282,8 +311,8 @@ fn prefer_the_recent_worker_only_while_eligible_and_within_grace() -> Result<()>
             assert!(work(&service, &pine, sync(2)).0.is_empty());
             assert_eq!(service.waiting.lock()["second"].preferred.as_deref(), Some("oak"));
             let preferred = || {
-                let second = service.server.lock().latest("second").unwrap();
-                let Reply::List { pending, .. } = service.list(vec![second], 0).unwrap() else {
+                let request = Request::Look { job: "second".into() };
+                let Reply::List { pending, .. } = service.clone().answer(&pine, request, &[]).unwrap().0 else {
                     panic!("expected list")
                 };
                 pending.contains_key("second")
@@ -426,10 +455,11 @@ fn a_worker_that_stops_asking_is_not_online() {
             },
         );
     }
-    let Reply::List { workers, .. } = service.list(vec![], 0).unwrap() else { panic!("not a list") };
+    let admin = member(&service, "local", Role::Admin);
+    let reply = service.clone().answer(&admin, Request::List { seen: 0 }, &[]).unwrap().0;
+    let Reply::List { workers, .. } = reply else { panic!("not a list") };
     let online: Vec<_> = workers.iter().map(|worker| (worker.name.as_str(), worker.online)).collect();
     assert_eq!(online, [("elm", true), ("oak", false)]);
-    let admin = member(&service, "local", Role::Admin);
     let remove = |name: &str| service.clone().answer(&admin, Request::Remove { name: name.into() }, &[]);
     assert!(remove("elm").unwrap_err().to_string().contains("stop --drain --wait"));
     assert!(remove("oak").is_ok());
