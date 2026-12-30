@@ -374,7 +374,7 @@ impl Ui {
                 if let Some(w) = self.data.workers.iter().find(|w| &w.name == name) {
                     body = worker_detail(w, &self.history, now, width);
                 }
-                "Esc list    q quit"
+                "Esc list"
             }
             Some(Item::Job(id)) => {
                 out.push(format!(
@@ -388,7 +388,7 @@ impl Ui {
                 if self.view == self.data.view {
                     body = self.data.details.clone();
                 }
-                "Tab next view    ↑↓ scroll    PgUp/PgDn page    Esc list    q quit"
+                "Tab next view    ↑↓ scroll    PgUp/PgDn page    Esc list"
             }
             None => {
                 body.push("WORKERS     Charts span ten minutes. A gap means no reading.".into());
@@ -414,14 +414,18 @@ impl Ui {
                     };
                     body.push(format!("{marker} {}", summary(job)));
                 }
-                "↑↓ select    Enter details    Space charts    e all charts    Tab jobs    q quit"
+                "↑↓ select    Enter details    Space charts    e all charts    Tab jobs"
             }
         };
         let room = height.saturating_sub(out.len() + 1);
         let from = focus.map_or(self.scroll, |i| i.saturating_sub(room / 2)).min(body.len().saturating_sub(room));
         out.extend(body.into_iter().skip(from).take(room));
         out.resize(height.saturating_sub(1), String::new());
-        out.push(if self.error.is_empty() { help.into() } else { format!("Disconnected   {}", self.error) });
+        out.push(if self.error.is_empty() {
+            format!("q quit    {help}")
+        } else {
+            format!("q quit    Disconnected   {}", self.error)
+        });
         let color = std::env::var_os("NO_COLOR").is_none();
         out.into_iter()
             .enumerate()
@@ -519,6 +523,7 @@ fn charts_share_one_time_axis_and_gaps_are_not_idle() {
 #[test]
 fn dashboard_uses_response_offsets_even_when_pages_are_short() {
     let mut ui = Ui::default();
+    assert!(ui.draw(20, 8).last().unwrap().contains("q quit"));
     let page = |next| Data { next, jobs: vec![Line { id: "job".into(), ..Default::default() }], ..Default::default() };
     ui.refresh(page(1));
     ui.key(Key::PageDown, 20);

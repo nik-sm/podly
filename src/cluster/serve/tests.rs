@@ -186,7 +186,7 @@ fn worker_replies_keep_numeric_gpu_indices_and_exclusive_use() -> Result<()> {
         owner.submit(&id, "exclusive", &serde_json::to_string(&spec)?)?;
     }
     work(&service, &oak, offer);
-    let encoded = serde_json::to_vec(&Reply::Workers(service.worker_list()))?;
+    let encoded = serde_json::to_vec(&Reply::Workers(service.worker_list(&service.server.lock())?))?;
     let Reply::Workers(mut workers) = serde_json::from_slice(&encoded)? else { panic!("expected workers") };
     let free = workers.remove(0).free.unwrap();
     assert!(free.left.devices.contains_key(&0));
@@ -320,10 +320,10 @@ fn recovery_waits_for_the_journal_and_ignores_unaccepted_copies() -> Result<()> 
     let report = |news| Sync { former: vec!["previous".into()], open: vec!["old".into()], news, ..sync(1) };
     submit(&service, "new");
     work(&service, &oak, report(vec![job.clone()]));
-    assert!(service.worker_list()[0].capacity.is_none());
+    assert!(service.worker_list(&service.server.lock())?[0].capacity.is_none());
     let job = Job { spec: spec(None), ..job };
     assert!(work(&service, &oak, report(vec![job.clone()])).0.is_empty());
-    assert_eq!(service.worker_list()[0].free.as_ref().unwrap().left.cpus, 0);
+    assert_eq!(service.worker_list(&service.server.lock())?[0].free.as_ref().unwrap().left.cpus, 0);
     assert!(!service.server.lock().lost(&job)?);
     let ended = Job { end: Some(End::failed("finished")), ..job };
     assert_eq!(ids(&work(&service, &oak, Sync { open: vec![], ..report(vec![ended]) }).0), ["new"]);
@@ -367,7 +367,7 @@ fn a_delayed_offer_cannot_undo_a_drain() {
     work(&s, &oak, Sync { capacity: None, ..sync(0) });
     submit(&s, "new");
     assert!(s.sync(&oak, late).is_err());
-    assert!(s.worker_list()[0].capacity.is_none());
+    assert!(s.worker_list(&s.server.lock()).unwrap()[0].capacity.is_none());
     assert!(s.server.lock().latest("new").unwrap().worker.is_none());
     assert_eq!(ids(&work(&s, &oak, Sync { sequence: (2, 0), ..sync(1) }).0), ["new"]);
 }
@@ -377,6 +377,7 @@ fn a_worker_that_stops_asking_is_not_online() {
     let dir = tempfile::tempdir().unwrap();
     let service = service(dir.path());
     for (name, ago) in [("elm", 9), ("oak", 11)] {
+        member(&service, name, Role::Machine);
         let last = Instant::now().checked_sub(Duration::from_secs(ago)).unwrap();
         service.workers.lock().insert(
             name.into(),

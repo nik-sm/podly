@@ -622,19 +622,7 @@ impl Service {
                 let jobs = self.server.lock().overview(project)?;
                 self.page(jobs.into_iter().skip(skip).collect(), skip)?
             }
-            Request::Workers => {
-                let server = self.server.lock();
-                let mut workers = self.worker_list();
-                for name in server.machines()? {
-                    if !workers.iter().any(|w| w.name == name) {
-                        let mut worker = Worker { name, ..Default::default() };
-                        worker.stats.state = "registered".into();
-                        workers.push(worker);
-                    }
-                }
-                workers.sort_by(|a, b| a.name.cmp(&b.name));
-                Reply::Workers(workers)
-            }
+            Request::Workers => Reply::Workers(self.worker_list(&self.server.lock())?),
             Request::List { seen } => {
                 let (jobs, seen) = self.server.lock().store().project_changes(seen, project)?;
                 self.list(jobs, seen)?
@@ -1116,24 +1104,30 @@ impl Service {
         Ok(())
     }
 
-    fn worker_list(&self) -> Vec<Worker> {
+    fn worker_list(&self, server: &Server) -> Result<Vec<Worker>> {
+        let names = server.machines()?;
         let waiting = self.waiting.lock();
-        self.workers
-            .lock()
-            .iter()
-            .map(|(name, Seen { last, open, moving, capacity, free, stats, .. })| Worker {
-                stats: stats.clone(),
-                last_seen_secs: Some(last.elapsed().as_secs()),
-                capacity: capacity.clone(),
-                free: free.clone(),
-                reserved: waiting.values().any(|w| w.reserved.as_ref() == Some(name)),
-                reserved_for: waiting.iter().find(|(_, w)| w.reserved.as_ref() == Some(name)).map(|(id, _)| id.clone()),
-                name: name.clone(),
-                online: last.elapsed() < ONLINE,
-                open: open.clone(),
-                moving: moving.clone(),
-            })
-            .collect()
+        let reports = self.workers.lock();
+        let mut workers = Vec::with_capacity(names.len());
+        for name in names {
+            let mut worker = Worker { name, ..Default::default() };
+            if let Some(seen) = reports.get(&worker.name) {
+                worker.stats = seen.stats.clone();
+                worker.last_seen_secs = Some(seen.last.elapsed().as_secs());
+                worker.capacity = seen.capacity.clone();
+                worker.free = seen.free.clone();
+                worker.reserved_for =
+                    waiting.iter().find(|(_, w)| w.reserved.as_ref() == Some(&worker.name)).map(|(id, _)| id.clone());
+                worker.reserved = worker.reserved_for.is_some();
+                worker.online = seen.last.elapsed() < ONLINE;
+                worker.open = seen.open.clone();
+                worker.moving = seen.moving.clone();
+            } else {
+                worker.stats.state = "registered".into();
+            }
+            workers.push(worker);
+        }
+        Ok(workers)
     }
 
     // An unchanged offset ends the list. A full page can contain fewer than
@@ -1148,7 +1142,7 @@ impl Service {
 
     fn list(&self, jobs: Vec<Job>, seen: i64) -> Result<Reply> {
         let server = self.server.lock();
-        let workers = self.worker_list();
+        let workers = self.worker_list(&server)?;
         let mut results = Vec::new();
         let mut pending = HashMap::new();
         let mut history = HashMap::new();

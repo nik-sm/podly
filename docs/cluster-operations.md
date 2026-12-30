@@ -129,7 +129,7 @@ podly worker start
 
 The worker announces readiness after local checks pass and the server accepts the worker’s capacity. A terminal interrupt leaves running jobs alone. The next start resumes supervision.
 
-`worker stop` requests cancellation. Add `--drain` to finish assigned jobs instead. A running worker handles the request in the background. Add `--wait` to wait for the jobs, delivery of results, confirmation from the server and worker exit. A server outage can delay confirmation until the connection returns.
+`worker stop` requests cancellation. Add `--drain` to finish assigned jobs instead. A running worker handles the request in the background. Add `--wait` to wait for the jobs, delivery of results, confirmation from the server and worker exit. A server outage can delay confirmation until the connection returns. After confirmation, the worker list can show the last report for up to ten seconds.
 
 After a supervisor crash, a plain stop can cancel surviving containers and report assignments that never started. The stop command never starts a worker. If Podly cannot confirm the stop, Podly returns an error. Retry the stop after reconnecting. If jobs or deliveries still need supervision, run `podly worker start`. The worker handles the pending stop before accepting new jobs. Repeat the stop to take the worker out of service.
 

@@ -30,7 +30,7 @@ use crate::{
 
 #[derive(Debug, clap::Subcommand)]
 pub enum ClusterCommand {
-    /// Check the operator’s host, connectivity, storage, Podman, images and services
+    /// Check the server host. Run podly worker doctor on each worker to test the saved job settings.
     Doctor {
         /// Print JSON
         #[arg(long)]
@@ -562,7 +562,13 @@ pub fn worker(command: WorkerCommand, state: &Path) -> Result<()> {
         WorkerCommand::JobHelper { folder, args, time_limit } => {
             container::help(&folder, &args, &crate::cli::install_stop_flag(), time_limit)
         }
-        WorkerCommand::Stop { drain, wait } => super::work::stop(&folder(state, "worker")?, drain, wait),
+        WorkerCommand::Stop { drain, wait } => {
+            super::work::stop(&folder(state, "worker")?, drain, wait)?;
+            if wait {
+                eprintln!("Worker stopped. The worker list can show the last report for up to 10 seconds.");
+            }
+            Ok(())
+        }
         WorkerCommand::Service => run_worker(state, Default::default(), false, false),
         WorkerCommand::Start { offer, save } => {
             if services::installed(state, services::WORKER)? {
