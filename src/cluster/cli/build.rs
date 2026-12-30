@@ -95,10 +95,12 @@ fn a_lost_publication_reply_names_the_image_and_reports_uncertainty() -> Result<
         Ok(())
     });
     let id = format!("sha256:{}", "1".repeat(64));
-    let image = serde_json::from_value(serde_json::json!({
+    let image = serde_json::from_str(&format!(
+        r#"{{
         "schemaVersion":2, "mediaType":"application/vnd.oci.image.manifest.v1+json",
-        "config":{"mediaType":"application/vnd.oci.image.config.v1+json","size":4,"digest":id}, "layers":[]
-    }))?;
+        "config":{{"mediaType":"application/vnd.oci.image.config.v1+json","size":4,"digest":"{id}"}}, "layers":[]
+    }}"#
+    ))?;
     let error = client.publish("game".into(), image, &id).unwrap_err().to_string();
     server.join().unwrap()?;
     assert!(error.contains(&id) && error.contains("may have published"), "{error}");
