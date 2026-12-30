@@ -28,6 +28,7 @@ struct View {
 
 #[derive(Default)]
 struct Data {
+    next: usize,
     storage: String,
     workers: Vec<Worker>,
     jobs: Vec<Line>,
@@ -43,7 +44,7 @@ fn server_data(client: &mut Client, view: View) -> Result<Data> {
     let Reply::Storage { free, total, image, shared_output_gb } = client.ask(&Request::Storage)?.0 else {
         bail!("unexpected answer")
     };
-    let Reply::List { jobs, results, workers, names, mut pending, .. } =
+    let Reply::List { jobs, results, workers, names, mut pending, seen, .. } =
         client.ask(&Request::Page { skip: view.page })?.0
     else {
         bail!("unexpected answer")
@@ -70,7 +71,7 @@ fn server_data(client: &mut Client, view: View) -> Result<Data> {
     if let Some(Item::Job(id)) = &view.opened {
         details = job_view(client, id, &view).unwrap_or_else(|error| vec![format!("{error:#}")]);
     }
-    Ok(Data { storage, workers, jobs: lines, details, view })
+    Ok(Data { next: usize::try_from(seen)?, storage, workers, jobs: lines, details, view })
 }
 
 fn short(id: &str) -> String {
@@ -248,6 +249,7 @@ fn worker_detail(w: &Worker, history: &History, now: Instant, width: usize) -> V
 
 #[derive(Default)]
 struct Ui {
+    previous_pages: Vec<usize>,
     view: View,
     selected: Option<Item>,
     charts: HashSet<String>,
@@ -332,16 +334,18 @@ impl Ui {
                 self.selected = self.data.jobs.first().map(|j| Item::Job(j.id.clone()))
             }
             Key::BackTab | Key::Top => {
+                self.previous_pages.clear();
                 self.view.page = 0;
                 self.selected = items.first().cloned();
             }
             Key::Bottom => self.selected = items.last().cloned(),
-            Key::PageDown | Key::Down if here + 1 == items.len() && self.data.jobs.len() == 50 => {
-                self.view.page += self.data.jobs.len();
+            Key::PageDown | Key::Down if here + 1 == items.len() && self.data.next > self.view.page => {
+                self.previous_pages.push(self.view.page);
+                self.view.page = self.data.next;
                 self.selected = None;
             }
             Key::PageUp | Key::Up if here == 0 && self.view.page > 0 => {
-                self.view.page = self.view.page.saturating_sub(50);
+                self.view.page = self.previous_pages.pop().unwrap_or(0);
             }
             _ => self.selected = items.get(motion(key, here, page).min(items.len().saturating_sub(1))).cloned(),
         }

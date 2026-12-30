@@ -1968,3 +1968,16 @@ fn stopping_without_a_worker_never_starts_jobs_or_falsely_confirms_a_drain() {
     assert_eq!(lab.end("s1", "alive", 300).reason, "canceled");
     assert!(succeeded(&lab.end("s1", "queued", 1)));
 }
+
+#[test]
+fn overview_fetches_every_row_when_long_commands_need_multiple_pages() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "");
+    let cmd = format!("#{}", "\"".repeat(65_534));
+    for n in 0..20 {
+        lab.run("s1", &["cluster", "submit", "--name", &format!("example{n}"), "--force", "--cmd", &cmd]);
+    }
+    let overview = lab.run("s1", &["cluster", "status", "--json"]);
+    assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&overview).unwrap().len(), 20);
+}

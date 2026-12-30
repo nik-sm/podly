@@ -103,7 +103,9 @@ pub enum Request {
     Cancel {
         job: String,
     },
-    Overview,
+    Overview {
+        skip: usize,
+    },
     Workers,
     /// Jobs that changed after `seen`.
     List {
@@ -453,7 +455,7 @@ impl Service {
                 | Request::Page { .. }
                 | Request::DefaultImage
                 | Request::Resolve { .. }
-                | Request::Overview
+                | Request::Overview { .. }
                 | Request::Workers
                 | Request::Join { .. }
                 | Request::List { .. }
@@ -514,15 +516,14 @@ impl Service {
                 Reply::Ids(tree.0.into_keys().skip(skip).take(100).collect())
             }
             Request::Page { skip } => {
-                let mut jobs = self.server.lock().store.select(
+                let jobs = self.server.lock().store.select(
                     r#"WHERE (?1 IS NULL OR (spec<>'' AND json_extract(spec,'$.project')=?1))
                        ORDER BY ("end" IS NOT NULL), (worker IS NULL AND "end" IS NULL),
                        CASE WHEN "end" IS NULL THEN coalesce((SELECT place FROM replacements WHERE new=jobs.id),rowid)
-                            ELSE -(SELECT rowid FROM finished WHERE job=jobs.id) END LIMIT 50 OFFSET ?2"#,
+                            ELSE -(SELECT rowid FROM finished WHERE job=jobs.id) END LIMIT 51 OFFSET ?2"#,
                     rusqlite::params![project, i64::try_from(skip)?],
                 )?;
-                super::store::shorten(&mut jobs);
-                self.list(jobs, 0)?
+                self.page(jobs, skip)?
             }
             Request::DefaultImage => Reply::ImageId(self.default_image.clone()),
             Request::Image { id } => Reply::Image(self.export_image(&id)?),
@@ -742,9 +743,9 @@ impl Service {
                 );
                 Reply::Done
             }
-            Request::Overview => {
+            Request::Overview { skip } => {
                 let jobs = self.server.lock().overview(project)?;
-                self.list(jobs, 0)?
+                self.page(jobs.into_iter().skip(skip).collect(), skip)?
             }
             Request::Workers => Reply::Workers(self.worker_list()),
             Request::List { seen } => {
@@ -1086,6 +1087,16 @@ impl Service {
         workers
     }
 
+    // An unchanged offset ends the list. A full page can contain fewer than
+    // 50 jobs when the serialized records reach the byte limit.
+    fn page(&self, mut jobs: Vec<Job>, skip: usize) -> Result<Reply> {
+        let total = jobs.len();
+        jobs.truncate(50);
+        super::store::shorten(&mut jobs);
+        let next = if jobs.len() < total { skip + jobs.len() } else { skip };
+        self.list(jobs, i64::try_from(next)?)
+    }
+
     fn list(&self, jobs: Vec<Job>, seen: i64) -> Result<Reply> {
         let server = self.server.lock();
         let workers = self.worker_list();
@@ -1252,7 +1263,7 @@ mod tests {
             (1, &|| Request::Save { job: "job".into(), stream: Stream::Stdout, from: 0 }),
             (2, &|| Request::Submit { preview: false, server: text(), job: text(), spec: text() }),
             (2, &|| Request::Cancel { job: text() }),
-            (3, &|| Request::Overview),
+            (3, &|| Request::Overview { skip: 0 }),
             (3, &|| Request::Workers),
             (3, &|| Request::List { seen: 0 }),
             (3, &|| Request::Read { job: text(), stream: Stream::Stdout, from: 0 }),

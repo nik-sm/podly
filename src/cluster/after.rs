@@ -268,7 +268,6 @@ impl Server {
         jobs.extend(select(
             r#""end" IS NOT NULL ORDER BY (SELECT rowid FROM finished WHERE job=jobs.id) DESC LIMIT 10"#,
         )?);
-        super::store::shorten(&mut jobs);
         Ok(jobs)
     }
 

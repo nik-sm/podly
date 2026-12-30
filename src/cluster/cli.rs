@@ -1391,8 +1391,13 @@ impl Client {
         let mut histories = HashMap::new();
         let (mut all, mut last, mut delivered) = (HashMap::new(), 0, HashMap::new());
         loop {
-            let Reply::List { jobs, results, seen, workers, names, pending, history } =
-                self.ask(&if all_jobs { Request::List { seen: last } } else { Request::Overview })?.0
+            let Reply::List { jobs, results, seen, workers, names, pending, history } = self
+                .ask(&if all_jobs {
+                    Request::List { seen: last }
+                } else {
+                    Request::Overview { skip: usize::try_from(last)? }
+                })?
+                .0
             else {
                 bail!("unexpected answer")
             };

@@ -33,7 +33,7 @@ impl Service {
             | Request::Resolve { .. }
             | Request::Publish { .. }
             | Request::OlderThan { .. }
-            | Request::Overview
+            | Request::Overview { .. }
             | Request::Workers
             | Request::List { .. }
             | Request::Have(_)
