@@ -80,7 +80,10 @@ The cluster check also runs the following models and verifies counterexamples wi
 |---|---|
 | [Depends](Depends.tla) | Dependencies, replacement, queue order and recovery |
 | [Membership](Membership.tla) | Recovery after worker removal, renaming and name reuse |
-| [Rejoin](Rejoin.tla) | Lost job replacement, cancellation across a server restart, refusal of an unseen assignment and eventual termination after reconnection |
+| [Batch](Batch.tla) | Cancellation before launch in both orders of a mixed reply, including an error while processing a grant |
+| [Producers](Producers.tla) | Resolved producers, project identity and lost dependencies after server replacement |
+| [Delivery](Delivery.tla) | Final log bytes, unreadable results, cleanup, submission retries and lost delivery acknowledgements |
+| [Rejoin](Rejoin.tla) | Offline removal, lost job replacement, cancellation across a server restart, refusal of an unseen assignment and eventual termination after reconnection |
 | [Recovery](Recovery.tla) | Former assignments, partial journal reports, temporary packing failures and lost results |
 | [Placement](Placement.tla) | Worker capacity, exclusive GPUs and reservations |
 | [Affinity](Affinity.tla) | Bounded preference for the previous build worker |
@@ -102,6 +105,13 @@ The server can assign replacement B while worker Oak is offline. Original job A 
 
 | What can go wrong | Model fault | Rust test in [the process suite](../../tests/cluster.rs) |
 |---|---|---|
+| The server removes a worker with a recent report | Rejoin `online` | `a_job_is_lost_if_its_worker_is_gone_for_good` |
+| An earlier grant starts a canceled job | Batch `early` | `a_mixed_reply_cancels_preparation_before_launch_in_either_order` |
+| A successor reports a false dependency failure | Producers `traverse` | `a_successor_uses_the_recorded_producer_and_waits_for_the_surviving_job` |
+| A copied job loses the project identity | Producers `project` | `an_indirect_copy_allows_replacement_only_in_the_original_project` |
+| A worker silently drops unreadable results | Delivery `empty` | `files_travel_with_a_job_and_back` |
+| Cleanup races the last upload | Delivery `early`, `redeliver` | `cleanup_skips_unfinished_delivery_and_a_lost_ack_never_recreates_cleaned_results` |
+| A submission retry restores cleaned inputs | Delivery `retry` | `retry_advice_is_only_for_a_lost_reply_and_names_the_original_server` |
 | A worker starts a replaced job after receiving cancellation | Rejoin `launch` | `replacing_a_lost_job_stops_the_original_when_its_worker_rejoins` |
 | The successor has only a queue entry when the operator replaces a lost job | Rejoin `stale` | `a_replacement_cancels_an_assignment_missing_from_a_recovered_queue` |
 | The worker delivers files to a successor and returns to the original server | Recovery `origin` | `the_original_server_knows_when_another_server_received_the_results` |

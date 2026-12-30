@@ -7,7 +7,7 @@ This checkout builds the `podly` Rust CLI. Use `cargo run --locked -- commands -
 - The cluster lives in `src/cluster`. Read the [job guide](docs/jobs.md), [operator guide](docs/cluster-operations.md) and [cluster design](docs/cluster-design.md). To try a server and a worker, set `PODLY_STATE_DIR` to a temporary folder.
 - The previous cluster, which used a shared folder, is on the branch `archive/nfs-mailbox`.
 - Agents need a sandbox started with `podly run --cluster` on the server machine. The default job request is 1 CPU, 4 GB RAM, 1 GB of scratch space and no GPU. Set `--cpus` and `--ram-gb` for larger builds. Jobs run offline. Request an image with the tools and dependencies the job needs.
-- Plan periodic cleanup. Host cleanup covers every project. Sandbox cleanup covers the project bound to the socket. Preview old results with `podly cluster cleanup --older-than 7d --dry-run`. Collect required files before removing results. Cleanup keeps logs and shared output unless explicitly requested.
+- Plan periodic cleanup. Host cleanup covers every project. Sandbox cleanup covers the project bound to the socket. Preview old results with `podly cluster cleanup --older-than 7d --dry-run`. Collect required files before removing results. Cleanup keeps logs and shared output unless explicitly requested. If cleanup skips an upload in progress, retry cleanup after delivery.
 - Keep JSON, job IDs and raw logs free of added styling. Human output helpers live in `src/output.rs`.
 
 Run the CI checks from the repository root.

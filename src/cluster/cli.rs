@@ -325,6 +325,7 @@ pub struct Submission {
     #[arg(long, value_name = "NAME")]
     incremental: Option<String>,
     /// Published project name or registered sha256:ID. Omit --image for the pinned cluster default.
+    /// Build a named image inside the project sandbox with podly cluster build --image NAME DIR.
     #[arg(long)]
     image: Option<String>,
     /// Name in status and the dashboard
@@ -355,7 +356,8 @@ pub struct Submission {
     #[arg(long, short = 'q', conflicts_with_all=["json","dry_run"])]
     quiet: bool,
     /// Wait for success. ID/bin/app copies output/bin/app to input/app.
-    /// ID/bin/app:runner changes the destination to input/runner. Repeat for more inputs.
+    /// ID/bin/app:runner changes the destination to input/runner. A colon separates
+    /// the path and name. Each selection must contain all link targets. Repeat for more inputs.
     #[arg(long, value_name = "ID[/PATH[:NAME]]")]
     after: Vec<super::after::After>,
     #[command(flatten)]

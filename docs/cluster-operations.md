@@ -160,9 +160,15 @@ podly cluster config set shared-output-gb 200
 
 Keep the shared filesystem mounted at a stable path while Podman creates containers. The worker checks the shared volume before taking jobs. A missing or stalled volume prevents new work. The worker continues to supervise running jobs.
 
+## Retire a worker
+
+For maintenance, stop the worker and keep the registration. For retirement, run `podly worker stop --drain --wait` on the worker. To cancel the jobs, use `podly worker stop --wait`. After the worker stops, wait for `podly cluster workers` to show the worker offline. On the server, run `podly cluster remove NAME` to revoke the registration and free the name. The server refuses removal for ten seconds after the last worker report.
+
+Use removal after permanent machine loss or a reinstall. A disconnected worker can still run jobs and write to the shared volume. The server marks unfinished assignments lost. Removal leaves shared files in place. Check the original machine before resubmitting work. If the original machine returns, rejoin the worker with the original state directory to report surviving jobs and results.
+
 ## Failure and recovery
 
-Never copy, restore or share a server or worker state directory, including through a VM snapshot. An old copy can allow a second start. Back up collected results separately.
+Podly restricts the cluster directory to the owner on creation and restart. Never copy, restore or share a server or worker state directory, including through a VM snapshot. An old copy can allow a second start. Back up collected results separately.
 
 **Rejoin an existing worker only to a trusted successor.** The worker sends earlier credentials, job commands and environment values to the new server during recovery. For an unrelated cluster, use a fresh local `PODLY_STATE_DIR` on each machine.
 

@@ -31,15 +31,15 @@ An incremental build prefers the worker that completed the previous build with t
 
 The client captures the submitted files. A long shell script travels as a file. The server limits the size of each batch of assignments and job updates. A manifest lists paths, file metadata and content hashes. The server and workers request missing content and check the bytes before use. The server accepts a submission only after the server has the inputs. Dependencies reference the producer's stored results.
 
-Each job gets new `input/` and `output/` directories. A named workspace can reuse generated files under `worktree/`. Only the last successful build for the project, worktree path and name qualifies. The worker checks the previous job ID, server, boot, image, external inputs and saved sources. A failed check, including a source permission change, gives the build a clean tree. Podly updates submitted sources. The build tool decides which generated files need rebuilding.
+Each job gets new `input/` and `output/` directories. A named workspace can reuse generated files under `worktree/`. Only the last successful build for the project, worktree path and name qualifies. The worker checks the previous job ID, server, boot, image, external inputs and saved sources. A failed check gives the build a clean tree. For example, a prior job that changed permissions on a saved source file can invalidate the workspace. Changing the executable bit in the submitted sources is a normal edit. The worker updates the file and keeps the generated files. The build tool decides which generated files need rebuilding.
 
-The worker streams logs and sends ordinary results after the job ends. Each stream retains up to 64 MiB across the beginning and end. The client reports truncation separately. Ordinary results have no fixed size cap. The worker deletes the local job directory after the server confirms delivery.
+The worker streams logs and sends ordinary results after the job ends. Each stream retains up to 64 MiB across the beginning and end. The client reports truncation separately. Ordinary results have no fixed size cap. The worker restores access to the job directory before checking outputs. A read error delays delivery. The worker sends the final log bytes before the result manifest. Cleanup skips jobs awaiting delivery. The worker deletes the local job directory after the server confirms delivery. If the worker misses the confirmation, the server acknowledges the previous delivery even after cleanup.
 
 The low-space threshold on each machine is the smaller of 5% of disk capacity and 20 GB. Below the threshold the server pauses uploads. A worker reclaims idle workspaces, oldest first, and refuses new jobs while space remains low. Explicit cleanup removes selected files and preserves job records.
 
 ## Failure and recovery
 
-**A job can start at most once.** The server commits one assignment before sending permission to the worker. The worker commits a journal entry before launching the container. Only the original worker process receives permission to launch. A restarted worker can supervise a surviving job. A restart cannot recreate launch permission.
+**A job can start at most once.** The server commits one assignment before sending permission to the worker. The worker applies all cancellations in a server reply before processing new assignments. The worker commits a journal entry before launching the container. Only the original worker process receives permission to launch. A restarted worker can supervise a surviving job. A restart cannot recreate launch permission.
 
 The worker records a new generation on disk at startup and numbers reports within each generation. The server ignores reports older than the latest accepted report. A late report cannot undo a drain. The stop command saves the stop request on the worker’s disk. The server confirms that the worker has no outstanding assignments. The worker records a completed stop only after the server confirms the last delivery. Automatic service starts respect a completed stop.
 
@@ -51,11 +51,13 @@ The job helper enforces explicit time limits locally while the worker waits for 
 
 ### Lost submission reply
 
-The client includes the original server identity in the retry option. The original server recognizes a repeated submission. A replacement server rejects the retry. The client never resubmits a job automatically.
+The client includes the original server identity in the retry option. The original server checks the job ID and settings before asking for input files. Repeating a confirmed submission leaves cleaned files deleted. A replacement server rejects the retry. The client never resubmits a job automatically.
 
 ### Lost server disk
 
-A replacement server learns job records from workers. A copied assignment alone reserves no capacity. An open journal entry reserves resources and the named incremental workspace until the worker reports an outcome. The worker proves ownership with a credential. A different machine that reuses the worker name cannot claim the original job.
+A replacement server learns job records from workers. Copies of completed jobs keep the project and the producer IDs recorded at assignment. Copies omit the command and environment. A replacement server can check the project for resubmission even when the original worker is missing. The server waits for a running producer without reevaluating the dependencies that allowed the producer to start.
+
+A copied assignment alone reserves no capacity. An open journal entry reserves resources and the named incremental workspace until the worker reports an outcome. The worker proves ownership with a credential. A different machine that reuses the worker name cannot claim the original job.
 
 The replacement server waits for the full job description before offering the worker’s remaining capacity. The replacement server cannot assign jobs accepted by the old server. A lost job might still run on a missing worker.
 

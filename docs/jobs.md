@@ -4,7 +4,9 @@ A **job** runs one command in a private, offline container. The **server** holds
 
 An operator can submit jobs from the server. An agent can use the project's jobs inside a sandbox that the operator started with `podly run --cluster`. The examples use Bash, a Git worktree, the default Podly image and a worker with at least two CPUs and 6 GB of RAM. Use a new directory for the examples.
 
-The host project directory determines which jobs the sandbox can see. Sending a different worktree leaves the project unchanged. Run `podly info --json` to check `cluster_access` and `podly cluster workers` to check capacity. Stopping a sandbox leaves jobs, results and published images on the server.
+On the host, Podly searches the current directory and its parents for `.podly`, stopping at the Git root. The nearest directory containing `.podly` identifies the project. If Podly finds no `.podly`, the current directory identifies the project. In that case, changing to a subdirectory changes the project. A sandbox keeps the project selected at launch. The `--worktree` option selects source files and leaves the project unchanged.
+
+Run `podly info --json` to check `cluster_access` and `podly cluster workers` to check capacity. Stopping a sandbox leaves jobs, results and published images on the server.
 
 ## Submit and collect
 
@@ -15,7 +17,7 @@ podly cluster collect "$job_id" first-result
 cat first-result/message
 ```
 
-The client prints a job ID on standard output. The job starts in `/job`. The worker streams stdout and stderr and returns `output/` after the job ends, including after failure. The `collect` command waits for the files and creates a new directory on the client machine. To submit and download in one command, use `submit --collect DIR`. Use `collect ID DIR --only bin/app` to copy `output/bin/app` to `DIR/bin/app`. The client preserves symbolic links. With `--only`, include each link target separately if you need the target. Both download forms accept `--timeout` and `--json`. The client refuses to overwrite a directory and exits 1 for an unsuccessful job.
+The client prints a job ID on standard output. The job starts in `/job`. The worker streams stdout and stderr and returns `output/` after the job ends, including after failure. The `collect` command waits for the files and creates a new directory on the client machine. To submit and download in one command, use `submit --collect DIR`. Use `collect ID DIR --only bin/app` to copy `output/bin/app` to `DIR/bin/app`. The client preserves relative symbolic links. With `--only`, select each link target separately to download the target. The worker skips absolute links and links that can leave `output/`. A target may start with `../` if the target stays inside `output/`. The worker skips targets such as `dir/../file` because `dir` could be another link. Check `results.problem` in `cluster status ID --json` for skipped files. Both download forms accept `--timeout` and `--json`. The client refuses to overwrite a directory and exits 1 for an unsuccessful job.
 
 **The default request is 1 CPU, 4 GB RAM, 1 GB scratch space and no GPU.** A job has no default time limit. CPU limits can slow a parallel build. The kernel can terminate a job that exceeds the memory limit. Workers marked **accounting only** reserve capacity without enforcing CPU and RAM limits.
 
@@ -56,7 +58,9 @@ b=$(podly cluster submit --after "$build_id/app" --cmd './input/app | grep ready
 podly cluster wait "$a" "$b" --timeout 60s
 ```
 
-Each `--after` requires success. A bare ID transfers no files. A path selects a file or directory relative to `output/`. For example, `--after ID/bin/app` copies `output/bin/app` to `input/app`. The suffix in `--after ID/bin/app:runner` changes the destination to `input/runner`. Repeat the option for several inputs. Podly rejects duplicate names. A failed upstream job blocks downstream jobs. A missing requested file fails a waiting consumer. Use `--require-output app` to fail the producer if `output/app` is missing. The option takes a path relative to `output/`.
+Each `--after` requires success. A bare ID transfers no files. A path selects a file or directory relative to `output/`. For example, `--after ID/bin/app` copies `output/bin/app` to `input/app`. The suffix in `--after ID/bin/app:runner` changes the destination to `input/runner`. Repeat the option for several inputs. Podly rejects duplicate names. A colon separates the path and the new name, so `--after` cannot select a path containing a colon. Each selection must include the targets of the links in that selection. Select the containing directory to transfer a link and its target together. Selecting the link and target separately with two `--after` options fails.
+
+A failed or lost producer blocks downstream jobs. A missing requested file fails a waiting consumer. Use `--require-output app` to fail the producer unless `output/app` is a regular file. The options `--after ID/PATH`, `--only PATH` and `--require-output PATH` interpret `PATH` relative to `output/`. For example, `output/foo` selects `output/output/foo`.
 
 ## Reuse a build directory
 
@@ -126,6 +130,8 @@ After the server accepts a job, the client uses the following output streams.
 
 `wait --any` selects the earliest recorded finish time in Unix seconds. The lowest job ID breaks ties. `wait --any --json` always prints an array, even with one job. The selected job has `selected: true`. Ordinary `wait --json` prints one object for one ID and an array for several IDs. The worker can still be uploading results when `wait` returns. Use `collect` to wait for the files. A batch lookup error returns exit code 3 and preserves the other job statuses. When no other job can progress, a blocked dependency returns exit code 5. If a queued job or a required producer has no matching worker for 60 seconds, `wait` returns exit code 4 once no other job can progress. The server keeps the jobs in the queue.
 
+Give each ID only once to `wait`, `cancel` and `cleanup`. Podly rejects a duplicate before acting on any job in the batch. When a dependency blocks a job, `logs --follow` exits 5 and names the producer on stderr. Standard output contains only log bytes.
+
 ### Replace a job
 
 **Run `resubmit ID` in the original project and supply the complete new job.** Repeat the command, inputs, dependencies, image and resource options that the new job needs. Podly applies the same defaults as `submit`. For example, omitting `--worker` removes the worker restriction. Omitting `--image` selects the current cluster default. A queued replacement keeps the original queue position.
@@ -136,6 +142,6 @@ If a submission loses the reply, check the job ID with `podly cluster status JOB
 
 **On the server host, bulk cleanup covers every project.** A sandbox can clean up only the project associated with the sandbox. Preview the selection before adding `--yes` to an age-based cleanup.
 
-Plan periodic cleanup. The server keeps inputs, results and logs until a cleanup command removes the selected data. Ordinary cleanup protects unfinished consumers and keeps logs and shared output. The server retains the first and last parts of long logs, up to 64 MiB each for stdout and stderr. Add `--logs` or `--clean-shared-output` explicitly. Check for active readers before deleting shared output. Cleanup preserves job records and published images.
+Plan periodic cleanup. The server keeps inputs, results and logs until a cleanup command removes the selected data. Ordinary cleanup protects unfinished consumers and keeps logs and shared output. The server retains the first and last parts of long logs, up to 64 MiB each for stdout and stderr. Add `--logs` or `--clean-shared-output` explicitly. Check for active readers before deleting shared output. Cleanup preserves job records and published images. If a worker still has logs or results to deliver, cleanup skips the job, reports an error and continues with the other jobs. Retry cleanup after delivery.
 
 With `cleanup --json`, the server reports each job separately. The fields `server`, `shared` and `logs` describe each group of files. A value of `true` means cleanup removed the files or a dry run selected the files. A value of `false` means cleanup skipped the group. A value of `null` means the client could not confirm the result. Read `error` before retrying.
