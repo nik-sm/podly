@@ -121,6 +121,18 @@ impl Worker {
         news.extend(copies.jobs()?.into_iter().map(|job| (false, job.id)));
         fs::create_dir_all(folder.join("jobs"))?;
         let volume = Volume::load(&folder.join(format!("volume-{}.json", server.id())))?;
+        let mut sizes = super::volume::Sizes::default();
+        if let Some(volume) = &volume {
+            sizes.register(server.id(), volume.clone());
+        }
+        for job in own.iter().filter(|job| job.end.is_none()) {
+            if let Some(id) = &job.worker
+                && id != &server.id()
+                && let Some(previous) = Volume::load(&folder.join(format!("volume-{id}.json")))?
+            {
+                sizes.register(id.clone(), previous);
+            }
+        }
         let capacity = offer.capacity()?;
         let containers = Containers {
             enforced: capacity.enforced,
@@ -155,7 +167,7 @@ impl Worker {
             capacity,
             probe: Probe::default(),
             monitor: Default::default(),
-            sizes: Default::default(),
+            sizes,
             full: None,
             server,
             former,
@@ -267,9 +279,7 @@ impl Worker {
         self.helpers.retain_mut(is_running);
         self.stopping.retain(|_, child| is_running(child));
         let running = self.journal.store().open_jobs()?;
-        if let Some(volume) = &self.containers.volume {
-            self.sizes.check(volume, &running);
-        }
+        self.sizes.check(&running);
         for job in running {
             let checking = self.sizes.checking(&job.id);
             let observed = if checking {
@@ -282,9 +292,8 @@ impl Worker {
                 Ok(Some(mut gone)) => {
                     if gone.end.outcome == super::Outcome::Succeeded {
                         let spec: super::container::Spec = serde_json::from_str(&job.spec)?;
-                        if !checking && let (Some(volume), Some(gb)) = (&self.containers.volume, spec.shared_output_gb)
-                        {
-                            self.sizes.finish(volume, gone, gb);
+                        if !checking && let Some(gb) = spec.shared_output_gb {
+                            self.sizes.finish(&job, gone, gb);
                             continue;
                         }
                         let root = self.containers.job(&job.id).join("files/output");

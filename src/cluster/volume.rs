@@ -222,6 +222,8 @@ impl Probe {
 /// Size checks may wait for an NFS server. Never block worker supervision.
 #[derive(Default)]
 pub struct Sizes {
+    // A surviving container still has the mounts of its original membership.
+    volumes: std::collections::HashMap<String, Volume>,
     scan: Option<thread::JoinHandle<Vec<String>>>,
     finishing: std::collections::HashMap<String, (super::Gone, thread::JoinHandle<Result<bool>>)>,
     next: Option<Instant>,
@@ -229,12 +231,22 @@ pub struct Sizes {
 }
 
 impl Sizes {
+    pub fn register(&mut self, member: String, volume: Volume) {
+        self.volumes.insert(member, volume);
+    }
+
+    fn volume(&self, job: &super::Job) -> Option<Volume> {
+        self.volumes.get(job.worker.as_ref()?).cloned()
+    }
+
     /// A periodic observation cannot cover writes between that observation
     /// and exit. Start exactly one last scan after the container is gone.
-    pub fn finish(&mut self, volume: &Volume, gone: super::Gone, gb: u32) {
-        let volume = volume.clone();
+    pub fn finish(&mut self, job: &super::Job, gone: super::Gone, gb: u32) {
+        let volume = self.volume(job);
         let id = gone.job.clone();
-        let task = thread::spawn(move || volume.over_limit(&id, u64::from(gb) * 1_000_000_000));
+        let task = thread::spawn(move || {
+            volume.context("missing original volume settings")?.over_limit(&id, u64::from(gb) * 1_000_000_000)
+        });
         self.finishing.insert(gone.job.clone(), (gone, task));
     }
 
@@ -255,11 +267,15 @@ impl Sizes {
         Some(gone)
     }
 
-    pub fn check(&mut self, volume: &Volume, running: &[super::Job]) {
+    pub fn check(&mut self, running: &[super::Job]) {
         if self.scan.as_ref().is_some_and(|t| t.is_finished()) {
             self.exceeded = self.scan.take().and_then(|t| t.join().ok()).unwrap_or_default();
         }
-        if running.is_empty() || self.scan.is_some() || self.next.is_some_and(|t| Instant::now() < t) {
+        if self.volumes.is_empty()
+            || running.is_empty()
+            || self.scan.is_some()
+            || self.next.is_some_and(|t| Instant::now() < t)
+        {
             return;
         }
         self.next = Some(Instant::now() + Duration::from_secs(1));
@@ -270,13 +286,15 @@ impl Sizes {
                     return None;
                 }
                 let spec = serde_json::from_str::<super::container::Spec>(&job.spec).ok()?;
-                Some((job.id.clone(), u64::from(spec.shared_output_gb?) * 1_000_000_000))
+                Some((self.volume(job)?, job.id.clone(), u64::from(spec.shared_output_gb?) * 1_000_000_000))
             })
             .collect();
-        let volume = volume.clone();
+        if limits.is_empty() {
+            return;
+        }
         self.scan = Some(thread::spawn(move || {
             let mut exceeded = Vec::new();
-            for (job, limit) in limits {
+            for (volume, job, limit) in limits {
                 match volume.over_limit(&job, limit) {
                     Ok(true) => exceeded.push(job),
                     Ok(false) => {}

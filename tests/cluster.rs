@@ -2389,3 +2389,25 @@ fn preview_and_submission_reject_a_replacement_from_another_project() {
         assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("same project"), "{out:?}");
     }
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_surviving_job_uses_its_original_shared_volume_for_the_final_check() {
+    let mut lab = Lab::new();
+    lab.shared();
+    lab.run("s1", &["cluster", "config", "set", "shared-output-gb", "1"]);
+    lab.work("oak", 1, "");
+    let script = "echo old >>/witness/starts; while [ ! -e /witness/release ]; do sleep .1; done; truncate -s 1100000000 /shared-output/large";
+    lab.run("s1", &["cluster", "submit", "--force", "--id", &lab.id("old"), "--cmd", script]);
+    lab.started("old");
+    lab.kill("oak");
+    lab.kill("s1");
+    lab.serve("s2", "");
+    lab.join("s2", "oak");
+    lab.work("oak", 1, "");
+    fs::write(lab.path("witness/release"), "").unwrap();
+    wait("the surviving job ends", || {
+        lab.status("s2", "old").filter(|s| s.state == "failed" || s.state == "succeeded")
+    });
+    assert_eq!(lab.status("s2", "old").unwrap().reason, "shared output exceeded its limit");
+}
