@@ -141,8 +141,12 @@ exec {podman} \"$@\"
     }
 
     fn join(&self, server: &str, worker: &str) {
+        self.join_as(server, worker, worker);
+    }
+
+    fn join_as(&self, server: &str, worker: &str, name: &str) {
         let invitation = self.run(server, &["cluster", "invite"]);
-        let mut join = self.command(worker, &["cluster", "join", "--no-start", "--name", worker]);
+        let mut join = self.command(worker, &["cluster", "join", "--no-start", "--name", name]);
         let mut join = join.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         writeln!(join.stdin.take().unwrap(), "{invitation}").unwrap();
         assert!(join.wait().unwrap().success());
@@ -2130,4 +2134,44 @@ fn wait_any_selects_the_earliest_end_and_never_treats_file_names_as_cancellation
             assert_eq!(row["selected"], row["id"] == a);
         }
     }
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_surviving_build_keeps_its_workspace_and_identity_after_a_server_change_and_rename() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 2, "");
+    let repo = lab.path("repo");
+    assert!(Command::new("git").args(["init", "-q"]).arg(&repo).status().unwrap().success());
+    fs::write(repo.join("file"), "source").unwrap();
+    let args = ["cluster", "submit", "--force", "--worktree", repo.to_str().unwrap(), "--incremental", "game"];
+    let first = lab.id("first");
+    lab.run("s1", &[&args[..],&["--id",&first,"--time-limit","25s","--cmd",
+        "echo first >>/witness/starts; while ! test -f /witness/release; do sleep 0.1; done; echo ok >output/game"]].concat());
+    lab.started("first");
+    lab.kill("oak");
+    lab.kill("s1");
+    lab.serve("s2", "");
+    lab.join("s2", "oak");
+    lab.work("oak", 2, "");
+    wait("the new server sees the survivor", || lab.status("s2", "first").filter(|j| j.state == "running"));
+    lab.kill("oak");
+    lab.run("s2", &["cluster", "remove", "oak"]);
+    lab.join_as("s2", "elm", "oak");
+    lab.work("elm", 2, "");
+    assert_eq!(lab.status("s2", "first").unwrap().state, "lost");
+    lab.join_as("s2", "oak", "pine");
+    lab.work("oak", 2, "");
+    wait("the server recognizes the worker", || lab.status("s2", "first").filter(|j| j.state == "running"));
+    let second = lab.run("s2", &[&args[..], &["--cmd", "test -f /witness/release"]].concat());
+    lab.run("s2", &["cluster", "submit", "--wait", "--timeout", "8s", "--cmd", "true"]);
+    let status = lab.run("s2", &["cluster", "status", &second]);
+    assert!(status.contains("waiting") && status.contains(&first), "{status}");
+    fs::write(lab.path("witness/release"), "").unwrap();
+    lab.run("s2", &["cluster", "wait", &first, &second, "--timeout", "12s"]);
+    assert!(lab.collect("s2", "first", "got").status.success());
+    assert_eq!(fs::read(lab.path("got/game")).unwrap(), b"ok\n");
+    assert_eq!(lab.seen("starts", "first"), 1);
 }
