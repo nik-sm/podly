@@ -48,6 +48,7 @@ pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS server (key BLOB NOT NULL, forgot TEXT) STRICT;
 CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, role TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS former_ids (id TEXT PRIMARY KEY, current_id TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS invalidated (job TEXT PRIMARY KEY) STRICT;
 CREATE TABLE IF NOT EXISTS survivors (job TEXT PRIMARY KEY) STRICT;
 CREATE TABLE IF NOT EXISTS recovering (job TEXT PRIMARY KEY, member TEXT NOT NULL, workspace TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS results (
@@ -405,15 +406,36 @@ impl Server {
         Ok(())
     }
 
-    /// A machine that leaves for good. Its open jobs are lost.
+    /// A worker may rejoin with the same credential. Invalidate only its
+    /// existing assignments. Their outcomes and delivered files stay intact.
     pub fn remove(&mut self, name: &str) -> Result<()> {
-        let known = self
+        self.store.together(|store| {
+            let id: String = store
+                .0
+                .query_row(
+                    "DELETE FROM members WHERE name=? AND role=? RETURNING id",
+                    [name, &to_text(Role::Machine)?],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .with_context(|| format!("there is no machine called {name}"))?;
+            store.0.execute(
+                "INSERT OR IGNORE INTO invalidated
+                 SELECT id FROM jobs WHERE worker=?1 OR worker IN (SELECT id FROM former_ids WHERE current_id=?1)
+                 UNION ALL SELECT job FROM recovering WHERE member=?1",
+                [id],
+            )?;
+            store.0.execute("DELETE FROM workspaces WHERE job IN (SELECT job FROM invalidated)", [])?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn invalidated(&self, job: &str) -> Result<bool> {
+        Ok(self
             .store
             .0
-            .execute("DELETE FROM members WHERE name = ? AND role = ?", [name, &to_text(Role::Machine)?])?
-            == 1;
-        ensure!(known, "there is no machine called {name}");
-        Ok(())
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM invalidated WHERE job=?)")?
+            .query_row([job], |row| row.get(0))?)
     }
 
     /// Remember that a member had this ID at an earlier server.

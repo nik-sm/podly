@@ -771,6 +771,7 @@ impl Service {
             for dep in settings.after.iter().filter(|d| d.target().is_some()) {
                 let upstream = owner.latest(&dep.job)?;
                 if upstream.end.is_some_and(|e| e.outcome == super::Outcome::Succeeded)
+                    && !owner.invalidated(&upstream.id)?
                     && let Some(result) = owner.results(&upstream.id)?
                 {
                     ensure!(

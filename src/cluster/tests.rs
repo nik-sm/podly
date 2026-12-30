@@ -865,6 +865,7 @@ fn an_open_workspace_is_reserved_before_the_complete_job_description_arrives() -
     let next = s.latest("new")?;
     assert!(!s.assign_build(&next, "another", vec![], "build", &mut Default::default())?);
     s.remove("oak")?;
+    assert!(s.invalidated(ID)?);
     assert!(s.assign_build(&next, "another", vec![], "build", &mut Default::default())?);
     Ok(())
 }
@@ -910,5 +911,63 @@ fn recovery_keeps_the_project_and_the_producers_used_at_assignment() -> Result<(
     successor.learn(&[reduced], &[])?;
     assert!(successor.replaceable("b", &Default::default()).is_err());
     successor.replaceable("b", &project)?;
+    Ok(())
+}
+
+#[test]
+fn removal_blocks_existing_grants_as_producers_but_never_rewrites_their_inputs() -> Result<()> {
+    use after::Pending::Removed;
+    use container::Spec;
+    let temp = tempfile::tempdir()?;
+    let db = temp.path().join("server");
+    let (mut s, key) = Server::open(&db)?;
+    let oak = s.add("current", "oak", Role::Machine)?;
+    s.was(&oak, "former")?;
+    s.add("other", "elm", Role::Machine)?;
+    let project = Spec { project: "example".into(), ..Default::default() };
+    let list = files::Content { hash: "hash".into(), size: 42 };
+    let finish = |s: &mut Server, id: &str| -> Result<()> {
+        let mut job = s.latest(id)?;
+        job.end = Some(End { outcome: Outcome::Succeeded, reason: String::new() });
+        s.store.put(&job)?;
+        s.deliver(&Results { job: id.into(), list: Some(list.clone()), files: 1, bytes: 42, problem: String::new() })
+    };
+    for (id, worker) in [("old", "former"), ("current", "current"), ("healthy", "other"), ("late", "current")] {
+        s.submit(&key.id, id, &serde_json::to_string(&project)?)?;
+        assert!(s.grant(id, worker)?);
+        if id != "late" {
+            finish(&mut s, id)?;
+            assert!(s.pending(&[id.parse()?], None)?.is_none());
+            assert!(s.replaceable(id, &project).is_err());
+        }
+    }
+    let spec = Spec { after: vec!["current/file".parse()?], ..project.clone() };
+    s.submit(&key.id, "held", &serde_json::to_string(&spec)?)?;
+    assert!(s.grant("held", "other")?);
+    s.remove("oak")?;
+    drop(s);
+    let (mut s, _) = Server::open(&db)?;
+    s.add("different", "oak", Role::Machine)?;
+    let check = |s: &Server| -> Result<()> {
+        for id in ["old", "current", "late"] {
+            for dep in [id.to_owned(), format!("{id}/file")] {
+                assert_eq!(s.pending(&[dep.parse()?], None)?, Some(Removed(id.into())));
+            }
+        }
+        assert!(s.pending(&["healthy".parse()?], None)?.is_none());
+        assert!(s.replaceable("healthy", &project).is_err());
+        Ok(())
+    };
+    check(&s)?;
+    s.add("current", "pine", Role::Machine)?;
+    assert!(s.replaceable("late", &project).is_err());
+    finish(&mut s, "late")?;
+    check(&s)?;
+    s.replace(&key.id, "new", "current", &project)?;
+    s.grant("new", "current")?;
+    finish(&mut s, "new")?;
+    assert!(s.pending(&spec.after, None)?.is_none());
+    assert_eq!(s.sources("held")?, [("current".into(), list)]);
+    assert!(s.check_cleanup("current").is_err());
     Ok(())
 }

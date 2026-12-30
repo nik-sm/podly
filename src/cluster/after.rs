@@ -176,18 +176,22 @@ impl Server {
                 }
                 continue;
             }
+            if self.invalidated(&job.id)? {
+                blocked = Some(Pending::Removed(job.id));
+                continue;
+            }
             match job.end.as_ref().map(|end| end.outcome) {
                 Some(Outcome::Succeeded) => {
                     if need.target().is_some() {
                         match self.results(&job.id)? {
-                            Some(result) if result.list.is_none() => blocked = Some(job.id),
+                            Some(result) if result.list.is_none() => blocked = Some(Pending::Blocked(job.id)),
                             Some(_) => {}
                             None => waiting = Some(job.id),
                         }
                     }
                 }
-                Some(_) => blocked = Some(job.id),
-                None if self.lost(&job)? => blocked = Some(job.id),
+                Some(_) => blocked = Some(Pending::Blocked(job.id)),
+                None if self.lost(&job)? => blocked = Some(Pending::Blocked(job.id)),
                 None if seen.insert(job.id.clone()) => {
                     waiting = Some(job.id);
                     // A granted job already received its producers. A successor
@@ -199,7 +203,7 @@ impl Server {
                 None => {}
             }
         }
-        Ok(blocked.map(Pending::Blocked).or_else(|| waiting.map(Pending::Waiting)))
+        Ok(blocked.or_else(|| waiting.map(Pending::Waiting)))
     }
 
     /// Queued jobs follow replacements. A grant fixes the producer even
@@ -249,11 +253,11 @@ impl Server {
         let old = self.latest(replaces)?;
         ensure!(old.id == replaces, "{replaces} was already replaced by {}", old.id);
         let queued = self.waits(&old);
-        let lost = self.lost(&old)?;
-        ensure!(
-            queued || lost || old.end.as_ref().is_some_and(|e| e.outcome != Outcome::Succeeded),
-            "cannot replace a running or successful job"
-        );
+        let eligible = match &old.end {
+            Some(end) => end.outcome != Outcome::Succeeded || self.invalidated(replaces)?,
+            None => queued || self.lost(&old)?,
+        };
+        ensure!(eligible, "cannot replace a running or successful job");
         ensure!(!old.project.is_empty() || !old.spec.is_empty(), "the original project is unknown for {replaces}");
         ensure!(spec.project == old.project, "run resubmit from the same project as job {replaces}");
         self.pending(&spec.after, Some(replaces))?;

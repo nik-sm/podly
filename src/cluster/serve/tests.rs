@@ -231,7 +231,7 @@ fn a_page_of_large_grants_leaves_room_for_changes_and_the_next_page_progresses()
 
 #[test]
 fn prefer_the_recent_worker_only_while_eligible_and_within_grace() -> Result<()> {
-    for scenario in ["elapsed", "offline", "ineligible", "failed", "image", "available"] {
+    for scenario in ["elapsed", "offline", "ineligible", "failed", "image", "available", "removed", "rejoined"] {
         let dir = tempfile::tempdir()?;
         let service = service(dir.path());
         let oak = member(&service, "oak", Role::Machine);
@@ -266,6 +266,15 @@ fn prefer_the_recent_worker_only_while_eligible_and_within_grace() -> Result<()>
             reason: String::new(),
         });
         service.server.lock().learn(&[first], std::slice::from_ref(&oak.id))?;
+        if matches!(scenario, "removed" | "rejoined") {
+            service.server.lock().remove("oak")?;
+            assert_eq!(member(&service, "oak", Role::Machine), oak);
+            if scenario == "rejoined" {
+                assert_eq!(ids(&work(&service, &oak, sync(1)).0), ["second"]);
+                assert!(service.server.lock().reuse("second")?.is_none());
+                continue;
+            }
+        }
         if scenario == "offline" {
             service.workers.lock().get_mut("oak").unwrap().last -= ONLINE;
         }
