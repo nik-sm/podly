@@ -112,10 +112,12 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
                     volume: None,
                     podly: std::env::current_exe()?,
                 };
-                check.check(devices.iter().copied())?;
+                check.check(devices.iter().copied()).context(
+                    "The saved settings failed the worker check. A running worker may use different settings",
+                )?;
                 let limits = if enforced { "with" } else { "without" };
                 Ok(format!(
-                    "offline test passed {limits} CPU and RAM limits, {} checked, runtime {}",
+                    "offline test passed {limits} CPU and RAM limits, {} checked, saved runtime {}",
                     counted(devices.len(), "GPU"),
                     offer.runtime().unwrap_or("default")
                 ))

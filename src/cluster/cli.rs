@@ -559,9 +559,8 @@ pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
         ClusterCommand::Join { name, shared_data, no_start, offer, save, install_services } => {
             let dir = folder(state, "worker")?;
             if (install_services || no_start) && !save && offer != Default::default() {
-                bail!(
-                    "these worker options cannot apply to a foreground run. Repeat podly cluster join with --save to remember them"
-                );
+                let mode = if install_services { "--install-services" } else { "--no-start" };
+                bail!("{mode} requires --save when you specify worker settings. Repeat podly cluster join with --save");
             }
             join(&dir, &client, &name.unwrap_or_else(|| env.hostname()), shared_data.as_deref())?;
             if !no_start && !install_services {
@@ -622,9 +621,12 @@ fn run_worker(state: &Path, offer: super::resources::Offer, save: bool, explicit
     let _running = super::work::running(&dir, explicit)?;
     let offer = offer.resolve(&dir)?;
     let mut worker = super::work::Worker::open(&dir, program, &offer)?;
-    worker.check()?;
+    let checked = worker.check();
     if save {
+        checked.context("Podly did not save the worker settings. Repeat the worker options with --save after correcting the problem")?;
         offer.save(&dir)?;
+    } else {
+        checked?;
     }
     worker.run(&dir, &crate::cli::install_stop_flag())
 }

@@ -331,7 +331,7 @@ impl Containers {
         let diagnostics = err.strip_suffix("error output\n");
         ensure!(
             end == End::failed("exit code 7") && out == expected && diagnostics.is_some(),
-            "Podman does not isolate jobs as expected on this machine, so this worker takes none.\n{}\n{out}{err}",
+            "Podman failed the container check ({})\n{out}{err}",
             end.reason
         );
         if let Some(message) = diagnostics.filter(|s| !s.is_empty()) {

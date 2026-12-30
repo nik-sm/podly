@@ -600,7 +600,7 @@ fn a_worker_takes_no_jobs_if_podman_does_not_isolate_them() {
         options.push("--security-opt=no-new-privileges");
     }
     for option in options {
-        assert!(refused(option, &image).contains("does not isolate jobs as expected"), "{option}");
+        assert!(refused(option, &image).contains("failed the container check"), "{option}");
     }
     assert!(refused("", "localhost/podly-no-such-image").contains("podly-no-such-image"));
 }
@@ -633,11 +633,23 @@ esac
         assert!(!out.status.success() && text.contains("could not launch run"), "{text}");
         text
     };
-    assert!(failed(&["worker", "start", "--runtime", "crun", "--save"]).contains("--runtime=crun"));
+    let error = failed(&["worker", "start", "--runtime", "crun", "--save"]);
+    assert!(error.contains("--runtime=crun") && error.contains("did not save"), "{error}");
     assert!(!failed(&["worker", "start", "--runtime", "default"]).contains("--runtime="));
-    assert!(failed(&["worker", "doctor", "--json"]).contains("--runtime=runc"));
+    let doctor = failed(&["worker", "doctor", "--json"]);
+    assert!(doctor.contains("--runtime=runc") && doctor.contains("saved settings") && !doctor.contains("takes none"));
     assert!(failed(&["worker", "start"]).contains("--runtime=runc"));
     assert_eq!(lab.run("s1", &["cluster", "workers", "--json"]), "[]");
+}
+
+#[test]
+fn join_explains_why_worker_options_need_save_before_registration() {
+    let lab = Lab::new();
+    for mode in ["--no-start", "--install-services"] {
+        let out = lab.ask("oak", &["cluster", "join", mode, "--runtime", "runc"]);
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && message.contains(mode) && message.contains("--save"), "{message}");
+    }
 }
 
 #[test]

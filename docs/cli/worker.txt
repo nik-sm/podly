@@ -4,8 +4,7 @@ server. The worker starts in the foreground unless you use --no-start or
 
   podly worker start                   Start the service or a foreground worker
   podly worker start --cpus 2 --save   Offer two CPUs and save the settings
-  podly worker start --runtime runc --save
-                                       Use runc for jobs and worker checks
+  podly worker start --runtime runc    Use runc for one foreground run
   podly worker doctor --json           Check saved settings and connectivity
   podly worker stop --drain --wait     Finish assigned jobs and stop
   podly worker stop                    Cancel assigned jobs and stop

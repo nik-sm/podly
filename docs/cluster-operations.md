@@ -83,7 +83,9 @@ Install the selected runtime on the worker. On a registered, stopped worker, sav
 podly worker start --runtime runc --save
 ```
 
-Omit `--save` to try a runtime for one foreground run. Run `podly worker doctor` in another terminal to test the **saved** runtime and GPUs. To restore Podman’s choice and keep the other saved settings, stop the worker and run the next command.
+Omit `--save` to try a runtime for one foreground run. The foreground worker saves settings only after the startup checks pass. With `--no-start` or `--install-services`, Podly saves settings before the first container check.
+
+Run `podly worker doctor` in another terminal to test the **saved** runtime and GPUs. A running worker can use different settings. To restore Podman’s choice and keep the other saved settings, stop the worker and run the next command.
 
 ```sh
 podly worker start --runtime default --save
