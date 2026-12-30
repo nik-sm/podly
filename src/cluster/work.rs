@@ -496,6 +496,7 @@ impl Worker {
     }
 
     fn refuse(&mut self, job: &Job, why: &str) -> Result<()> {
+        self.canceled.remove(&job.id);
         if self.journal.refuse(job, why)? {
             self.news.push_back((true, job.id.clone()));
         }
