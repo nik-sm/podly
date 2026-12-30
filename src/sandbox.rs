@@ -227,7 +227,7 @@ pub struct SandboxLaunchArgs {
     /// Turn the network off
     #[arg(long, help_heading = "Sandbox Options")]
     pub offline: bool,
-    /// Use new or changed .podly/ settings without asking
+    /// Approve changes to .podly/, including removals, without asking
     #[arg(long, help_heading = "Sandbox Options")]
     pub trust: bool,
     #[command(flatten)]
@@ -254,7 +254,7 @@ pub struct AllowArgs {
     /// Keep it in the allowlist, also for later sandboxes
     #[arg(long)]
     pub save: bool,
-    /// Use new or changed .podly/ settings without asking
+    /// Approve changes to .podly/, including removals, without asking
     #[arg(long)]
     pub trust: bool,
 }

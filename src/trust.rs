@@ -102,36 +102,48 @@ fn write(dir: &Path, files: &Files) -> Result<()> {
     fs::rename(new, dir).with_context(|| format!("save approved settings in {}", dir.display()))
 }
 
-fn changes(old: &Files, new: &Files) -> Vec<String> {
+/// Removing the whole settings folder removes every previously approved file.
+fn compare(copy: &Path, loc: &WorkspaceLocation) -> Result<(Files, Vec<String>)> {
+    let new = match &loc.local_dir {
+        Some(dir) => {
+            ensure!(!dir.is_symlink(), "{} must be a real directory", dir.display());
+            read(dir)?
+        }
+        None => Files::new(),
+    };
+    let old = read(copy)?;
     let added = new.iter().filter_map(|(name, item)| match old.get(name) {
         None => Some(format!("{name} (new)")),
         Some(previous) if previous != item => Some(format!("{name} (changed)")),
         Some(_) => None,
     });
-    added.chain(old.keys().filter(|name| !new.contains_key(*name)).map(|name| format!("{name} (removed)"))).collect()
+    let removed = old.keys().filter(|name| !new.contains_key(*name)).map(|name| format!("{name} (removed)"));
+    let changes = added.chain(removed).collect();
+    Ok((new, changes))
 }
 
 /// Files in `.podly/` that differ from what was approved on this host.
 pub(crate) fn unapproved(paths: &AppPaths, loc: &WorkspaceLocation) -> Result<Vec<String>> {
-    let Some(dir) = &loc.local_dir else { return Ok(Vec::new()) };
-    Ok(changes(&read(&copy_of(paths, loc))?, &read(dir)?))
+    let (_, changes) = compare(&copy_of(paths, loc), loc)?;
+    Ok(changes)
 }
 
-/// Ask before using new or changed project settings. Afterwards settings are
+/// Ask before applying changes to project settings. Afterwards settings are
 /// read from the approved copy, whatever happens to the project meanwhile.
 pub fn check(paths: &AppPaths, env: &dyn HostEnv, loc: &mut WorkspaceLocation, trust: bool) -> Result<()> {
-    let Some(dir) = &loc.local_dir else { return Ok(()) };
-    ensure!(!dir.is_symlink(), "{} must be a real directory", dir.display());
     let copy = copy_of(paths, loc);
-    let files = read(dir)?;
-    let changes = changes(&read(&copy)?, &files);
+    let (files, changes) = compare(&copy, loc)?;
+    if loc.local_dir.is_none() && changes.is_empty() {
+        return Ok(());
+    }
     if !changes.is_empty() && !trust {
+        let dir = loc.ws.join(".podly");
         notice(format_args!(
-            "{} has project settings you have not approved on this host:\n  {}\nThey can change the image, network access and environment. A coding agent may have written them.",
+            "unapproved changes to {} on this host:\n  {}\nThese changes can affect the image, network access and environment. A coding agent may have made them.",
             dir.display(),
             changes.iter().map(plain).collect::<Vec<_>>().join("\n  ")
         ));
-        ensure!(env.confirm("Use these settings?"), "review {}, then repeat with --trust to use it", dir.display());
+        ensure!(env.confirm("Apply these changes?"), "review the changes, then repeat with --trust to apply them");
     }
     if !changes.is_empty() || !copy.try_exists()? {
         write(&copy, &files)?;

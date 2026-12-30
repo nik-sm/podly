@@ -20,7 +20,7 @@
 - **JSON.** `podly commands --json` describes every argument and option. The field `flags` is now `options`. A rejected submission with `--json` reports the error on both streams and exits with a nonzero code. `wait --any --json` always prints an array, even for one job.
 - **Removed interfaces.** Podly no longer supports the shared mailbox, `podly db`, `podly-db`, `--spec`, `.podly/cluster_config.toml` and `worker_config.toml`. Use submission flags and save worker settings with `--save`.
 - **Base image.** New tools include `make`, `patch`, `rsync`, `sqlite3`, `unzip`, `xz`, `zstd` and Python’s pip, venv and YAML. tmux from Debian backports fixes multiline pastes in Claude Code. Run `podly build` to update the image.
-- **Sandboxes.** `podly stop` finishes even if Podman reports an error after removing a container. Inside a sandbox, `podly info` directs you to the host for host settings.
+- **Sandboxes.** Removing a project's approved `.podly/` files now requires approval even when the whole folder disappears. `podly stop` finishes even if Podman reports an error after removing a container. Inside a sandbox, `podly info` directs you to the host for host settings.
 
 ## v0.3.0 - 2026-12-25
 

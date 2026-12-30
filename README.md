@@ -71,7 +71,7 @@ Use `podly ls` on the server to find a sandbox started with `podly run --cluster
 
 - **Project files.** Podly mounts the project folder writable. An agent can change source files, Git settings, editor settings and secrets. Host commands, including Git and editors, can run code an agent wrote. Review changes from an untrusted agent before using the project on the host.
 - **Network access.** An agent can send readable files to any allowed site. Provider-side web search runs outside the sandbox proxy.
-- **Sandbox images.** Host builds of the sandbox image have direct internet access, even with `--offline`. Review new or changed `.podly/` settings on the host. Podly uses the last approved settings until approval. Avoid linking host settings to project files.
+- **Sandbox images.** Host builds of the sandbox image have direct internet access, even with `--offline`. Review changes to `.podly/` on the host, including removed files. Podly applies changes only after approval. Avoid linking host settings to project files.
 - **Job images.** The agent builds job images inside the sandbox under the sandbox network policy. Cluster access grants a project socket and the additional container permissions needed for rootless Podman. The agent cannot use the host Podman socket through Podly.
 - **Shared state.** Sandboxes on one account share agent logins, transcripts and settings. Cluster workers are trusted. Joined machines can inspect every job and result. The optional shared volume exposes datasets and live output across projects.
 - **Additional permissions.** Host mounts, devices, capabilities and custom security options can weaken isolation.

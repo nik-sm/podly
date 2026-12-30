@@ -326,6 +326,7 @@ fn project_settings_need_approval_on_this_host() {
     let proj = ctx.dir("proj");
     let run = ["run", "--offline", "--", "true"];
     ctx.untrusted(&proj, &run).unwrap();
+    assert!(!ctx.paths.state_dir.join("approved").exists());
     ctx.untrusted(&proj, &["stop"]).unwrap();
     let before = ctx.runner.logs().len();
 
@@ -354,6 +355,70 @@ fn project_settings_need_approval_on_this_host() {
     std::os::unix::fs::symlink("/etc/passwd", proj.join(".podly/tools/link")).unwrap();
     assert!(ctx.untrusted(&proj, &["build"]).is_err());
     assert!(ctx.untrusted(&nested, &["build"]).is_err(), "approval leaked to a nested project");
+}
+
+#[test]
+fn removing_project_settings_requires_approval_before_reloading_the_proxy() {
+    let ctx = TestCtx::new();
+    let proj = ctx.project("project");
+    fs::create_dir(proj.join(".git")).unwrap();
+    let dir = proj.join(".podly");
+    let saved = proj.join("saved");
+    fs::write(dir.join("allowlist.txt"), "local.example\n").unwrap();
+    fs::write(ctx.paths.config_dir.join("allowlist.txt"), "global.example\n").unwrap();
+    let run = ["run", "--", "true"];
+    let approve = ["run", "--trust", "--", "true"];
+    ctx.untrusted(&proj, &approve).unwrap();
+    let session = ctx.paths.state_dir.join("sessions").join(WorkspaceLocation::locate(&proj).name);
+    let policy = || fs::read_to_string(session.join("squid/allowlist.txt")).unwrap();
+    let original = policy();
+    assert!(original.contains("local.example") && !original.contains("global.example"));
+
+    fs::rename(&dir, &saved).unwrap();
+    let before = ctx.runner.logs().len();
+    assert_error(ctx.untrusted(&proj, &run), "repeat with --trust");
+    assert_eq!(policy(), original);
+    assert!(!ctx.runner.logs()[before..].iter().any(|line| line.starts_with("podman rm ")));
+    fs::rename(&saved, &dir).unwrap();
+    ctx.untrusted(&proj, &run).unwrap();
+
+    fs::rename(&dir, &saved).unwrap();
+    ctx.untrusted(&proj, &approve).unwrap();
+    ctx.untrusted(&proj, &run).unwrap();
+    assert!(policy().contains("global.example") && !policy().contains("local.example"));
+    fs::rename(&saved, &dir).unwrap();
+    assert_error(ctx.untrusted(&proj, &run), "repeat with --trust");
+    ctx.untrusted(&proj, &approve).unwrap();
+    assert_eq!(policy(), original);
+}
+
+#[test]
+fn info_and_noninteractive_launch_report_a_removed_settings_folder() {
+    let ctx = TestCtx::new();
+    let proj = ctx.dir("project");
+    fs::create_dir(proj.join(".git")).unwrap();
+    let bin = bin_with_podman(&ctx);
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_podly"))
+            .current_dir(&proj)
+            .env_clear()
+            .env("HOME", ctx.tmp.path())
+            .env("PATH", &bin)
+            .envs(&ctx.env.env)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(run(&["init"]).status.success());
+    fs::rename(proj.join(".podly"), proj.join("saved")).unwrap();
+    let info = run(&["info", "--json"]);
+    assert!(info.status.success(), "{info:?}");
+    let desc: Value = serde_json::from_slice(&info.stdout).unwrap();
+    assert!(desc["unapproved"].as_array().unwrap().iter().any(|file| file == "allowlist.txt (removed)"));
+    let launch = run(&["tmp", "--offline"]);
+    assert!(!launch.status.success());
+    let message = String::from_utf8(launch.stderr).unwrap();
+    assert!(message.contains("allowlist.txt (removed)") && message.contains("repeat with --trust"), "{message}");
 }
 
 #[test]

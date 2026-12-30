@@ -104,7 +104,7 @@ pub enum TopCommand {
     },
     /// Rebuild base, proxy, and project container images
     Build {
-        /// Use new or changed .podly/ settings without asking
+        /// Approve changes to .podly/, including removals, without asking
         #[arg(long)]
         trust: bool,
     },
@@ -148,7 +148,7 @@ pub enum ImageCommand {
     Export {
         /// File to create
         file: PathBuf,
-        /// Use new or changed .podly/ settings without asking
+        /// Approve changes to .podly/, including removals, without asking
         #[arg(long)]
         trust: bool,
     },
@@ -156,7 +156,7 @@ pub enum ImageCommand {
     Import {
         /// File from `podly images export`
         file: PathBuf,
-        /// Use new or changed .podly/ settings without asking
+        /// Approve changes to .podly/, including removals, without asking
         #[arg(long)]
         trust: bool,
     },
