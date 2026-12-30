@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Preview the output of the cluster commands and the dashboard on one Linux machine:
-#   podly build && cargo build --locked && bash examples/demo.sh
+#   cargo build --locked && bash examples/demo.sh
 # A temporary server and three small workers run harmless jobs in containers.
 # The script never touches another cluster. Press q to leave the dashboard.
 # Set PODLY_BIN to use another binary, and DEMO_GPUS=auto to offer the GPUs.
@@ -8,7 +8,6 @@ set -euo pipefail
 podly=$(realpath "${PODLY_BIN:-target/debug/podly}")
 image=${PODLY_TEST_IMAGE:-localhost/podly-base}
 [[ -x $podly ]] || { echo "Build podly first, or set PODLY_BIN." >&2; exit 1; }
-podman image exists "$image" || { echo "Run podly build first, or set PODLY_TEST_IMAGE." >&2; exit 1; }
 
 root=$(mktemp -d /tmp/podly-demo.XXXXXXXX)
 cd "$root"
@@ -41,6 +40,11 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
+if ! podman image exists "$image"; then
+    [[ -z ${PODLY_TEST_IMAGE:-} ]] || { echo "There is no image $image." >&2; exit 1; }
+    echo "Building the base image. Only the first run needs this."
+    "$podly" build
+fi
 until_ready() { # COMMAND...
     for _ in {1..300}; do if "$@"; then return; fi; sleep 0.1; done
     cat ./*.log >&2

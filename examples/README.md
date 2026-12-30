@@ -5,10 +5,10 @@
 [demo.sh](demo.sh) starts a temporary cluster on one Linux machine, prints the output of the main commands and opens the dashboard. The script removes everything when you press q.
 
 ```sh
-podly build
-cargo build --locked
-bash examples/demo.sh
+cargo build --locked && bash examples/demo.sh
 ```
+
+The first run builds the base image if the image is missing.
 
 ## Project settings
 
