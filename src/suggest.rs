@@ -11,7 +11,7 @@ use crate::cli::Cli;
 /// Words from similar tools. Real command names are found without this list.
 const OTHER_WORDS: &[(&str, &[&str])] = &[
     ("start", &["podly run", "podly worker run", "podly cluster serve"]),
-    ("worker status", &["podly cluster status"]),
+    ("worker status", &["podly cluster workers"]),
     ("describe", &["podly info"]),
     ("inspect", &["podly info"]),
     ("show", &["podly info"]),
@@ -22,8 +22,8 @@ const OTHER_WORDS: &[(&str, &[&str])] = &[
     ("jobs", &["podly cluster status"]),
     ("tasks", &["podly cluster status"]),
     ("queue", &["podly cluster status"]),
-    ("workers", &["podly cluster status"]),
-    ("nodes", &["podly cluster status"]),
+    ("workers", &["podly cluster workers"]),
+    ("nodes", &["podly cluster workers"]),
     ("log", &["podly cluster logs"]),
     ("tail", &["podly cluster logs"]),
     ("kill", &["podly cluster cancel", "podly stop"]),
@@ -122,7 +122,7 @@ fn wrong_commands_lead_to_the_right_ones() {
         ("describe", "`podly info`?"),
         ("cluster submti", "`podly cluster submit`?"),
         ("cluster stats", "`podly cluster status`?"),
-        ("cluster workers", "`podly cluster status`?"),
+        ("cluster nodes", "`podly cluster workers`?"),
         ("cluster start", "mean `podly cluster serve`?"),
         ("worker start", "mean `podly worker run`?"),
         ("worker join", "mean `podly cluster join`?"),

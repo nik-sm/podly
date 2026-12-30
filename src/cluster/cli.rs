@@ -86,17 +86,47 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         #[command(flatten)]
         options: Box<Submission>,
     },
-    /// Show all jobs and how they ended
-    Status {
-        /// Emit all jobs as JSON
+    /// Show worker availability, capacity and enforcement
+    Workers {
+        /// Print JSON
         #[arg(long)]
         json: bool,
     },
-    /// Cancel a queued or running job
-    Cancel {
-        /// ID of the job
+    /// Wait for all named jobs. A client timeout leaves the jobs alone.
+    Wait {
+        /// Job IDs
+        #[arg(required = true, value_name = "ID")]
+        jobs: Vec<String>,
+        /// Return when the first job ends
+        #[arg(long)]
+        any: bool,
+        /// Maximum wait, for example 30s or 2h (exit 124 on timeout)
+        #[arg(long,value_name="TIME",value_parser=seconds)]
+        timeout: Option<u32>,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one job or list running jobs, the first 20 queued and the last 10 finished
+    Status {
+        /// Show the details of one job
         #[arg(value_name = "ID")]
-        job: String,
+        job: Option<String>,
+        /// Include the entire queue and history
+        #[arg(long, conflicts_with = "job")]
+        all: bool,
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cancel queued or running jobs
+    Cancel {
+        /// Job IDs
+        #[arg(required = true, value_name = "ID")]
+        jobs: Vec<String>,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Wait for the end of a job, and get what it wrote to `output/`
     ///
@@ -132,6 +162,12 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         /// ID of the job
         #[arg(value_name = "ID")]
         job: String,
+        /// Continue until the job has sent the last bytes
+        #[arg(short = 'f', long)]
+        follow: bool,
+        /// Start with the last N lines
+        #[arg(long, value_name = "N")]
+        tail: Option<usize>,
         /// Show the error output instead
         #[arg(long)]
         stderr: bool,
@@ -206,6 +242,15 @@ pub struct Submission {
     /// Fail the job if this file is missing from output/ (repeatable)
     #[arg(long = "require-output", value_name = "PATH")]
     required: Vec<String>,
+    /// Wait for the job to end and report its status
+    #[arg(long, conflicts_with = "collect")]
+    wait: bool,
+    /// Maximum client wait. The job keeps running.
+    #[arg(long,requires="wait",value_name="TIME",value_parser=seconds)]
+    timeout: Option<u32>,
+    /// Print JSON
+    #[arg(long)]
+    json: bool,
     /// Print only the ID (already the default)
     #[arg(long, short = 'q')]
     quiet: bool,
@@ -254,7 +299,7 @@ fn seconds(raw: &str) -> Result<u32> {
 
 impl ClusterCommand {
     pub fn only_prints(&self) -> bool {
-        matches!(self, Self::Status { .. } | Self::Logs { .. })
+        matches!(self, Self::Status { .. } | Self::Logs { .. } | Self::Workers { .. } | Self::Wait { .. })
     }
 }
 
@@ -418,7 +463,18 @@ fn join(worker: &Path, client: &Path, name: &str, shared: Option<&Path>) -> Resu
 struct Client(Membership);
 
 #[derive(Serialize)]
+struct Response {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
 struct Line {
+    name: Option<String>,
+    exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<Spec>,
     id: String,
     state: &'static str,
     worker: Option<String>,
@@ -499,7 +555,24 @@ impl Client {
                     }
                 }
             }
-            ClusterCommand::Cancel { job } => drop(self.ask(&Request::Cancel { job })?),
+            ClusterCommand::Cancel { jobs, json } => {
+                let mut results = Vec::new();
+                let mut failed = false;
+                for job in jobs {
+                    let error = self.ask(&Request::Cancel { job: job.clone() }).err().map(|e| e.to_string());
+                    if let Some(e) = &error {
+                        failed = true;
+                        if !json {
+                            eprintln!("{job}: {e}");
+                        }
+                    }
+                    results.push(Response { id: job, error });
+                }
+                if json {
+                    println!("{}", serde_json::to_string(&results)?);
+                }
+                return Ok(i32::from(failed));
+            }
             ClusterCommand::Remove { name } => drop(self.ask(&Request::Remove { name })?),
             ClusterCommand::Config(ConfigCommand::Set { gb, .. }) => {
                 self.ask(&Request::SetLimit { gb })?;
@@ -511,43 +584,16 @@ impl Client {
                 };
                 println!("podly:{}-{secret}@{addresses}", self.0.server);
             }
-            ClusterCommand::Logs { job, stderr } => {
-                let stream = if stderr { Stream::Stderr } else { Stream::Stdout };
-                let mut from = 0;
-                loop {
-                    let (_, bytes) = self.ask(&Request::Read { job: job.clone(), stream, from })?;
-                    if bytes.is_empty() {
-                        break;
-                    }
-                    std::io::stdout().write_all(&bytes)?;
-                    from += bytes.len() as u64;
-                }
-                // Nothing at all can also mean that it is lost.
-                let Reply::List { jobs, results, workers, names, .. } =
-                    self.ask(&Request::Look { job: job.clone() })?.0
-                else {
-                    bail!("unexpected answer")
-                };
-                let line =
-                    jobs.into_iter().next().map(|job| self.describe(job, results.into_iter().next(), &workers, &names));
-                let state = line.and_then(|line| line.results).map(|results| results.state);
-                ensure!(from > 0 || state != Some("lost"), "the output of job {job} is not on this server");
+            ClusterCommand::Logs { job, stderr, follow, tail } => {
+                self.logs(&job, if stderr { Stream::Stderr } else { Stream::Stdout }, follow, tail)?;
             }
-            ClusterCommand::Status { json } => {
-                let lines = self.status()?;
-                if json {
-                    println!("{}", serde_json::to_string(&lines)?);
+            ClusterCommand::Wait { jobs, any, timeout, json } => return self.wait(jobs, any, timeout, json),
+            ClusterCommand::Workers { json } => print_workers(self.workers()?, json)?,
+            ClusterCommand::Status { json, job, all } => {
+                if let Some(id) = job {
+                    print_lines(&[self.lookup(&id)?], true, json)?;
                 } else {
-                    let rows: Vec<_> = lines
-                        .into_iter()
-                        .map(|line| {
-                            let results = line.results.map(|results| results.text()).unwrap_or_default();
-                            let details: Vec<_> =
-                                [line.reason, results].into_iter().filter(|text| !text.is_empty()).collect();
-                            [line.id, line.state.into(), line.worker.unwrap_or_default(), details.join(", ")]
-                        })
-                        .collect();
-                    print_table(["JOB", "STATE", "WORKER", "DETAILS"], &rows);
+                    print_lines(&self.status(all)?, false, json)?;
                 }
             }
             ClusterCommand::Serve { .. } | ClusterCommand::Join { .. } => bail!("not a request"),
@@ -641,7 +687,15 @@ impl Client {
         }
         let id = options.id.map_or_else(names::job_id, Ok)?;
         self.submit(&id, spec, capture)?;
-        println!("{id}");
+        if options.wait {
+            eprintln!("{id}");
+            return self.wait(vec![id], false, options.timeout, options.json);
+        }
+        if options.json {
+            println!("{}", serde_json::to_string(&Response { id: id.clone(), error: None })?);
+        } else {
+            println!("{id}");
+        }
         if let Some(folder) = options.collect {
             stdout().flush()?;
             return self.collect(&id, &folder, &[]);
@@ -800,36 +854,15 @@ impl Client {
         fs::rename(&results, folder).with_context(|| format!("cannot create {}", folder.display()))
     }
 
-    fn status(&mut self) -> Result<Vec<Line>> {
+    fn status(&mut self, all_jobs: bool) -> Result<Vec<Line>> {
         let mut waits = HashMap::new();
         let (mut all, mut last, mut delivered) = (Vec::<Job>::new(), 0, HashMap::new());
         loop {
             let Reply::List { jobs, results, seen, workers, names, pending } =
-                self.ask(&Request::List { seen: last })?.0
+                self.ask(&if all_jobs { Request::List { seen: last } } else { Request::Overview })?.0
             else {
                 bail!("unexpected answer")
             };
-            if seen == last {
-                let describe = |job: Job| {
-                    let results = delivered.remove(&job.id);
-                    let mut line = self.describe(job, results, &workers, &names);
-                    if line.state == "queued" {
-                        match waits.remove(&line.id) {
-                            Some(super::after::Pending::Waiting(by)) => {
-                                line.state = "waiting";
-                                line.reason = format!("waiting for {by}");
-                            }
-                            Some(super::after::Pending::Blocked(by)) => {
-                                line.state = "blocked";
-                                line.reason = format!("blocked by {by}");
-                            }
-                            None => {}
-                        }
-                    }
-                    line
-                };
-                return Ok(all.into_iter().map(describe).collect());
-            }
             for job in &jobs {
                 waits.remove(&job.id);
             }
@@ -838,6 +871,19 @@ impl Client {
             // A job that changed in the meantime comes again.
             all.retain(|old| !jobs.iter().any(|job| job.id == old.id));
             all.extend(jobs);
+            if seen == last {
+                return Ok(all
+                    .into_iter()
+                    .map(|job| {
+                        let results = delivered.remove(&job.id);
+                        let reason = waits.remove(&job.id);
+                        let mut line = self.describe(job, results, &workers, &names);
+                        line.explain(reason, &workers);
+                        line.details = None;
+                        line
+                    })
+                    .collect());
+            }
             last = seen;
         }
     }
@@ -868,9 +914,15 @@ impl Client {
         let worker = holder.map(|worker| worker.name.clone()).or(granted);
         let ran = job.end.as_ref().is_some_and(|end| end.outcome != Outcome::NotStarted);
         let results = ran.then(|| find_results(&job.id, results, workers, worker.as_deref()));
-        Line { id: job.id, state, worker, reason, results }
+        let details = serde_json::from_str::<Spec>(&job.spec).ok();
+        let name = details.as_ref().and_then(|s| s.name.clone());
+        let exit_code = reason.strip_prefix("exit code ").and_then(|s| s.split_whitespace().next()?.parse().ok());
+        Line { id: job.id, state, worker, reason, results, name, exit_code, details }
     }
 }
+
+mod inspect;
+use inspect::{print_lines, print_workers};
 
 fn find_results(job: &str, results: Option<Results>, workers: &[Worker], had: Option<&str>) -> ResultsLine {
     if let Some(Results { list, files, bytes, problem, .. }) = results {

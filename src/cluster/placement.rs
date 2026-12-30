@@ -74,9 +74,18 @@ impl Capacity {
 }
 
 pub struct Free {
-    left: Capacity,
+    pub(super) left: Capacity,
     busy: bool,
     exclusive: bool,
+}
+
+pub(super) fn available(capacity: &Capacity, held: &[super::Job]) -> Result<Free> {
+    let mut free = capacity.free();
+    for job in held {
+        let spec: super::container::Spec = serde_json::from_str(&job.spec)?;
+        free.hold(&spec.resources, &job.devices);
+    }
+    Ok(free)
 }
 
 impl Free {

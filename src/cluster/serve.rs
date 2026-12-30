@@ -69,6 +69,8 @@ pub enum Request {
     Cancel {
         job: String,
     },
+    Overview,
+    Workers,
     /// Jobs that changed after `seen`.
     List {
         seen: i64,
@@ -132,6 +134,7 @@ pub struct Moving {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
+    Workers(Vec<Worker>),
     Cleaned {
         server: bool,
         shared: bool,
@@ -175,6 +178,10 @@ pub enum Reply {
 pub struct Worker {
     pub name: String,
     pub online: bool,
+    pub last_seen_secs: u64,
+    pub capacity: Option<super::placement::Capacity>,
+    pub free: Option<super::placement::Capacity>,
+    pub reserved_for: Option<String>,
     pub open: Vec<String>,
     pub moving: Vec<Moving>,
 }
@@ -216,6 +223,8 @@ pub fn have(server: &mut Membership, files: Vec<Content>) -> Result<Vec<u64>> {
 
 /// What a worker said when it last asked.
 struct Seen {
+    capacity: Option<super::placement::Capacity>,
+    free: Option<super::placement::Capacity>,
     last: Instant,
     open: Vec<String>,
     moving: Vec<Moving>,
@@ -342,7 +351,12 @@ impl Service {
 
     fn answer(self: Arc<Self>, member: &Member, request: Request, bytes: &[u8]) -> Result<(Reply, Vec<u8>)> {
         let allowed = match request {
-            Request::Join { .. } | Request::List { .. } | Request::Look { .. } | Request::Read { .. } => true,
+            Request::Overview
+            | Request::Workers
+            | Request::Join { .. }
+            | Request::List { .. }
+            | Request::Look { .. }
+            | Request::Read { .. } => true,
             Request::Have(_) | Request::Put(_) | Request::Get(_) => true,
             Request::Sources { .. } | Request::Sync(_) | Request::Save { .. } | Request::Deliver { .. } => {
                 member.role == Role::Machine
@@ -459,6 +473,11 @@ impl Service {
                 );
                 Reply::Done
             }
+            Request::Overview => {
+                let jobs = self.server.lock().overview()?;
+                self.list(jobs, 0)?
+            }
+            Request::Workers => Reply::Workers(self.worker_list()),
             Request::List { seen } => {
                 let (jobs, seen) = self.server.lock().store().changes(seen)?;
                 self.list(jobs, seen)?
@@ -515,11 +534,19 @@ impl Service {
                 }
             }
         }
-        self.workers
-            .lock()
-            .insert(member.name.clone(), Seen { last: Instant::now(), open: sync.open, moving: sync.moving });
+        let jobs = server.granted(&ids)?;
+        let free = sync
+            .capacity
+            .as_ref()
+            .map(|capacity| super::placement::available(capacity, &jobs))
+            .transpose()?
+            .map(|f| f.left);
+        self.workers.lock().insert(
+            member.name.clone(),
+            Seen { last: Instant::now(), open: sync.open, moving: sync.moving, capacity: sync.capacity, free },
+        );
         let (list, seen) = server.store().changes(sync.seen)?;
-        Ok(Reply::Work { jobs: server.granted(&ids)?, list, seen })
+        Ok(Reply::Work { jobs, list, seen })
     }
 
     fn schedule(
@@ -529,11 +556,7 @@ impl Service {
         capacity: &super::placement::Capacity,
         held: &[Job],
     ) -> Result<()> {
-        let mut free = capacity.free();
-        for job in held {
-            let spec: Spec = serde_json::from_str(&job.spec)?;
-            free.hold(&spec.resources, &job.devices);
-        }
+        let mut free = super::placement::available(capacity, held)?;
         let now = Instant::now();
         let mut waiting = self.waiting.lock();
         let queue = server.queue()?;
@@ -656,13 +679,17 @@ impl Service {
         Ok(())
     }
 
-    fn list(&self, jobs: Vec<Job>, seen: i64) -> Result<Reply> {
-        let server = self.server.lock();
+    fn worker_list(&self) -> Vec<Worker> {
+        let waiting = self.waiting.lock();
         let mut workers: Vec<_> = self
             .workers
             .lock()
             .iter()
-            .map(|(name, Seen { last, open, moving })| Worker {
+            .map(|(name, Seen { last, open, moving, capacity, free })| Worker {
+                last_seen_secs: last.elapsed().as_secs(),
+                capacity: capacity.clone(),
+                free: free.clone(),
+                reserved_for: waiting.iter().find(|(_, w)| w.reserved.as_ref() == Some(name)).map(|(id, _)| id.clone()),
                 name: name.clone(),
                 online: last.elapsed() < ONLINE,
                 open: open.clone(),
@@ -670,6 +697,12 @@ impl Service {
             })
             .collect();
         workers.sort_by(|a, b| a.name.cmp(&b.name));
+        workers
+    }
+
+    fn list(&self, jobs: Vec<Job>, seen: i64) -> Result<Reply> {
+        let server = self.server.lock();
+        let workers = self.worker_list();
         let mut results = Vec::new();
         let mut pending = HashMap::new();
         for job in &jobs {
@@ -754,12 +787,14 @@ mod tests {
         let text = String::new;
         // The first number says who may send it: 1 any machine, 2 the server's own user.
         let none = || Content { hash: "0".repeat(64), size: 1 };
-        let requests: [(u8, &dyn Fn() -> Request); 17] = [
+        let requests: [(u8, &dyn Fn() -> Request); 19] = [
             (1, &|| Request::Sources { job: "job".into() }),
             (1, &|| Request::Sync(sync(0))),
             (1, &|| Request::Save { job: "job".into(), stream: Stream::Stdout, from: 0 }),
             (2, &|| Request::Submit { server: text(), job: text(), spec: text() }),
             (2, &|| Request::Cancel { job: text() }),
+            (3, &|| Request::Overview),
+            (3, &|| Request::Workers),
             (3, &|| Request::List { seen: 0 }),
             (3, &|| Request::Read { job: text(), stream: Stream::Stdout, from: 0 }),
             (2, &|| Request::SetLimit { gb: 100 }),
@@ -874,7 +909,10 @@ mod tests {
         let service = service(dir.path());
         for (name, ago) in [("elm", 9), ("oak", 11)] {
             let last = Instant::now().checked_sub(Duration::from_secs(ago)).unwrap();
-            service.workers.lock().insert(name.into(), Seen { last, open: vec![], moving: vec![] });
+            service
+                .workers
+                .lock()
+                .insert(name.into(), Seen { last, open: vec![], moving: vec![], capacity: None, free: None });
         }
         let Reply::List { workers, .. } = service.list(vec![], 0).unwrap() else { panic!("not a list") };
         let online: Vec<_> = workers.iter().map(|worker| (worker.name.as_str(), worker.online)).collect();

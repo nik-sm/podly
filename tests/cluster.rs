@@ -184,7 +184,7 @@ exec {podman} \"$@\"
     }
 
     fn status(&self, server: &str, id: &str) -> Option<Status> {
-        let out = self.ask(server, &["cluster", "status", "--json"]);
+        let out = self.ask(server, &["cluster", "status", "--all", "--json"]);
         let all: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).ok()?;
         let job = all.into_iter().find(|job| job["id"] == self.id(id).as_str())?;
         let text = |key: &str| job[key].as_str().unwrap().to_owned();
@@ -1153,4 +1153,50 @@ fn resubmit_redirects_waiters_and_keeps_inputs_and_settings() {
     assert!(lab.collect("s1", "test", "ok").status.success());
     assert_eq!(fs::read_to_string(lab.path("ok/result")).unwrap(), format!("{fixed} it's ok 2 unchanged\n"));
     assert!(!lab.ask("s1", &["cluster", "resubmit", &fixed]).status.success());
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn inspect_worker_and_follow_a_real_job_after_the_client_times_out() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    let id = lab.id("live");
+    lab.run(
+        "s1",
+        &[
+            "cluster",
+            "submit",
+            "--id",
+            &id,
+            "--cmd",
+            "echo first; echo next; echo live >/witness/starts; sleep 1; printf 'last'",
+        ],
+    );
+    assert_eq!(lab.ask("s1", &["cluster", "wait", &id, "--timeout", "0s"]).status.code(), Some(124));
+    lab.work("oak", 1, "");
+    let mut follow = lab.command("s1", &["cluster", "logs", "--follow", &id]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut out = follow.stdout.take().unwrap();
+    let mut first = [0; 6];
+    std::io::Read::read_exact(&mut out, &mut first).unwrap();
+    assert_eq!(&first, b"first\n");
+    assert!(follow.try_wait().unwrap().is_none());
+    let workers: serde_json::Value = serde_json::from_str(&lab.run("s1", &["cluster", "workers", "--json"])).unwrap();
+    assert_eq!(workers[0]["capacity"]["enforced"], false);
+    assert_eq!(workers[0]["capacity"]["cpus"], 1);
+    let rest = std::io::read_to_string(out).unwrap();
+    assert!(follow.wait().unwrap().success());
+    assert_eq!(rest, "next\nlast");
+    assert_eq!(lab.run("s1", &["cluster", "logs", &id, "--tail", "2"]), "next\nlast");
+    let line: serde_json::Value = serde_json::from_str(&lab.run("s1", &["cluster", "wait", &id, "--json"])).unwrap();
+    assert_eq!(line["exit_code"], 0);
+    let other = lab.id("bad");
+    let out = lab.ask("s1", &["cluster", "submit", "--wait", "--id", &other, "--json", "--cmd", "exit 9"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["exit_code"], 9);
+    assert_eq!(lab.ask("s1", &["cluster", "wait", &id, &other]).status.code(), Some(1));
+    assert_eq!(lab.ask("s1", &["cluster", "wait", &id, &other, "--any"]).status.code(), Some(0));
+    let line: serde_json::Value =
+        serde_json::from_str(&lab.run("s1", &["cluster", "status", &other, "--json"])).unwrap();
+    assert_eq!(line["details"]["script"], "exit 9");
 }

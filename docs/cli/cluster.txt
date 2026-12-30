@@ -3,7 +3,9 @@ Examples:
   podly cluster invite                   Print an invitation for the other machines
   podly cluster join                     Paste it, on each other machine
   podly cluster submit --cmd 'echo hi'   Queue a command, and print the ID of the job
-  podly cluster status                   Show all jobs
+  podly cluster workers                  Show capacity and limits on each worker
+  podly cluster wait ID --timeout 30s    Wait up to 30 seconds without canceling the job
+  podly cluster status                   Show active and recent jobs
   podly cluster logs ID                  Print the output of a job
   podly cluster collect ID               Wait for a job, and get the files from its output/
   podly cluster cleanup ID               Delete the files of a finished job on the server

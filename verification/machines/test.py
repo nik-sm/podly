@@ -73,7 +73,7 @@ END
         return self.do(f"podly cluster collect {name} results-{name} && cat results-{name}/twice").split()
 
     def jobs(self):
-        return {job["id"]: job for job in json.loads(self.do("podly cluster status --json"))}
+        return {job["id"]: job for job in json.loads(self.do("podly cluster status --all --json"))}
 
     def state(self, name):
         return self.jobs()[name]["state"]

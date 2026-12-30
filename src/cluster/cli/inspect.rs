@@ -1,0 +1,260 @@
+//! Inspect the server's current records. Waiting never modifies the job.
+use super::*;
+use crate::cluster::after::Pending;
+
+impl Line {
+    pub(super) fn explain(&mut self, pending: Option<Pending>, workers: &[Worker]) {
+        if self.state != "queued" {
+            return;
+        }
+        match pending {
+            Some(Pending::Waiting(by)) => {
+                self.state = "waiting";
+                self.reason = format!("waiting for {by}");
+            }
+            Some(Pending::Blocked(by)) => {
+                self.state = "blocked";
+                self.reason = format!("blocked by {by}");
+            }
+            None => {
+                let Some(spec) = &self.details else { return };
+                let fits = |w: &Worker| {
+                    w.online
+                        && w.capacity.as_ref().is_some_and(|c| c.free().allocate(&w.name, &spec.resources).is_some())
+                };
+                self.reason =
+                    if let Some(w) = workers.iter().find(|w| w.online && w.reserved_for.as_ref() == Some(&self.id)) {
+                        format!("reserving capacity on {}", w.name)
+                    } else if !workers.iter().any(|w| w.online) {
+                        "no worker online".into()
+                    } else if !workers.iter().any(fits) {
+                        "no online worker offers the requested resources".into()
+                    } else {
+                        "waiting for capacity or earlier jobs".into()
+                    };
+            }
+        }
+    }
+
+    fn code(&self) -> Option<i32> {
+        match self.state {
+            "succeeded" => Some(0),
+            "failed" if !self.reason.contains("canceled") => Some(1),
+            "failed" | "not started" | "lost" => Some(2),
+            _ => None,
+        }
+    }
+}
+
+impl Client {
+    pub(super) fn workers(&mut self) -> Result<Vec<Worker>> {
+        let Reply::Workers(workers) = self.ask(&Request::Workers)?.0 else { bail!("unexpected answer") };
+        Ok(workers)
+    }
+
+    pub(super) fn lookup(&mut self, id: &str) -> Result<Line> {
+        let Reply::List { jobs, results, workers, names, mut pending, .. } =
+            self.ask(&Request::Look { job: id.into() })?.0
+        else {
+            bail!("unexpected answer")
+        };
+        let job = jobs.into_iter().next().context("unknown job")?;
+        let mut line = self.describe(job, results.into_iter().next(), &workers, &names);
+        line.explain(pending.remove(id), &workers);
+        Ok(line)
+    }
+
+    pub(super) fn wait(&mut self, jobs: Vec<String>, any: bool, timeout: Option<u32>, json: bool) -> Result<i32> {
+        let began = Instant::now();
+        let mut lines: Vec<Line> = Vec::new();
+        let mut no_worker = HashMap::new();
+        let mut unique = std::collections::HashSet::new();
+        ensure!(jobs.iter().all(|job| unique.insert(job)), "specify each job only once");
+        let deadline = timeout.map(|s| Duration::from_secs(u64::from(s)));
+        let code = loop {
+            for (i, id) in jobs.iter().enumerate() {
+                if lines.get(i).is_some_and(|l| l.code().is_some()) {
+                    continue;
+                }
+                let mut line = match self.lookup(id) {
+                    Ok(line) => line,
+                    Err(e) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string(&Response { id: id.clone(), error: Some(e.to_string()) })?
+                            );
+                        } else {
+                            eprintln!("{e:#}");
+                        }
+                        return Ok(3);
+                    }
+                };
+                if line.state == "queued" && line.reason.starts_with("no ") {
+                    no_worker.entry(i).or_insert_with(Instant::now);
+                } else {
+                    no_worker.remove(&i);
+                }
+                line.details = None;
+                if i == lines.len() {
+                    lines.push(line)
+                } else {
+                    if let Some(existing) = lines.get_mut(i) {
+                        *existing = line;
+                    }
+                }
+            }
+            let mut codes = lines.iter().filter_map(Line::code);
+            if any && let Some(code) = codes.next() {
+                break code;
+            }
+            let active = lines.iter().enumerate().filter(|(_, line)| line.code().is_none());
+            if active.clone().next().is_none() {
+                break codes.max().unwrap_or_default();
+            }
+            if active.clone().all(|(i, line)| {
+                line.state == "blocked"
+                    || no_worker.get(&i).is_some_and(|start| start.elapsed() >= Duration::from_secs(60))
+            }) {
+                break if no_worker.is_empty() { 5 } else { 4 };
+            }
+            let delay = deadline.map_or(Duration::from_millis(500), |d| {
+                d.saturating_sub(began.elapsed()).min(Duration::from_millis(500))
+            });
+            if delay.is_zero() {
+                break 124;
+            }
+            thread::sleep(delay);
+        };
+        if code == 124 && !json {
+            eprintln!("Wait timed out. The jobs are unchanged.");
+        }
+        print_lines(&lines, jobs.len() == 1, json)?;
+        Ok(code)
+    }
+
+    pub(super) fn logs(&mut self, id: &str, stream: Stream, follow: bool, tail: Option<usize>) -> Result<()> {
+        let mut from = 0;
+        let mut tail = tail;
+        let mut out = stdout().lock();
+        loop {
+            // Results follow the last log upload. Read the state first so the
+            // last read cannot race that upload.
+            let line = self.lookup(id)?;
+            let state = line.results.as_ref().map(|r| r.state);
+            let mut buffered = Vec::new();
+            loop {
+                let (_, bytes) = self.ask(&Request::Read { job: id.into(), stream, from })?;
+                if bytes.is_empty() {
+                    break;
+                }
+                if tail.is_some() {
+                    buffered.extend_from_slice(&bytes)
+                } else {
+                    out.write_all(&bytes)?
+                }
+                from += bytes.len() as u64;
+            }
+            if let Some(n) = tail.take() {
+                out.write_all(last_lines(&buffered, n))?;
+            }
+            out.flush()?;
+            ensure!(from > 0 || state != Some("lost"), "the output of job {id} is not on this server");
+            if !follow
+                || matches!(line.state, "blocked" | "not started" | "lost")
+                || matches!(state, Some("ready" | "deleted" | "lost"))
+            {
+                if line.reason.contains("omitted") {
+                    eprintln!("{}", line.reason);
+                }
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+}
+
+fn last_lines(bytes: &[u8], n: usize) -> &[u8] {
+    if n == 0 {
+        return &[];
+    }
+    let lines = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let from = lines.iter().enumerate().rev().filter(|(_, b)| **b == b'\n').nth(n - 1).map_or(0, |(i, _)| i + 1);
+    bytes.get(from..).unwrap_or_default()
+}
+
+pub(super) fn print_lines(lines: &[Line], single: bool, json: bool) -> Result<()> {
+    if json {
+        if single {
+            println!("{}", serde_json::to_string(lines.first().context("missing job")?)?);
+        } else {
+            println!("{}", serde_json::to_string(lines)?);
+        }
+        return Ok(());
+    }
+    let rows: Vec<_> = lines
+        .iter()
+        .map(|line| {
+            let results = line.results.as_ref().map(ResultsLine::text).unwrap_or_default();
+            let details: Vec<_> =
+                [line.reason.as_str(), results.as_str()].into_iter().filter(|t| !t.is_empty()).collect();
+            let name: String =
+                line.name.as_deref().unwrap_or_default().chars().filter(|c| !c.is_control()).take(48).collect();
+            [line.id.clone(), name, line.state.into(), line.worker.clone().unwrap_or_default(), details.join(", ")]
+        })
+        .collect();
+    print_table(["JOB", "NAME", "STATE", "WORKER", "DETAILS"], &rows);
+    if single && let Some(ref spec) = lines.first().context("missing job")?.details {
+        let r = &spec.resources;
+        println!("{} CPUs, {} GB RAM, {} GPUs, {} GB scratch", r.cpus, r.ram_gb, r.gpus, r.scratch_gb);
+        if let Some(old) = &spec.replaces {
+            println!("Replaces {old}");
+        }
+        for after in &spec.after {
+            println!("After {}", String::from(after.clone()));
+        }
+        println!("Command {:?}", spec.script);
+    }
+    Ok(())
+}
+
+pub(super) fn print_workers(workers: Vec<Worker>, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(&workers)?);
+        return Ok(());
+    }
+    let rows: Vec<_> = workers
+        .into_iter()
+        .map(|worker| {
+            let status = if !worker.online {
+                "offline"
+            } else if worker.capacity.is_none() {
+                "unavailable"
+            } else {
+                "online"
+            };
+            let (cpus, ram, gpus, limits, tags) = match (worker.capacity, worker.free) {
+                (Some(c), Some(f)) => (
+                    format!("{}/{}", f.cpus, c.cpus),
+                    format!("{}/{}", f.ram_gb, c.ram_gb),
+                    format!("{}/{}", f.devices.len(), c.devices.len()),
+                    if c.enforced { "enforced" } else { "accounting only" },
+                    c.tags.into_iter().collect::<Vec<_>>().join(","),
+                ),
+                _ => (String::new(), String::new(), String::new(), "", String::new()),
+            };
+            [worker.name, status.into(), cpus, ram, gpus, limits.into(), tags]
+        })
+        .collect();
+    print_table(["WORKER", "STATE", "FREE CPU", "FREE GB", "FREE GPU", "LIMITS", "TAGS"], &rows);
+    Ok(())
+}
+
+#[test]
+fn raw_tail_works_with_and_without_a_final_newline() {
+    for bytes in [&b"a\nb\n\xff\n"[..], b"a\nb\n\xff"] {
+        assert_eq!(last_lines(bytes, 0), b"");
+        assert_eq!(last_lines(bytes, 2), &bytes[2..]);
+        assert_eq!(last_lines(bytes, 9), bytes);
+    }
+}

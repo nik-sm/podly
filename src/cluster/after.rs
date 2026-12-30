@@ -249,6 +249,19 @@ impl Server {
         })
     }
 
+    /// Keep the default view independent of the number of finished jobs.
+    pub fn overview(&self) -> Result<Vec<Job>> {
+        let mut jobs = self.store.select(r#"WHERE "end" IS NULL AND worker IS NOT NULL ORDER BY rowid"#, [])?;
+        jobs.extend(self.store.select(
+            r#"WHERE "end" IS NULL AND worker IS NULL ORDER BY
+            coalesce((SELECT place FROM replacements WHERE new=jobs.id),rowid) LIMIT 20"#,
+            [],
+        )?);
+        jobs.extend(self.store.select(r#"WHERE "end" IS NOT NULL ORDER BY changed DESC LIMIT 10"#, [])?);
+        super::store::shorten(&mut jobs);
+        Ok(jobs)
+    }
+
     pub fn queue(&self) -> Result<Vec<Job>> {
         self.store.select(
             r#"WHERE "end" IS NULL ORDER BY
