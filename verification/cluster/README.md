@@ -1,6 +1,6 @@
 # The cluster protocol
 
-The rules of the [cluster](../../docs/cluster-redesign.md) for starting a job at most once.
+The rules of the [cluster](../../docs/cluster-design.md) for starting a job at most once.
 
 - [Cluster.tla](Cluster.tla) defines every step of the servers and workers, and every failure. TLC visits all states of a small cluster: two workers, two servers one after the other, one job, one cancellation and an old copy of the job list. It then removes each rule once and must find a counterexample.
 - [src/cluster](../../src/cluster/mod.rs) is the real code. [Its tests](../../src/cluster/tests.rs) take it through the same cluster, with real SQLite databases, and must reach exactly as many states. Both read the numbers in [states.txt](states.txt).
@@ -10,7 +10,7 @@ The rules of the [cluster](../../docs/cluster-redesign.md) for starting a job at
 ```sh
 ./verification/check.sh cluster        # the model, under a minute
 cargo test --locked --lib cluster::    # the rules in Rust
-cargo test --locked --test cluster -- --ignored    # the crash tests. They need rootless Podman and `podly build`,
+cargo test --locked --test cluster -- --ignored --test-threads=2    # the crash tests. They need rootless Podman and `podly build`,
                                                     # or another image in PODLY_TEST_IMAGE
 cargo mutants -j 4                     # do the tests notice mistakes? A few minutes. Install it with `cargo install --locked cargo-mutants`
 ```
@@ -71,6 +71,17 @@ If you change a rule, change the model first. TLC then reports the new number of
 | `Conclude` | `Containers::look` returns a `Gone` if the lock is free and the container is gone. Only that allows `Journal::finish` |
 | `starts` | The witness of the crash tests |
 
-## Not covered
+## Other models and tests
 
-Capacity and placement, dependencies and resubmission, and input and output files. Not tested yet: a logout, systemd services, and the power failure of a physical machine. [Virtual machines](../machines/test.py) cover several machines, reboots and lost power.
+The cluster check also runs the following models and verifies counterexamples with selected rules disabled.
+
+| Model | Rules |
+|---|---|
+| [Depends](Depends.tla) | Dependencies, replacement, queue order and recovery |
+| [Placement](Placement.tla) | Worker capacity, exclusive GPUs and reservations |
+| [Affinity](Affinity.tla) | Bounded preference for the previous build worker |
+| [Workspace](Workspace.tla) | Serial builds and reuse after success |
+| [Drain](Drain.tla) | Cancellation, draining and explicit restart |
+| [Volume](Volume.tla) | Shared volume identity and loss of a mount |
+
+The models use small clusters and abstract file contents. The [virtual machines](../machines/test.py) exercise real transfers, network storage, services, reboots, power loss and disconnection. A virtual power failure cannot reproduce every physical disk failure.

@@ -35,6 +35,8 @@ podly info                   # the folder, settings and blocked sites
 
 No other host folders are mounted, apart from the [agent state](#7-settings-for-all-projects) and volumes you add. Inside the sandbox, the project path is `/workspaces` plus the host path, such as `/workspaces/home/me/src/my-app`.
 
+**Cluster access on Linux.** On the server, start the sandbox with `podly run --cluster` to let agents build images and manage [project jobs](jobs.md). Stop an existing sandbox first. Podly mounts the CLI and a project socket and grants SETUID, SETGID and SYS_CHROOT for rootless Podman. The sandbox allowlist applies to job image builds. Jobs run offline. The operator still approves changes to the sandbox image.
+
 ## 2. Leave and return
 
 The sandbox keeps running after `exit`. To keep a program running too, start it in `tmux` and detach with Ctrl-b d.

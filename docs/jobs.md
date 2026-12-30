@@ -1,0 +1,108 @@
+# Run jobs with Podly
+
+A **job** runs one command in a private, offline container. The **server** holds the queue and results. A **worker** runs jobs. One machine can run both roles. See [cluster operations](cluster-operations.md) for setup.
+
+An operator can submit jobs from the server. An agent can use the project's jobs inside a sandbox that the operator started with `podly run --cluster`. The examples use Bash, a Git worktree, the default Podly image and a worker with at least two CPUs and 6 GB of RAM. Use a new directory for the examples.
+
+## Submit and collect
+
+```sh
+job_id=$(podly cluster submit --cmd 'echo started; echo hello >output/message')
+podly cluster logs --follow "$job_id"
+podly cluster collect "$job_id" first-result
+cat first-result/message
+```
+
+The client prints a job ID on standard output. The job starts in `/job`. The worker streams stdout and stderr and returns `output/` after the job ends, including after failure. The client waits and creates a new directory. The client refuses to overwrite a directory and exits 1 for an unsuccessful job.
+
+**The default request is 1 CPU, 4 GB RAM, 1 GB scratch space and no GPU.** A job has no default time limit. CPU limits can slow a parallel build. The kernel can terminate a job that exceeds the memory limit. Workers marked **accounting only** reserve capacity without enforcing CPU and RAM limits.
+
+```sh
+podly cluster workers
+podly cluster submit --cpus 2 --ram-gb 6 --time-limit 30m --wait \
+  --cmd 'echo "$PODLY_CPUS CPUs, $PODLY_RAM_GB GB"'
+```
+
+Use `--gpus` for whole GPUs, `--gpu-model` for a model such as L4 and `--gpu-memory-gb` for minimum memory per GPU. Use `--worker` or repeated `--tag` options to select workers. Use `--exclusive` to run alone on a worker. Use `--disk-gb` to request local scratch space.
+
+A busy worker counts as a match. When no online worker can run the job, submission and resubmission fail. Use `--dry-run` to check the request or `--force` to queue despite the warning. Forced jobs can wait indefinitely.
+
+## Scripts and files
+
+```sh
+printf '#!/usr/bin/env python3\nprint("ready")\n' >run.py
+chmod +x run.py
+podly cluster submit --wait ./run.py
+podly cluster submit --wait --input ./run.py --cmd './input/run.py'
+printf 'echo from-stdin\n' | podly cluster submit --wait -
+```
+
+The first submission sends the executable to `input/run.py` and runs the file with its shebang interpreter. The next submission shows the equivalent explicit paths. A command or standard input runs in Bash with `set -euo pipefail`. A failed pipeline fails the job. Use `${NAME:-default}` for an optional variable.
+
+The client follows links in `--input`. The client sends tracked and unignored files from `--worktree` to `worktree/`. The client and worker transfer only missing content. Each job gets private writable copies.
+
+## Build once and test several times
+
+```sh
+build_id=$(podly cluster submit --require-output app --cmd \
+  'printf "#!/bin/sh\necho ready\n" >output/app; chmod +x output/app')
+a=$(podly cluster submit --after "$build_id/app:runner" --cmd './input/runner')
+b=$(podly cluster submit --after "$build_id/app" --cmd './input/app | grep ready')
+podly cluster wait "$a" "$b" --timeout 60s
+```
+
+Each `--after` requires success. A bare ID transfers no files. A path selects a file or directory relative to `output/`. A suffix after a colon chooses a new name under `input/`. Repeat the option for several inputs. Podly rejects duplicate names. A failed upstream job blocks downstream jobs. A missing requested file fails a waiting consumer. A producer can declare required files with `--require-output`.
+
+## Reuse a build directory
+
+Run this example in a Git worktree with a Makefile.
+
+```sh
+podly cluster submit --worktree . --incremental game --cpus 2 --wait \
+  --cmd 'cd worktree; echo "$PODLY_INCREMENTAL"; make -j"$PODLY_CPUS"'
+```
+
+A normal build starts clean. A named workspace keeps generated files under `worktree/` for the same project, worktree and name. Podly applies source edits, additions, renames and deletions. The build tool must track dependencies and remove obsolete products, just as in a local build. Keep build products inside the worktree. For example, Cargo can use its default `target/` directory. Keep dependencies available offline in the image or inputs.
+
+Jobs using the same workspace run in sequence. Different worktrees can build concurrently. Podly waits up to 30 seconds for a suitable previous worker. A worker change, reboot, new image ID, changed external inputs, failed build or lost cache forces a fresh workspace. The job sees `PODLY_INCREMENTAL=fresh` or `reused`. Omit the flag for a clean reference build.
+
+## Build a job image
+
+Run the next example inside the agent sandbox. The sandbox needs the base image in its Podman store or permission to reach the registry. The operator controls the allowlist. The base image can be any image compatible with the worker. Keep the job recipe separate from the sandbox recipe.
+
+```sh
+mkdir game-image
+cat >game-image/Containerfile <<'BUILD'
+FROM docker.io/library/debian:trixie-slim AS tools
+RUN echo ready >/message
+FROM scratch AS files
+COPY --from=tools /message /message
+FROM tools
+ENTRYPOINT ["cat", "/message"]
+BUILD
+image_id=$(podly cluster build --image game game-image)
+podly cluster submit --image "$image_id" --image-entrypoint --wait
+podly cluster submit --image game --entrypoint /bin/echo --wait -- ready
+podly cluster build --target files --output type=local,dest=./export game-image
+```
+
+The builder prints an immutable ID. A successful rebuild moves the project name `game` to the new ID. Job 1 keeps image A even if the agent publishes image B before job 1 starts. A later submission by name gets B. A failed build leaves the name unchanged. Workers fetch missing layers on demand. Agents can build several names per project and submit many jobs per image.
+
+The image entrypoint and an explicit entrypoint accept literal arguments after `--`. Neither form needs a shell. Use `--shm-size` for private shared memory. A custom mount can use only `input`, `worktree`, `output`, `tmp`, `shared/data`, `shared/output` or `shared-output`. For example, `--mount output:/results` gives the program another path to the job's results.
+
+## Inspect, recover and clean up
+
+```sh
+podly cluster status "$job_id" --json
+podly cluster logs "$job_id" --stderr --tail 20
+bad=$(podly cluster submit --cmd 'exit 7')
+podly cluster wait "$bad" || true
+fixed=$(podly cluster resubmit "$bad" --cmd 'echo fixed')
+podly cluster wait "$fixed"
+podly cluster cleanup --older-than 7d --dry-run
+podly cluster cleanup --older-than 7d --yes
+```
+
+A wait timeout exits 124 and leaves the job alone. Use `podly cluster cancel ID` to request cancellation. A replacement gets a new ID, inherits unchanged settings, files and image, and redirects blocked dependents. A queued replacement keeps the original queue position. For a running job, wait or cancel first. To repeat a successful job, submit a new job. Check a lost job's original worker before resubmitting. The original job might still run.
+
+Plan periodic cleanup. The server keeps inputs, results and logs until a cleanup command removes the selected data. Ordinary cleanup protects unfinished consumers and keeps logs and shared output. The server retains the first and last parts of long logs, up to 64 MiB each for stdout and stderr. Add `--logs` or `--clean-shared-output` explicitly. Other jobs can still read shared output while cleanup runs.

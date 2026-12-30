@@ -1,12 +1,14 @@
 """Test the image builder in an ordinary sandbox with its own PID namespace."""
+import re
 import sys
+from pathlib import Path
 
 from lab import Lab
-from test import Podly
+from test import Podly, wait
 
 podly, base, proxy = sys.argv[1:]
 with Lab(podly, **{"base.tar": base, "proxy.tar": proxy}) as lab:
-    host, mirror = lab.machines("oak","elm")
+    host, mirror = lab.machines("oak", "elm")
     mirror.do(r"""cat >/mirror.py <<'END'
 import socket
 with socket.create_server(("",8000)) as server:
@@ -26,8 +28,9 @@ setsid python3 /mirror.py >/server.log 2>&1 </dev/null &""")
         chown -R dev:dev /home/dev/.local
         : >/etc/resolv.conf
     """)
-    oak.do("podman load -q -i /lab/image.tar && podman load -q -i /lab/base.tar && podman load -q -i /lab/proxy.tar", seconds=150)
-    oak.serve()
+    oak.do("for file in image base proxy; do podman load -q -i /lab/$file.tar || exit; done", seconds=150)
+    oak.start("podly cluster init", "server.log")
+    wait("server", lambda: host.ask("podly cluster status", user="dev")[0] == 0)
     assert not mirror.do("cat /server.log")
     oak.do("""mkdir project && cd project
 cp /lab/image.tar .
@@ -78,8 +81,43 @@ END
 """)
     print(oak.do("""cd project && podly tmp --cluster --offline --allow 10.7.0.2:8000 -- bash -euc '
 podman load -q -i image.tar
-podly cluster build --image network online'""",seconds=120),flush=True)
-    oak.join(oak)
-    oak.work()
+podly cluster build --image network online'""", seconds=120), flush=True)
+
+    def start_worker(command):
+        oak.start("bash -euc '" + command + "'", "worker.log")
+        wait("online", lambda: "online" in oak.do("podly cluster workers"))
+
+    start_worker("podly cluster invite | podly cluster join --name oak")
+    oak.do("podly worker stop --drain --wait")
+    start_worker("podly worker start --accounting-only")
+    assert "accounting" in oak.do("podly cluster workers")
+    oak.do("podly worker stop --drain --wait")
+    start_worker("podly worker start --cpus 2 --ram-gb 8 --scratch-gb 10 --tag build --save")
+    assert "enforced" in oak.do("podly cluster workers")
     oak.do("podly cluster wait --timeout 60 test-build")
     assert oak.do("podly cluster logs --follow test-build") == "hello"
+
+    # Run the README sandbox session and the job examples in fresh projects.
+    repo = Path(__file__).resolve().parents[2]
+    readme = (repo / "README.md").read_text()
+    sandbox, job = (readme.split(section, 1)[1].split("\n## ", 1)[0] for section in
+                    ("## Start a sandbox", "## Start a cluster"))
+    commands = "\n".join(re.findall(r"```sh\n(.*?)```", sandbox, re.S))
+    submit = re.findall(r"```sh\n(.*?)```", job, re.S)[-1]
+    assert "podly allow" in commands and "podly cluster collect" in submit
+    output = oak.do("set -e\nmkdir demo && cd demo\n" + commands + "\n" + submit, seconds=120)
+    assert output.endswith("hello"), output
+    oak.do("cd demo && podly init && podly ls")
+    guide = (repo / "docs/jobs.md").read_text()
+    examples = "\n".join(re.findall(r"```sh\n(.*?)```", guide, re.S))
+    assert "podly cluster submit" in examples
+    host.do("cat >/home/dev/examples <<'END_OF_EXAMPLES'\n" + examples + "\nEND_OF_EXAMPLES")
+    print(oak.do(r"""set -e
+mkdir articles && cd articles && cp /lab/image.tar ../examples .
+printf 'image.tar\n' >.gitignore
+podly run --cluster --offline -- bash -euc '
+podman load -q -i image.tar
+git init -q
+printf "all:\n\t@echo built\n" >Makefile
+bash -euo pipefail examples'
+podly stop""", seconds=150), flush=True)

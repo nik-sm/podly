@@ -5,8 +5,12 @@
 
 ## Unreleased
 
-- **A new job queue replaces the old one.** One machine runs a server, and workers join it with an invitation. The machines no longer need a shared folder, and need not know each other's names. A running job survives the loss of the server, and each job runs in a container of its own. `submit --input` and `--worktree` send files, `collect` gets the results, and unchanged files are never sent twice. The new job queue is not complete yet. The README says what is missing.
-- **Removed:** the mailbox, `podly db`, the Rust library `podly-db`, `podly run --cluster`, `.podly/cluster_config.toml` and `worker_config.toml`.
+- **Cluster setup.** A central server with local SQLite storage replaces the shared mailbox. Workers connect over TLS on port 7312. `podly cluster init` and `podly cluster join` run in the foreground by default. Add `--install-services` to start at boot. See the [operator guide](docs/cluster-operations.md).
+- **Jobs.** Each job runs offline in a private container. The default request is 1 CPU, 4 GB RAM, 1 GB scratch space and no GPU. Set `--cpus` and `--ram-gb` for larger builds. Jobs have no default time limit. Workers need explicit `--accounting-only` consent when CPU and RAM enforcement is unavailable.
+- **Builds.** Agents in `podly run --cluster` can build project images, submit commands and scripts, reuse named incremental workspaces and pass results to other jobs with `--after`. The server pins the image ID at submission. See the [job guide](docs/jobs.md).
+- **Files.** Podly transfers missing file contents, streams logs and returns results after success or failure. The server keeps files until explicit cleanup. The optional shared volume exposes datasets and live output across projects.
+- **Operations.** The read-only dashboard shows workers, queue reasons, logs and transfers. Podly supports explicit resubmission, draining, startup checks, saved worker settings and cleanup previews.
+- **Removed interfaces.** The shared mailbox, `podly db`, `podly-db`, `--spec`, `.podly/cluster_config.toml` and `worker_config.toml` are retired. Use submission flags and save worker settings with `--save`.
 - **Base image.** New tools include `make`, `patch`, `rsync`, `sqlite3`, `unzip`, `xz` and `zstd`, and Python's pip, venv and YAML. tmux now comes from Debian backports, so that pasting several lines into Claude Code no longer inserts `[27;5;106~`. Run `podly build` to update the image. The sandbox guide and `podly init` show how to add compilers and Node.js to a project.
 - **Stopping.** `podly stop` finishes even if Podman reports an error after it has removed a container. On Ubuntu 26.04, Podman reports `kill network process: permission denied` when the last container stops.
 - **Inside a sandbox.** `podly info` refers to the host instead of showing wrong values.
