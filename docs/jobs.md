@@ -110,7 +110,23 @@ podly cluster cleanup --older-than 7d --dry-run
 podly cluster cleanup "$bad"
 ```
 
-With `--wait`, Podly prints the ID on stderr and the final status on stdout. Use `--quiet --wait` to capture only the ID on stdout. Both `--wait --json` and `--collect DIR --json` print the final job status. A client timeout exits 124 and leaves the job alone. A collection timeout includes the download. The client leaves the destination absent. Use `podly cluster cancel ID` to request cancellation. A replacement gets a new ID and inherits the original settings, submitted files and image. To send local changes, run `podly cluster resubmit JOB_ID --worktree .`. Waiting consumers follow replacements. The consumer’s status shows the requested and resolved producers. JSON includes `resolved_after`, `replaced_by` and the finish time `finished_at` in Unix seconds. A queued replacement keeps the original queue position. For a running job, wait or cancel first. To repeat a successful job, submit a new job. Check a lost job's original worker before resubmitting. The original job might still run.
+| Submission options | Standard output | Standard error |
+|---|---|---|
+| No wait option or `--collect DIR` | Job ID | Diagnostics |
+| `--wait` | Final status | Job ID and diagnostics |
+| `--quiet --wait` | Job ID | Diagnostics |
+| `--json` | JSON with the job ID | Diagnostics |
+| `--wait --json` or `--collect DIR --json` | One JSON status or error | Job ID and diagnostics |
+
+`--quiet` changes the output only with `--wait`. The client’s `--timeout` limits waiting and collection, including downloads. On timeout the client exits 124 and leaves the job running. An incomplete download leaves the destination absent. The job’s `--time-limit` tells the worker when to end a job. Use `podly cluster cancel ID` to request cancellation.
+
+`wait --any` selects the earliest recorded finish time in Unix seconds. The lowest job ID breaks ties. JSON marks the selected job with `selected: true`. A batch lookup error returns exit code 3 and preserves the other job statuses. A blocked dependency returns exit code 5 when no other job can progress.
+
+### Replace a job
+
+**Give `resubmit ID` the complete new job.** Repeat the command, inputs, dependencies, image and resource options that the new job needs. Podly applies the same defaults as `submit`. For example, omitting `--worker` removes the worker restriction. Omitting `--image` selects the current cluster default. A queued replacement keeps the original queue position.
+
+The replacement gets a new ID. Waiting consumers of the original job follow the replacement. Consumer status shows the original and current producer IDs. JSON includes `resolved_after`, `replaced_by` and the finish time `finished_at` in Unix seconds. For a running job, wait or cancel first. To repeat a successful job, submit a new job. Check a lost job’s original worker before resubmitting. The original job might still run.
 
 If a submission loses the reply, check the job ID with `podly cluster status JOB_ID`. To repeat the same submission, copy the entire `--id JOB_ID@SERVER_ID` option from the error. Use the original files and settings. Podly rejects a retry on a different server. A fresh submission creates a separate job.
 

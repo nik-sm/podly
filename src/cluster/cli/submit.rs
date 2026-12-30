@@ -17,49 +17,26 @@ impl Client {
         if let Some(folder) = &options.collect {
             is_new(folder)?;
         }
-        let mut spec = if let Some(id) = &old {
-            let Reply::List { jobs, results, workers, names, .. } = self.ask(&Request::Look { job: id.clone() })?.0
-            else {
-                bail!("unexpected answer")
-            };
-            let job = jobs.into_iter().next().context("unknown job")?;
-            let mut spec: Spec =
-                serde_json::from_str(&job.spec).context("the original job settings are no longer available")?;
-            if spec.input.is_some() && results.first().is_some_and(|r| r.list.is_none()) {
-                ensure!(
-                    options.worktree.is_some() || !options.input.is_empty() || options.script.is_some(),
-                    "the original inputs were deleted. Supply --worktree or --input"
-                );
-                notice(format_args!("the original inputs were deleted. Using only the supplied files"));
-                spec.input = None;
-            }
-            let line = self.describe(job, results.into_iter().next(), &workers, &names);
-            if line.state == "lost" {
-                notice(format_args!("job {id} may still run on its original worker"));
-            }
-            spec
-        } else {
-            Spec::default()
-        };
-        if old.is_none() {
-            spec.project = project_id(&crate::config::WorkspaceLocation::locate(&std::env::current_dir()?).ws);
+        if let Some(id) = &old
+            && self.lookup(id)?.state == "lost"
+        {
+            notice(format_args!("job {id} may still run on its original worker"));
         }
+        let mut spec = Spec {
+            project: project_id(&crate::config::WorkspaceLocation::locate(&std::env::current_dir()?).ws),
+            replaces: old,
+            name: options.name,
+            resources: options.resources.into(),
+            timeout: options.time_limit,
+            after: options.after,
+            required: options.required,
+            ..Default::default()
+        };
         if let Some(label) = options.image {
             let Reply::ImageId(id) = self.ask(&Request::Resolve { project: spec.project.clone(), label })?.0 else {
                 bail!("unexpected answer")
             };
             spec.image = Some(id);
-        }
-        spec.replaces = old;
-        options.resources.apply(&mut spec.resources);
-        if options.time_limit.is_some() {
-            spec.timeout = options.time_limit;
-        }
-        if !options.after.is_empty() {
-            spec.after = options.after;
-        }
-        if !options.required.is_empty() {
-            spec.required = options.required;
         }
         for path in &spec.required {
             ensure!(crate::cluster::after::relative(path), "expected a file name relative to output/");
@@ -71,40 +48,14 @@ impl Client {
         }
         let mut capture = Capture::default();
 
-        if !options.mounts.is_empty() {
-            spec.runtime.mounts = options.mounts;
-        }
-        if options.shm_size.is_some() {
-            spec.runtime.shm_size = options.shm_size;
-        }
+        spec.runtime.mounts = options.mounts;
+        spec.runtime.shm_size = options.shm_size;
         let direct = options.entrypoint.is_some() || options.image_entrypoint;
-        let changed_command = direct || options.script.is_some() || options.cmd.is_some();
-        if let Some(name) = options.name {
-            spec.name = Some(name);
-            spec.automatic_name = false;
-        } else if spec.name.is_none() || changed_command && spec.automatic_name {
-            spec.name = None;
-            spec.automatic_name = true;
-        }
-        if changed_command {
-            spec.command_file = false;
-        }
         if direct {
-            ensure!(
-                !(options.image_entrypoint && options.entrypoint.is_some())
-                    && options.cmd.is_none()
-                    && options.script.is_none(),
-                "select a single command or entrypoint"
-            );
-            spec.bash = false;
-            spec.script.clear();
             spec.runtime.direct =
                 Some(crate::cluster::runtime::Direct { program: options.entrypoint, args: options.arguments });
         } else {
             ensure!(options.arguments.is_empty(), "arguments after -- need --entrypoint or --image-entrypoint");
-            if options.cmd.is_some() || options.script.is_some() {
-                spec.runtime.direct = None;
-            }
         }
         spec.runtime.check()?;
         match (options.cmd, options.script) {
@@ -123,10 +74,10 @@ impl Client {
                     spec.name = path.file_stem().and_then(|n| n.to_str()).map(str::to_owned);
                 }
             }
-            (None, None) if direct || spec.replaces.is_some() => {}
+            (None, None) if direct => {}
             _ => bail!("submit a script or use --cmd"),
         }
-        ensure!(!spec.bash || spec.command_file || !spec.script.trim().is_empty(), "the shell command cannot be blank");
+        ensure!(!spec.bash || !spec.script.trim().is_empty(), "the shell command cannot be blank");
         if spec.name.is_none() {
             spec.name =
                 spec.command_text()?.lines().find(|s| !s.trim().is_empty()).map(|s| s.chars().take(128).collect());
@@ -141,23 +92,9 @@ impl Client {
                 Some(crate::cluster::workspace::Workspace { name, worktree: project_id(&dir.canonicalize()?) });
         }
         if let Some(dir) = &options.worktree {
-            if spec.replaces.is_some() && options.exclude.is_empty() {
-                notice(format_args!(
-                    "refreshing the worktree without exclusions. Repeat --exclude for each path to omit"
-                ));
-            }
-            if let Some(space) = &mut spec.incremental {
-                space.worktree = project_id(&dir.canonicalize()?);
-            }
             for path in sources::worktree(dir, &options.exclude, &mut capture)? {
                 notice(format_args!("left out {path}, which is a repository of its own"));
             }
-        }
-        if let Some(input) = &spec.input {
-            self.inherit(input, &mut capture, options.worktree.is_some())?;
-        }
-        if changed_command {
-            capture.tree.0.remove("command");
         }
         let mut command = None;
         if spec.bash && spec.script.len() > 64 * 1024 {
@@ -168,10 +105,6 @@ impl Client {
             spec.command_file = true;
             spec.script.clear();
         }
-        ensure!(
-            !spec.command_file || capture.tree.0.contains_key("command"),
-            "the original command is missing. Supply --cmd or a script"
-        );
         ensure!(spec.resources.tags.iter().all(|t| !t.trim().is_empty()), "a job tag cannot be empty");
         spec.resources.check()?;
         crate::cluster::after::check_names(&spec.after, &capture.tree)?;
@@ -219,36 +152,6 @@ impl Client {
             return self.collect(&id, &folder, &[], options.timeout, options.json);
         }
         Ok(0)
-    }
-
-    /// Only fetch the manifest. Unchanged files stay on the server.
-    fn inherit(&mut self, list: &Content, capture: &mut Capture, worktree: bool) -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = Files::open(dir.path(), false)?;
-        if have(&mut self.0, vec![list.clone()])? != [list.size] {
-            ensure!(
-                worktree || !capture.tree.0.is_empty(),
-                "the original inputs are missing. Supply --worktree or --input"
-            );
-            notice(format_args!("the original inputs are missing. Using only the supplied files"));
-            return Ok(());
-        }
-        download(
-            vec![(list.clone(), 0)],
-            |parts| Ok(self.ask(&Request::Get(parts))?.1),
-            |part, bytes| store.put(std::slice::from_ref(part), bytes).map(|_| ()),
-        )
-        .context("cannot get the original inputs")?;
-        let mut tree = store.tree(list)?;
-        tree.0.retain(|name, _| {
-            if name == "worktree" || name.starts_with("worktree/") {
-                return !worktree;
-            }
-            let target = name.split('/').nth(1);
-            target.is_none_or(|n| !capture.tree.0.contains_key(&format!("input/{n}")))
-        });
-        capture.tree.0.extend(tree.0);
-        Ok(())
     }
 
     /// Send what the server does not have, and then the job. The server only

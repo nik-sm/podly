@@ -52,8 +52,6 @@ pub struct Spec {
     pub replaces: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub automatic_name: bool,
     #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
     #[serde(default)]

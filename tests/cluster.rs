@@ -1358,7 +1358,7 @@ fn build_once_pass_selected_results_to_multiple_workers_and_block_on_failure() {
 
 #[test]
 #[ignore = "requires rootless Podman and the podly base image"]
-fn resubmit_redirects_waiters_and_keeps_inputs_and_settings() {
+fn resubmit_redirects_waiters_and_takes_a_complete_new_job() {
     let mut lab = Lab::new();
     lab.serve("s1", "");
     lab.join("s1", "oak");
@@ -1400,27 +1400,45 @@ fn resubmit_redirects_waiters_and_keeps_inputs_and_settings() {
             "cat input/renamed >output/result",
         ],
     );
-    assert!(!lab.ask("s1", &["cluster", "resubmit", "--force", &first, "--after", &test]).status.success());
-    lab.run("s1", &["cluster", "resubmit", "--force", &first, "--id", &next, "--time-limit", "1m"]);
+    assert!(
+        !lab.ask("s1", &["cluster", "resubmit", "--force", &first, "--after", &test, "--cmd", "true"]).status.success()
+    );
+    assert!(!lab.ask("s1", &["cluster", "resubmit", &first, "--force"]).status.success());
+    lab.run(
+        "s1",
+        &[
+            "cluster",
+            "resubmit",
+            "--force",
+            &first,
+            "--id",
+            &next,
+            "--time-limit",
+            "1m",
+            "--require-output",
+            "missing",
+            "--cmd",
+            "true",
+        ],
+    );
+    let spec: serde_json::Value =
+        serde_json::from_str(&lab.run("s1", &["cluster", "status", &next, "--json"])).unwrap();
+    let spec = &spec["details"];
+    assert!(spec["input"].is_null());
+    assert_eq!(spec["resources"]["cpus"], 1);
+    assert_eq!(spec["env"], serde_json::json!({}));
     assert_eq!(lab.status("s1", "first").unwrap().reason, "replaced");
-    assert!(!lab.ask("s1", &["cluster", "resubmit", &first]).status.success());
+    assert!(!lab.ask("s1", &["cluster", "resubmit", &first, "--cmd", "true", "--force"]).status.success());
     lab.work("oak", 2, "");
     assert_eq!(lab.collect("s1", "next", "failed").status.code(), Some(1));
     assert!(lab.status("s1", "next").unwrap().reason.contains("missing required output"));
     assert_eq!(lab.status("s1", "test").unwrap().state, "blocked");
-    let args = [
-        "cluster",
-        "resubmit",
-        &next,
-        "--id",
-        &fixed,
-        "--cmd",
-        r#"echo "$PODLY_TASK_ID $VAL $PODLY_CPUS $(cat input/src)" >output/app"#,
-    ];
+    let args =
+        ["cluster", "resubmit", &next, "--id", &fixed, "--cmd", r#"echo "$PODLY_TASK_ID $PODLY_CPUS" >output/app"#];
     lab.run("s1", &args);
     lab.run("s1", &args);
     assert!(lab.collect("s1", "test", "ok").status.success());
-    assert_eq!(fs::read_to_string(lab.path("ok/result")).unwrap(), format!("{fixed} it's ok 2 unchanged\n"));
+    assert_eq!(fs::read_to_string(lab.path("ok/result")).unwrap(), format!("{fixed} 1\n"));
     let changed: serde_json::Value =
         serde_json::from_str(&lab.run("s1", &["cluster", "status", &fixed, "--json"])).unwrap();
     assert!(changed["name"].as_str().unwrap().starts_with("echo "));
@@ -1436,9 +1454,9 @@ fn resubmit_redirects_waiters_and_keeps_inputs_and_settings() {
             serde_json::from_str(&lab.run("s1", &[&["cluster", "status", "--json"][..], &extra].concat())).unwrap();
         assert_eq!(rows[0]["id"], test);
     }
-    assert!(!lab.ask("s1", &["cluster", "resubmit", &fixed]).status.success());
+    assert!(!lab.ask("s1", &["cluster", "resubmit", &fixed, "--cmd", "true"]).status.success());
     for (machine, args, message) in [
-        ("s1", vec!["resubmit", &fixed], "successful job"),
+        ("s1", vec!["resubmit", &fixed, "--cmd", "true"], "successful job"),
         ("s1", vec!["submit", "--after", "unknown", "--cmd", "true"], "unknown upstream"),
         ("s1", vec!["submit", "--after", &format!("{fixed}/missing"), "--cmd", "true"], "missing"),
         ("s1", vec!["submit", "--id", &fixed, "--cmd", "false"], "another job"),
@@ -1570,7 +1588,7 @@ fn unmatched_submissions_fail_unless_forced_and_busy_workers_still_match() {
     let out = lab.ask("s1", &[&submit[..], &["--force"]].concat());
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("No worker online"));
-    assert!(!lab.ask("s1", &["cluster", "resubmit", &id]).status.success());
+    assert!(!lab.ask("s1", &["cluster", "resubmit", &id, "--cmd", "true"]).status.success());
     lab.work("oak", 2, "");
     lab.started("one");
     let out = lab.ask("s1", &["cluster", "submit", "--cmd", "true", "--cpus", "4"]);
@@ -1690,7 +1708,7 @@ fn two_real_sandboxes_only_control_their_own_jobs() {
             r#"
         test "$(podly cluster status --all --json)" = '[]'
         test "$(podly cluster cleanup --older-than 0s --yes --logs --json)" = '[]'
-        for command in 'invite' 'remove oak' 'status {id}' 'cancel {id}' 'logs {id}' 'resubmit {id}' 'cleanup {id}' 'collect {id}' 'submit --force --cmd true --after {id}'; do
+        for command in 'invite' 'remove oak' 'status {id}' 'cancel {id}' 'logs {id}' 'resubmit {id} --cmd true' 'cleanup {id}' 'collect {id}' 'submit --force --cmd true --after {id}'; do
             if podly cluster $command; then echo "allowed $command"; exit 1; fi
         done
         podly cluster submit --force --wait --cmd true
@@ -1875,7 +1893,7 @@ fn a_copied_assignment_does_not_reserve_capacity_after_a_worker_moves() {
     wait("the copied job is lost", || lab.run("s2", &["cluster", "status", "--all"]).contains("lost").then_some(()));
     lab.run("s2", &["cluster", "submit", "--wait", "--timeout", "12", "--cmd", "true"]);
     assert_eq!(lab.seen("starts", "once"), 0);
-    lab.run("s2", &["cluster", "resubmit", &id, "--wait", "--timeout", "12"]);
+    lab.run("s2", &["cluster", "resubmit", &id, "--cmd", "echo once >>/witness/starts", "--wait", "--timeout", "12"]);
     assert_eq!(lab.seen("starts", "once"), 1);
 }
 
@@ -2080,9 +2098,12 @@ fn resubmission_applies_only_the_exclusions_given_with_the_new_worktree() {
         &["cluster", "submit", "--force", "--cmd", "test -f worktree/bar", "--worktree", dir, "--exclude", "bar"],
     );
     assert_eq!(lab.ask("s1", &["cluster", "wait", &first]).status.code(), Some(1));
-    let second = lab.run("s1", &["cluster", "resubmit", &first, "--worktree", dir, "--exclude", "bar"]);
+    let second = lab.run(
+        "s1",
+        &["cluster", "resubmit", &first, "--cmd", "test -f worktree/bar", "--worktree", dir, "--exclude", "bar"],
+    );
     assert_eq!(lab.ask("s1", &["cluster", "wait", &second]).status.code(), Some(1));
-    lab.run("s1", &["cluster", "resubmit", &second, "--worktree", dir, "--wait"]);
+    lab.run("s1", &["cluster", "resubmit", &second, "--cmd", "test -f worktree/bar", "--worktree", dir, "--wait"]);
 }
 
 #[test]

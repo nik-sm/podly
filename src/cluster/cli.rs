@@ -144,7 +144,6 @@ pub enum ClusterCommand {
     /// A job reserves 1 CPU, 4 GB RAM, 1 GB scratch space and no GPU by default.
     /// Use --cpus and --ram-gb for parallel builds. A busy worker can accept a
     /// queued job. With no matching online worker, submission requires --force.
-    #[command(group(clap::ArgGroup::new("source").required(true).args(["script","cmd","entrypoint","image_entrypoint"])))]
     #[command(after_help = "Examples:
   podly cluster submit --cmd 'echo hello'
   podly cluster submit ./run.py
@@ -162,12 +161,14 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     Submit(Box<Submission>),
     /// Replace a queued, unsuccessful or lost job. Downstream jobs follow the replacement.
     ///
-    /// Podly prints a new ID and keeps unchanged settings, images and inputs.
-    /// Each --worktree selects files again. Repeat every --exclude you want.
-    /// To refresh a separate script too, use resubmit ID --worktree . ./run.sh.
-    /// New --after, --tag, --mount and --require-output lists replace the old lists.
-    /// A queued job keeps its place. Supply missing inputs again after disk loss.
-    /// Check a lost worker before resubmitting. The original job might still run.
+    /// Specify the complete job as for submit. Podly uses the current files,
+    /// image and defaults. Repeat every option the replacement needs.
+    /// A queued replacement keeps the original place. Check a lost worker
+    /// before resubmitting. The original job might still run.
+    #[command(
+        override_usage = "podly cluster resubmit <ID> [OPTIONS] <SCRIPT|--cmd COMMAND|--entrypoint PATH|--image-entrypoint> [-- <ARG>...]"
+    )]
+    #[command(after_help = "Example:\n  podly cluster resubmit ID --worktree . --exclude bar --cpus 4 ./run.sh")]
     Resubmit {
         /// Job to replace
         #[arg(value_name = "ID")]
@@ -328,33 +329,25 @@ pub struct ResourceOptions {
     pub exclusive: bool,
 }
 
-impl ResourceOptions {
-    fn apply(self, r: &mut super::placement::Request) {
-        r.cpus = self.cpus.unwrap_or(r.cpus);
-        r.ram_gb = self.ram_gb.unwrap_or(r.ram_gb);
-        r.scratch_gb = self.scratch_gb.unwrap_or(r.scratch_gb);
-        r.gpus = self.gpus.unwrap_or(r.gpus);
-        if r.gpus == 0 && self.gpus.is_some() {
-            r.gpu_model = None;
-            r.gpu_memory_gb = None;
+impl From<ResourceOptions> for super::placement::Request {
+    fn from(options: ResourceOptions) -> Self {
+        let defaults = Self::default();
+        Self {
+            cpus: options.cpus.unwrap_or(defaults.cpus),
+            ram_gb: options.ram_gb.unwrap_or(defaults.ram_gb),
+            scratch_gb: options.scratch_gb.unwrap_or(defaults.scratch_gb),
+            gpus: options.gpus.unwrap_or(defaults.gpus),
+            gpu_model: options.gpu_model,
+            gpu_memory_gb: options.gpu_memory_gb,
+            worker: options.worker,
+            tags: options.tags,
+            exclusive: options.exclusive,
         }
-        if let Some(model) = self.gpu_model {
-            r.gpu_model = Some(model);
-        }
-        if let Some(memory) = self.gpu_memory_gb {
-            r.gpu_memory_gb = Some(memory);
-        }
-        if let Some(worker) = self.worker {
-            r.worker = Some(worker);
-        }
-        if !self.tags.is_empty() {
-            r.tags = self.tags;
-        }
-        r.exclusive |= self.exclusive;
     }
 }
 
 #[derive(Debug, clap::Args)]
+#[command(group(clap::ArgGroup::new("source").required(true).args(["script","cmd","entrypoint","image_entrypoint"])))]
 pub struct Submission {
     /// Reuse a private workspace for this --worktree. Builds start clean by default.
     ///
