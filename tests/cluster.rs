@@ -60,11 +60,12 @@ impl Lab {
         let (podman, witness) = (podman.display(), dir.path().join("witness"));
         let text = format!(
             "#!/bin/sh
+if [ -e {0}/unclear ] && [ \"$1\" != run ]; then exit 125; fi
 if [ \"$1\" = run ]; then
     shift
     for arg; do shift; [ \"$arg\" = \"$WITHOUT\" ] || set -- \"$@\" \"$arg\"; done
     case \"$*\" in *--name=podlyjob-check-*) echo 'diagnostic before container startup' >&2;; esac
-    exec {podman} run --volume={}:/witness \"$@\"
+    exec {podman} run --volume={0}:/witness \"$@\"
 fi
 exec {podman} \"$@\"
 ",
@@ -543,7 +544,7 @@ fn a_job_ends_whatever_happens_to_its_processes() {
         assert!(Command::new("kill").arg("-9").args(processes).status().unwrap().success());
     };
     std::thread::scope(|scope| {
-        for victim in ["helper", "podman", "both", "container", "shutdown", "nothing"] {
+        for victim in ["helper", "podman", "both", "container", "shutdown", "unclear", "leftover", "nothing"] {
             scope.spawn(move || {
                 let mut lab = Lab::new();
                 lab.serve("s1", "");
@@ -553,6 +554,14 @@ fn a_job_ends_whatever_happens_to_its_processes() {
                 if victim == "shutdown" {
                     // A job that ends well when it is told to stop. That is no success.
                     let script = format!("echo {id} >>/witness/starts\ntrap 'exit 0' TERM\nsleep 30 & wait");
+                    lab.run("s1", &["cluster", "submit", "--force", "--id", &lab.id(&id), "--cmd", &script]);
+                } else if victim == "leftover" {
+                    // A process of its own session, which ignores the signal to stop.
+                    let script = format!(
+                        "echo {id} >>/witness/starts
+                        setsid sh -c \"trap '' TERM; while :; do echo {id} >>/witness/alive; sleep 0.1; done\" &
+                        sleep 1; echo {id} >>/witness/ends"
+                    );
                     lab.run("s1", &["cluster", "submit", "--force", "--id", &lab.id(&id), "--cmd", &script]);
                 } else {
                     assert!(lab.submit("s1", &id, 10).status.success());
@@ -576,10 +585,27 @@ fn a_job_ends_whatever_happens_to_its_processes() {
                         let name = format!("podlyjob-{full}");
                         assert!(Command::new("podman").args(["rm", "-f", "-t0", &name]).status().unwrap().success());
                     }
+                    "unclear" => {
+                        // Podman answers nothing useful until long after the job has ended.
+                        let marker = lab.path("witness/unclear");
+                        fs::write(&marker, "").unwrap();
+                        wait("the job ends", || (lab.seen("ends", &id) > 0).then_some(()));
+                        sleep(Duration::from_secs(2));
+                        assert_eq!(lab.status("s1", &id).unwrap().state, "running", "nobody can know that it is over");
+                        fs::remove_file(marker).unwrap();
+                    }
+                    "leftover" => {
+                        wait("the job is over", || lab.status("s1", &id).filter(|s| s.state != "running"));
+                        let alive = lab.seen("alive", &id);
+                        sleep(Duration::from_millis(500));
+                        assert!(alive > 0 && lab.seen("alive", &id) == alive, "something still runs");
+                        assert!(succeeded(&lab.status("s1", &id).unwrap()));
+                        return;
+                    }
                     _ => {}
                 }
                 let end = lab.end("s1", &id, 10);
-                assert_eq!(succeeded(&end), victim == "nothing", "{victim}: {end:?}");
+                assert_eq!(succeeded(&end), matches!(victim, "nothing" | "unclear"), "{victim}: {end:?}");
             });
         }
     });
@@ -599,8 +625,9 @@ fn a_job_ends_when_it_is_canceled_or_takes_too_long() {
             &["cluster", "submit", "--force", "--id", &lab.id(name), "--time-limit", timeout, "--cmd", &script],
         );
     };
-    submit("slow", "2", "trap 'exit 0' TERM; sleep 30 & wait");
-    submit("unwanted", "60", "trap 'exit 0' TERM; sleep 30 & wait");
+    // Both can still save something.
+    submit("slow", "2", "trap 'sleep 1; echo slow >>/witness/saved; exit 0' TERM; sleep 30 & wait");
+    submit("unwanted", "60", "trap 'sleep 1; echo unwanted >>/witness/saved; exit 0' TERM; sleep 30 & wait");
     submit("never", "60", "");
     lab.started("unwanted");
     lab.run("s1", &["cluster", "cancel", &lab.id("never")]);
@@ -616,6 +643,7 @@ fn a_job_ends_when_it_is_canceled_or_takes_too_long() {
         end("never"),
         Status { state: "not started".into(), reason: "canceled".into(), cause: "canceled".into() }
     );
+    assert_eq!((lab.seen("saved", "slow"), lab.seen("saved", "unwanted")), (1, 1));
     assert!(!lab.ask("s1", &["cluster", "cancel", &lab.id("never")]).status.success());
     // Nothing is left of the processes that the worker started.
     let worker = lab.running.iter().find(|(name, _)| name == "oak").unwrap().1.id();

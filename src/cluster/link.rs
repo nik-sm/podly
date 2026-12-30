@@ -285,7 +285,9 @@ pub fn ask<Q: Serialize, R: DeserializeOwned>(
         && let Some(path) = member.addresses.strip_prefix("unix:")
     {
         let stream =
-            std::os::unix::net::UnixStream::connect(path).context("cannot reach this project's cluster socket")?;
+            std::os::unix::net::UnixStream::connect(path).context(
+            "cannot reach this project's cluster socket. If the server runs, run podly stop and podly run --cluster on the host",
+        )?;
         let mut caller = Caller::local(stream)?;
         caller.answer(request, body)?;
         return caller.request(true).context(Unanswered);

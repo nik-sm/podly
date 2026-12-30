@@ -285,7 +285,7 @@ impl Containers {
     pub(super) fn stop_in(folder: &Path, id: &str, why: &End) -> Result<Child> {
         note_stop(folder, why)?;
         let mut remove = Command::new("podman");
-        remove.args(["rm", "--force", "--time=10", &name(id)]);
+        remove.args(["rm", "--force", GRACE, &name(id)]);
         remove.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         remove.spawn().context("cannot run Podman")
     }
@@ -428,6 +428,8 @@ fn recorded_end(folder: &Path) -> Result<End> {
 }
 
 pub(super) const LATE: &str = "stopped at its time limit";
+/// A job can save something after SIGTERM, whoever stops it.
+const GRACE: &str = "--time=10";
 
 /// The first reason counts, and none if the job ended just in time.
 pub(super) fn note_stop(folder: &Path, why: &End) -> Result<()> {
@@ -474,6 +476,8 @@ fn run_args(
         "--http-proxy=false",
         "--network=none",
         "--read-only",
+        // By default Podman makes a volume for each VOLUME of the image, and keeps it.
+        "--image-volume=tmpfs",
         "--cap-drop=all",
         "--security-opt=no-new-privileges",
         "--userns=keep-id",
@@ -518,7 +522,7 @@ pub fn help(folder: &Path, args: &[String], stop: &AtomicBool, limit: Option<u32
                 let late = End::failed(Cause::TimedOut, LATE);
                 while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(delay) {
                     let _ = note_stop(folder, &late);
-                    let _ = podman(&["rm", "--force", "--time=0", &name(id)]);
+                    let _ = podman(&["rm", "--force", GRACE, &name(id)]);
                     delay = Duration::from_millis(100);
                 }
             });
@@ -745,7 +749,13 @@ mod tests {
         let folder = dir.path().join("brisk-fern-1");
         fs::create_dir(&folder)?;
         let args = run_args("brisk-fern-1", &folder, "image", None, None)?;
-        for needed in ["--network=none", "--read-only", "--cap-drop=all", "--security-opt=no-new-privileges"] {
+        for needed in [
+            "--network=none",
+            "--read-only",
+            "--image-volume=tmpfs",
+            "--cap-drop=all",
+            "--security-opt=no-new-privileges",
+        ] {
             assert!(args.iter().any(|arg| arg == needed), "{needed}");
         }
         assert!(args.ends_with(&["image".into(), "/job/script".into()]));
