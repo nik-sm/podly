@@ -127,22 +127,38 @@ def network_file_systems(podly):
             assert code == 124 and "listening" in text, (folder, code, text)
 
 
+def mount_nfs(oak, elm):
+    for host in (oak, elm):
+        host.machine.do(": >/etc/resolv.conf")
+    oak.machine.do("""mkdir -p /export && chown dev /export
+        echo '/export 10.7.0.0/24(rw,sync,no_subtree_check,fsid=0)' >/etc/exports && systemctl start nfs-server""")
+    elm.machine.do("mkdir /mnt/jobs && mount -t nfs4 10.7.0.1:/ /mnt/jobs")
+
+
 def shared_volume(podly):
-    """A real NFS volume at different paths on the server and the worker."""
+    """Enable shared storage on a foreground cluster, then lose and restore the NFS mount."""
     with Lab(podly) as lab:
         oak, elm = [Podly(machine) for machine in lab.machines("oak", "elm")]
+        mount_nfs(oak, elm)
         for person in (oak, elm):
-            person.machine.do(": >/etc/resolv.conf")
             person.set_up()
-        oak.machine.do("""mkdir -p /export && chown dev /export
-            echo '/export 10.7.0.0/24(rw,sync,no_subtree_check,fsid=0)' >/etc/exports && systemctl start nfs-server""")
-        elm.machine.do("mkdir /mnt/jobs && mount -t nfs4 10.7.0.1:/ /mnt/jobs")
-        oak.start(f"podly cluster init --image {IMAGE} --shared-data /export", "server.log")
+        init = f"podly cluster init --image {IMAGE}"
+        # A background shell command otherwise ignores Ctrl-C.
+        pid = oak.do(f"setsid env --default-signal=INT {init} >server.log 2>&1 </dev/null & echo $!")
         wait("server online", lambda: oak.machine.ask("podly cluster status", user="dev")[0] == 0)
+        elm.join(oak)
+        elm.work()
+        elm.do("podly worker stop --drain --wait")
+        oak.do(f"kill -INT {pid}")
+        wait("server stopped", lambda: oak.machine.ask("podly cluster status", user="dev")[0] != 0)
+        oak.start(f"{init} --shared-data /export", "server.log")
+        wait("server online", lambda: oak.machine.ask("podly cluster status", user="dev")[0] == 0)
+        elm.do("podly cluster join --no-start --shared-data /mnt/jobs", text=oak.do("podly cluster invite") + "\n")
+        assert "/mnt/jobs" in elm.do("podly worker doctor")
+        elm.start("podly worker start", "worker.log")
+        wait("worker offers capacity", lambda: "online" in oak.do("podly cluster workers"))
         oak.do("podly cluster config set shared-output-gb 200")
         oak.do("echo data >/export/data/example")
-        elm.do("podly cluster join --no-start --shared-data /mnt/jobs", text=oak.do("podly cluster invite") + "\n")
-        elm.work()
         oak.do(f"""podly cluster submit --force --id {oak.token("writer")} --cmd 'cat /shared/data/example > /shared-output/file'""")
         wait("writer succeeds", lambda: oak.state("writer") == "succeeded")
         assert oak.do("cat /export/output/writer/file") == "data"
@@ -409,6 +425,20 @@ def services(podly):
             elm.do("podly worker start --runtime default --save")
             wait("ready after start",lambda: "2/2" in oak.do("podly cluster workers"))
             assert "runtime default" in elm.do("podly worker doctor")
+            # Enable shared storage on the installed cluster.
+            mount_nfs(oak, elm)
+            elm.do("podly worker stop --drain --wait")
+            oak.do("systemctl --user stop podly-server.service")
+            oak.do(install + " --shared-data /export")
+            elm.do("podly cluster join --no-start --shared-data /mnt/jobs", text=oak.do("podly cluster invite") + "\n")
+            code, text = elm.machine.ask("podly worker doctor --json 2>/dev/null", user="dev")
+            checks = {item["name"]: item for item in json.loads(text)}
+            assert code == 1 and [name for name, item in checks.items() if not item["ok"]] == ["worker service"], text
+            assert "is-active" in checks["worker service"]["detail"], text
+            assert "/mnt/jobs" in checks["shared volume"]["detail"], text
+            elm.do("podly worker start")
+            assert "/mnt/jobs" in elm.do("podly worker doctor")
+            wait("service offers capacity", ready)
             for host in (elm, oak):
                 host.do("podly cluster uninstall-services")
                 assert host.do("cat .config/systemd/user/other.service") == "untouched"
