@@ -6,7 +6,7 @@ CONSTANT Fault
 VARIABLES journal, copied, reported, spec, delivered, decision
 vars == <<journal,copied,reported,spec,delivered,decision>>
 Init ==
-    /\ journal \in {"absent","open","sending","deleted"}
+    /\ journal \in {"absent","open","sending","deleted","returnedToSuccessor"}
     /\ copied = FALSE /\ reported = FALSE /\ spec = FALSE
     /\ delivered = FALSE /\ decision = "none"
 Copy ==
@@ -27,13 +27,16 @@ Decide ==
           IF spec \/ Fault = "partial" THEN "reserve" ELSE "defer"
        [] journal = "absent" -> IF Fault = "copy" THEN "reserve" ELSE "lost"
        [] delivered -> "ready"
-       [] journal = "sending" \/ Fault = "wait" -> "wait"
+       \* The job's original server can also be missing files, after
+       \* the worker returned results to a successor, then came back.
+       [] journal = "sending" \/ Fault = "wait"
+          \/ (journal = "returnedToSuccessor" /\ Fault = "origin") -> "wait"
        [] OTHER -> "lost"
     /\ UNCHANGED <<journal,copied,reported,spec,delivered>>
 Next == Copy \/ Report \/ Details \/ Deliver \/ Decide
 Spec == Init /\ [][Next]_vars
 Safe == /\ decision = "reserve" => (journal = "open" /\ spec)
         /\ decision = "wait" => journal = "sending"
-        /\ decision = "lost" => journal \in {"absent","deleted"}
+        /\ decision = "lost" => journal \in {"absent","deleted","returnedToSuccessor"}
         /\ decision = "ready" => delivered
 =======================================================================

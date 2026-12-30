@@ -78,7 +78,7 @@ for fault in skip age; do
     run_tlc Affinity Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Recovery Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
-for fault in copy partial wait; do
+for fault in copy partial wait origin; do
     run_tlc Recovery Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Membership Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
