@@ -135,6 +135,7 @@ pub enum ClusterCommand {
     ///
     /// For retirement, run podly worker stop --drain --wait on the worker.
     /// The server refuses removal for 10 seconds after the last worker report.
+    /// A restart protects existing registrations for another 10 seconds.
     /// Removal marks unfinished jobs lost. A disconnected machine can still
     /// run jobs and write shared output. Removal leaves shared files in place.
     Remove {

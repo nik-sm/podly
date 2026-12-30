@@ -334,6 +334,8 @@ struct Service {
     /// Whoever refers to files makes sure that nobody deletes them meanwhile.
     using: RwLock<()>,
     workers: Mutex<HashMap<String, Seen>>,
+    initial_workers: Vec<String>,
+    started: Instant,
     strangers: Mutex<HashMap<IpAddr, usize>>,
 }
 
@@ -369,6 +371,7 @@ pub fn serve(
     let outputs = folder.join("outputs");
     fs::create_dir_all(&outputs)?;
     let files = Files::open(&folder.join("files"), true)?;
+    let initial_workers = server.machines()?;
     let (server, workers, strangers) = (Mutex::new(server), Mutex::default(), Mutex::default());
     let using = RwLock::default();
     let service = Arc::new(Service {
@@ -385,6 +388,8 @@ pub fn serve(
         files,
         using,
         workers,
+        initial_workers,
+        started: Instant::now(),
         strangers,
     });
     service.clone().recover_files()?;
@@ -656,11 +661,20 @@ impl Service {
                 // Sync checks the membership and records contact under this same lock.
                 let mut server = self.server.lock();
                 let mut reports = self.workers.lock();
-                ensure!(
-                    reports.get(&name).is_none_or(|seen| seen.last.elapsed() >= ONLINE),
-                    "{name} is online. Run podly worker stop --wait on {name} to cancel jobs or podly worker stop --drain --wait to finish them. Wait {} seconds after the last report before removal",
-                    ONLINE.as_secs()
-                );
+                if let Some(report) = reports.get(&name) {
+                    ensure!(
+                        report.last.elapsed() >= ONLINE,
+                        "{name} is online. Run podly worker stop --wait on {name} to cancel jobs or podly worker stop --drain --wait to finish them. Wait {} seconds after the last report before removal",
+                        ONLINE.as_secs()
+                    );
+                } else {
+                    // A restart loses report times for existing registrations.
+                    ensure!(
+                        self.started.elapsed() >= ONLINE || !self.initial_workers.contains(&name),
+                        "no report from {name} since the server restart. Wait {} seconds after restart before removal",
+                        ONLINE.as_secs()
+                    );
+                }
                 let ids: Vec<_> =
                     server.names()?.into_iter().filter_map(|(id, worker)| (worker == name).then_some(id)).collect();
                 let assignments = server.granted(&ids)?.into_iter().map(|job| job.id).collect();

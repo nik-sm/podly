@@ -162,7 +162,7 @@ Keep the shared filesystem mounted at a stable path while Podman creates contain
 
 ## Retire a worker
 
-For maintenance, stop the worker and keep the registration. For retirement, run `podly worker stop --drain --wait` on the worker. To cancel the jobs, use `podly worker stop --wait`. After the worker stops, wait for `podly cluster workers` to show the worker offline. On the server, run `podly cluster remove NAME` to revoke the registration and free the name. The server refuses removal for ten seconds after the last worker report.
+For maintenance, stop the worker and keep the registration. For retirement, run `podly worker stop --drain --wait` on the worker. To cancel the jobs, use `podly worker stop --wait`. After the worker stops, wait for `podly cluster workers` to show the worker offline. On the server, run `podly cluster remove NAME` to revoke the registration and free the name. The server refuses removal for ten seconds after the last worker report. A restart protects existing registrations for ten seconds even if the worker list shows `registered`. Each new report starts another ten-second interval. A worker registered after startup with `--no-start` can be removed immediately before the first report.
 
 Use removal after permanent machine loss or a reinstall. A disconnected worker can still run jobs and write to the shared volume. The server marks unfinished assignments lost. Removal leaves shared files in place. Check the original machine before resubmitting work. If the original machine returns, rejoin the worker with the original state directory to report surviving jobs and results.
 

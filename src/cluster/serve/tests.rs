@@ -7,6 +7,7 @@ use crate::cluster::{
 fn service(folder: &Path) -> Arc<Service> {
     let (server, key) = Server::open(&folder.join("server.db")).unwrap();
     let (addresses, outputs) = ("here:1".into(), folder.into());
+    let initial_workers = server.machines().unwrap();
     let (server, workers, strangers) = (Mutex::new(server), Mutex::default(), Mutex::default());
     let (files, using) = (Files::open(&folder.join("files"), true).unwrap(), RwLock::default());
     Arc::new(Service {
@@ -23,6 +24,8 @@ fn service(folder: &Path) -> Arc<Service> {
         files,
         using,
         workers,
+        initial_workers,
+        started: Instant::now(),
         strangers,
     })
 }

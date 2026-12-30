@@ -109,6 +109,7 @@ The server can assign replacement B while worker Oak is offline. Original job A 
 |---|---|---|
 | A returning build no longer has the latest grant and another build starts | Workspace `rejoin`, `journal` | `a_returning_build_blocks_new_grants_even_after_another_worker_finished_a_build` and [the grant tests](../../src/cluster/workspace.rs) |
 | An incomplete journal changes registration before sending details | Workspace `membership` | [The partial recovery test](../../src/cluster/serve/tests.rs) |
+| A restart loses report times and permits immediate removal | Rejoin `restart` | `a_server_restart_guards_existing_registrations_and_a_new_report_extends_the_guard` |
 | The server removes a worker with a recent report | Rejoin `online` | `a_job_is_lost_if_its_worker_is_gone_for_good` |
 | An earlier grant starts a canceled job | Batch `early` | `a_mixed_reply_cancels_preparation_before_launch_in_either_order` |
 | A successor reports a false dependency failure or follows the wrong edges during replacement | Producers `traverse`, `cycle`, `canceled` | `a_successor_uses_the_recorded_producer_and_waits_for_the_surviving_job` |

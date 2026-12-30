@@ -178,7 +178,14 @@ exec {podman} \"$@\"
                 serde_json::from_str(&self.run(server, &["cluster", "workers", "--json"])).unwrap();
             workers.iter().any(|w| w["name"] == worker && w["online"] == false).then_some(())
         });
-        let result = self.ask(server, &["cluster", "remove", worker]);
+        let result = wait("the server has had time to hear from existing workers", || {
+            let result = self.ask(server, &["cluster", "remove", worker]);
+            if !result.status.success() && String::from_utf8_lossy(&result.stderr).contains("server restart") {
+                sleep(Duration::from_millis(200));
+                return None;
+            }
+            Some(result)
+        });
         assert!(result.status.success(), "{result:?}");
         String::from_utf8(result.stderr).unwrap()
     }
@@ -567,6 +574,36 @@ fn an_old_server_that_goes_on_does_no_harm() {
     lab.work("elm", 1, "");
     assert!(succeeded(&lab.end("s1", "second", 1)));
     assert_eq!(lab.status("s2", "second").unwrap().state, "lost");
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_server_restart_guards_existing_registrations_and_a_new_report_extends_the_guard() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.join("s1", "elm");
+    lab.work("oak", 1, "");
+    wait("oak reports", || lab.run("s1", &["cluster", "workers"]).contains("online").then_some(()));
+    lab.kill("oak");
+    lab.kill("s1");
+
+    let start = Instant::now();
+    lab.serve("s1", "");
+    let denied = lab.ask("s1", &["cluster", "remove", "oak"]);
+    assert!(
+        !denied.status.success() && String::from_utf8_lossy(&denied.stderr).contains("server restart"),
+        "{denied:?}"
+    );
+    lab.join("s1", "pine");
+    lab.run("s1", &["cluster", "remove", "pine"]);
+    lab.work("oak", 1, "");
+    wait("oak reports again", || lab.run("s1", &["cluster", "workers"]).contains("online").then_some(()));
+    lab.remove_offline("s1", "elm");
+    assert!(start.elapsed() >= Duration::from_secs(10));
+    lab.kill("oak");
+    let denied = lab.ask("s1", &["cluster", "remove", "oak"]);
+    assert!(!denied.status.success() && String::from_utf8_lossy(&denied.stderr).contains("online"), "{denied:?}");
 }
 
 #[test]
@@ -2663,7 +2700,7 @@ fn a_surviving_build_keeps_its_workspace_and_identity_after_a_server_change_and_
     fs::write(repo.join("file"), "source").unwrap();
     let args = ["cluster", "submit", "--force", "--worktree", repo.to_str().unwrap(), "--incremental", "game"];
     let first = lab.id("first");
-    lab.run("s1", &[&args[..],&["--id",&first,"--time-limit","25s","--cmd",
+    lab.run("s1", &[&args[..],&["--id",&first,"--time-limit","60s","--cmd",
         "echo first >>/witness/starts; while ! test -f /witness/release; do sleep 0.1; done; echo ok >output/game"]].concat());
     lab.started("first");
     lab.kill("oak");
@@ -2676,7 +2713,7 @@ fn a_surviving_build_keeps_its_workspace_and_identity_after_a_server_change_and_
     lab.kill("s2");
     lab.serve("s2", "");
     assert_eq!(lab.status("s2", "first").unwrap().state, "running");
-    lab.run("s2", &["cluster", "remove", "oak"]);
+    lab.remove_offline("s2", "oak");
     lab.join_as("s2", "elm", "oak");
     lab.work("elm", 2, "");
     assert_eq!(lab.status("s2", "first").unwrap().state, "lost");
