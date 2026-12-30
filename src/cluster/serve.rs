@@ -1307,6 +1307,31 @@ mod tests {
     }
 
     #[test]
+    fn a_page_of_large_grants_leaves_room_for_changes_and_the_next_page_progresses() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let service = service(dir.path());
+        let oak = member(&service, "oak", Role::Machine);
+        let spec = serde_json::to_string(&Spec { script: "x".repeat(1 << 20), ..Default::default() })?;
+        {
+            let mut server = service.server.lock();
+            let id = server.id().to_owned();
+            for job in ["a", "b", "c", "d", "e"] {
+                server.submit(&id, job, &spec)?;
+            }
+        }
+        let reply = service.sync(&oak, sync(5))?;
+        assert!(serde_json::to_vec(&reply)?.len() < 16 << 20);
+        let Reply::Work { jobs, list, seen } = reply else { panic!("expected work") };
+        assert_eq!(ids(&jobs), ["a", "b", "c"]);
+        assert_eq!(ids(&list), ids(&jobs));
+        let open = jobs.into_iter().map(|j| j.id).collect();
+        let (next, changes) = work(&service, &oak, Sync { open, seen, ..sync(5) });
+        assert_eq!(ids(&next), ["d", "e"]);
+        assert_eq!(ids(&changes), ids(&next));
+        Ok(())
+    }
+
+    #[test]
     fn prefer_the_recent_worker_only_while_eligible_and_within_grace() -> Result<()> {
         for scenario in ["elapsed", "offline", "ineligible", "failed", "image", "available"] {
             let dir = tempfile::tempdir()?;
