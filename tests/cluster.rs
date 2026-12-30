@@ -3084,3 +3084,47 @@ fn repeated_job_ids_reject_the_whole_batch_and_blocked_follow_reports_the_produc
     assert!(logs.stdout.is_empty());
     assert!(String::from_utf8_lossy(&logs.stderr).contains(&a));
 }
+
+#[test]
+fn a_forced_job_shows_all_matching_constraints_and_unknown_images_explain_the_default() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "");
+    let id = lab.run(
+        "s1",
+        &[
+            "cluster",
+            "submit",
+            "--cmd",
+            "true",
+            "--worker",
+            "oak",
+            "--tag",
+            "compiler",
+            "--tag",
+            "cpp,rust",
+            "--gpus",
+            "1",
+            "--gpu-model",
+            "L4",
+            "--gpu-memory-gb",
+            "8",
+            "--exclusive",
+            "--force",
+        ],
+    );
+    let status = lab.run("s1", &["cluster", "status", &id]);
+    for what in [
+        "Required worker oak",
+        "Required tag compiler",
+        "Required tag cpp,rust",
+        "GPU model L4",
+        "Minimum memory per GPU 8 GB",
+        "Exclusive use",
+    ] {
+        assert!(status.contains(what), "{status}");
+    }
+    let bad = lab.ask("s1", &["cluster", "submit", "--force", "--cmd", "true", "--image", "missing"]);
+    let why = String::from_utf8_lossy(&bad.stderr);
+    assert!(why.contains("cluster sandbox") && why.contains("cluster default"), "{why}");
+}

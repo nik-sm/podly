@@ -86,25 +86,7 @@ fn job_view(client: &mut Client, id: &str, view: &View) -> Result<Vec<String>> {
         0 => {
             let job = client.lookup(id)?;
             rows.push(summary(&job));
-            if let Some(s) = job.details.as_ref() {
-                let command = s.command_text()?;
-                let r = &s.resources;
-                rows.push(format!(
-                    "Request   {} CPU   {} GB RAM   {} GPU   {} GB scratch",
-                    r.cpus, r.ram_gb, r.gpus, r.scratch_gb
-                ));
-                if let Some(img) = &s.image {
-                    rows.push(format!("Image     {img}"));
-                }
-                if let Some(build) = &s.incremental {
-                    rows.push(format!("Workspace {}", build.name));
-                }
-                if let Some(next) = &job.replaced_by {
-                    rows.push(format!("Replaced by {next}"));
-                }
-                rows.extend(job.dependencies(s));
-                rows.push(format!("Command   {}", plain(&command)));
-            }
+            rows.extend(job.detail_rows()?);
             if let Some(result) = job.results {
                 rows.push(format!("Results   {} {}", result.state, result.text()));
             }
@@ -260,6 +242,7 @@ struct Ui {
     selected: Option<Item>,
     charts: HashSet<String>,
     scroll: usize,
+    last_offset: usize,
     data: Data,
     history: History,
     error: String,
@@ -310,7 +293,7 @@ impl Ui {
                 Key::Top => self.scroll = 0,
                 Key::Bottom => self.scroll = usize::MAX,
                 _ => {
-                    let offset = self.scroll.min(self.data.details.len().saturating_sub(page));
+                    let offset = self.scroll.min(self.last_offset);
                     self.scroll = motion(key, offset, page);
                 }
             }
@@ -357,7 +340,7 @@ impl Ui {
         }
     }
 
-    fn draw(&self, width: usize, height: usize) -> Vec<String> {
+    fn draw(&mut self, width: usize, height: usize) -> Vec<String> {
         let now = Instant::now();
         let mut out = vec![
             format!(
@@ -418,7 +401,8 @@ impl Ui {
             }
         };
         let room = height.saturating_sub(out.len() + 1);
-        let from = focus.map_or(self.scroll, |i| i.saturating_sub(room / 2)).min(body.len().saturating_sub(room));
+        self.last_offset = body.len().saturating_sub(room);
+        let from = focus.map_or(self.scroll, |i| i.saturating_sub(room / 2)).min(self.last_offset);
         out.extend(body.into_iter().skip(from).take(room));
         out.resize(height.saturating_sub(1), String::new());
         out.push(if self.error.is_empty() {
@@ -538,4 +522,24 @@ fn dashboard_uses_response_offsets_even_when_pages_are_short() {
     assert_eq!(ui.view.page, 1);
     ui.key(Key::Up, 20);
     assert_eq!(ui.view.page, 0);
+}
+
+#[test]
+fn worker_details_scroll_through_every_running_job_and_back() {
+    let mut ui = Ui::default();
+    let worker = Worker {
+        name: "oak".into(),
+        last_seen_secs: Some(2),
+        open: (0..10).map(|i| format!("job-{i}")).collect(),
+        ..Default::default()
+    };
+    ui.refresh(Data { workers: vec![worker], ..Default::default() });
+    ui.key(Key::Open, 7);
+    for _ in 0..30 {
+        ui.draw(80, 7);
+        ui.key(Key::Down, 7);
+    }
+    assert!(ui.draw(80, 7).iter().any(|s| s.contains("job-9")));
+    ui.key(Key::Up, 7);
+    assert!(!ui.draw(80, 7).iter().any(|s| s.contains("job-9")));
 }

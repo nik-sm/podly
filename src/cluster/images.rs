@@ -220,7 +220,10 @@ impl Server {
                 params![project, label],
                 |r| r.get(0),
             )?;
-            ensure!(known || label == default, "unknown image ID {label}");
+            ensure!(
+                known || label == default,
+                "unknown image ID {label}. Check the project or omit --image to use the cluster default"
+            );
             return Ok(label.into());
         }
         name(label)?;
@@ -229,7 +232,7 @@ impl Server {
             .query_row("SELECT id FROM image_names WHERE project=? AND name=?", [project, label], |r| r.get(0))
             .optional()?
             .with_context(|| {
-                format!("unknown image {label}. Build the image first with podly cluster build --image {label} DIR")
+                format!("unknown image {label}. In a Podly cluster sandbox for this project, run podly cluster build --image {label} DIR. Omit --image to use the cluster default")
             })
     }
 

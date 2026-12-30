@@ -48,7 +48,49 @@ impl Line {
         }
     }
 
-    pub(super) fn dependencies(&self, spec: &Spec) -> Vec<String> {
+    pub(super) fn detail_rows(&self) -> Result<Vec<String>> {
+        let Some(spec) = &self.details else { return Ok(Vec::new()) };
+        let r = &spec.resources;
+        let mut rows = vec![format!(
+            "{}, {} GB RAM, {}, {} GB scratch",
+            counted(r.cpus, "CPU"),
+            r.ram_gb,
+            counted(r.gpus, "GPU"),
+            r.scratch_gb
+        )];
+        if let Some(worker) = &r.worker {
+            rows.push(format!("Required worker {worker}"));
+        }
+        for tag in &r.tags {
+            rows.push(format!("Required tag {tag}"));
+        }
+        if let Some(model) = &r.gpu_model {
+            rows.push(format!("GPU model {model}"));
+        }
+        if let Some(gb) = r.gpu_memory_gb {
+            rows.push(format!("Minimum memory per GPU {gb} GB"));
+        }
+        if r.exclusive {
+            rows.push("Exclusive use of the worker".into());
+        }
+        if let Some(image) = &spec.image {
+            rows.push(format!("Image {image}"));
+        }
+        if let Some(build) = &spec.incremental {
+            rows.push(format!("Workspace {}", build.name));
+        }
+        if let Some(old) = &spec.replaces {
+            rows.push(format!("Replaces {old}"));
+        }
+        if let Some(next) = &self.replaced_by {
+            rows.push(format!("Replaced by {next}"));
+        }
+        rows.extend(self.dependencies(spec));
+        rows.push(format!("Command {}", spec.command_text()?));
+        Ok(rows)
+    }
+
+    fn dependencies(&self, spec: &Spec) -> Vec<String> {
         spec.after
             .iter()
             .zip(&self.resolved_after)
@@ -325,31 +367,10 @@ pub(super) fn print_lines(lines: &[Line], single: bool, json: bool) -> Result<()
         })
         .collect();
     print_table(["JOB", "NAME", "STATE", "WORKER", "DETAILS"], &rows);
-    if single
-        && let Some(line) = lines.first()
-        && let Some(spec) = &line.details
-    {
-        let r = &spec.resources;
-        println!(
-            "{}, {} GB RAM, {}, {} GB scratch",
-            counted(r.cpus, "CPU"),
-            r.ram_gb,
-            counted(r.gpus, "GPU"),
-            r.scratch_gb
-        );
-        if let Some(image) = &spec.image {
-            println!("Image {image}");
+    if single && let Some(line) = lines.first() {
+        for row in line.detail_rows()? {
+            println!("{}", crate::output::plain(row));
         }
-        if let Some(old) = &spec.replaces {
-            println!("Replaces {old}");
-        }
-        if let Some(next) = &line.replaced_by {
-            println!("Replaced by {next}");
-        }
-        for dependency in line.dependencies(spec) {
-            println!("{dependency}");
-        }
-        println!("Command {}", crate::output::plain(&spec.command_text()?));
     }
     Ok(())
 }
