@@ -600,143 +600,9 @@ impl Service {
                     .execute("INSERT OR REPLACE INTO settings VALUES ('shared-output-gb', ?)", [gb])?;
                 Reply::Done
             }
-            Request::Submit { preview, server, job, spec } => {
-                ensure!(server == self.key.id, "job belongs to another server");
-                super::check_id(&job)?;
-                let _using = self.using.read();
-                let mut settings: Spec = serde_json::from_str(&spec).context("cannot understand the job")?;
-                settings.resources.check()?;
-                settings.runtime.check()?;
-                settings.workspace()?;
-                ensure!(
-                    !settings.command_file || (settings.bash && settings.input.is_some() && settings.script.is_empty()),
-                    "expected a shell command file"
-                );
-                if let Some(project) = project {
-                    settings.project = project.to_owned();
-                }
-                if !preview && let Some(input) = &settings.input {
-                    if !self.access(project, std::slice::from_ref(input))?.into_iter().all(|yes| yes) {
-                        return Ok((Reply::Missing, Vec::new()));
-                    }
-                    let Some(tree) = self.files.complete(input)? else { return Ok((Reply::Missing, Vec::new())) };
-                    ensure!(
-                        !settings.command_file
-                            || matches!(tree.0.get("command"), Some(super::files::Entry::File { .. })),
-                        "missing shell command file"
-                    );
-                    let contents: Vec<_> = tree.contents().into_iter().cloned().collect();
-                    if !self.access(project, &contents)?.into_iter().all(|yes| yes) {
-                        return Ok((Reply::Missing, Vec::new()));
-                    }
-                    ensure!(
-                        project.is_none()
-                            || tree.0.iter().all(|(path, entry)| {
-                                match path.split_once('/') {
-                                    None if path == "command" => settings.command_file,
-                                    None => {
-                                        matches!(path.as_str(), "input" | "worktree")
-                                            && matches!(entry, super::files::Entry::Folder)
-                                    }
-                                    Some((dir, _)) => matches!(dir, "input" | "worktree"),
-                                }
-                            }),
-                        "expected input or worktree files"
-                    );
-                    if project.is_none() && !settings.project.is_empty() {
-                        self.remember(&settings.project, contents.iter().chain([input]))?;
-                    }
-                }
-                let mut owner = self.server.lock();
-                if !settings.after.is_empty() && owner.store().get(&job)?.is_none() {
-                    if !preview {
-                        let tree = settings.input.as_ref().map(|c| self.files.tree(c)).transpose()?.unwrap_or_default();
-                        super::after::check_names(&settings.after, &tree)?;
-                    }
-                    owner.pending(&settings.after, None)?;
-                    for dep in settings.after.iter().filter(|d| d.target().is_some()) {
-                        let upstream = owner.latest(&dep.job)?;
-                        if upstream.end.is_some_and(|e| e.outcome == super::Outcome::Succeeded)
-                            && let Some(result) = owner.results(&upstream.id)?
-                        {
-                            ensure!(
-                                result.problem != super::server::LOST_RESULTS,
-                                "the upstream files of {} were lost with the previous server",
-                                upstream.id
-                            );
-                            let list = result.list.context("the upstream files were deleted")?;
-                            dep.select(&self.files.tree(&list)?, &mut Default::default())?;
-                        }
-                    }
-                }
-                if let Some(label) = settings.image.as_ref() {
-                    settings.image = Some(owner.image_id(&settings.project, label, &self.default_image)?);
-                } else if !self.default_image.is_empty() {
-                    settings.image = Some(if let Some(original) = owner.store().get(&job)? {
-                        serde_json::from_str::<Spec>(&original.spec)?
-                            .image
-                            .unwrap_or_else(|| self.default_image.clone())
-                    } else {
-                        self.default_image.clone()
-                    });
-                }
-                // A repeated submission with the same ID must see the original limit.
-                settings.shared_output_gb = if let Some(old) = owner.store().get(&job)? {
-                    serde_json::from_str::<Spec>(&old.spec)?.shared_output_gb
-                } else {
-                    self.shared_output_gb(&owner)?
-                };
-                if preview {
-                    if let Some(original) = owner.store().get(&job)? {
-                        ensure!(
-                            original.server == server && original.spec == serde_json::to_string(&settings)?,
-                            "there is another job {job}"
-                        );
-                    } else if let Some(old) = &settings.replaces {
-                        owner.replaceable(old, &settings)?;
-                    }
-                    return Ok((Reply::Done, Vec::new()));
-                }
-                if let Some(old) = &settings.replaces {
-                    owner.replace(&server, &job, old, &settings)?;
-                } else {
-                    owner.submit(&server, &job, &serde_json::to_string(&settings)?)?;
-                }
-                step("submitted");
-                Reply::Done
-            }
+            Request::Submit { preview, server, job, spec } => self.submit(project, preview, server, job, spec)?,
             Request::OlderThan { age, after } => Reply::Ids(self.server.lock().older_than(age, &after, project)?),
-            Request::Clean { job, dry_run, shared, logs } => {
-                let known = self.server.lock().store().get(&job)?.with_context(|| format!("there is no job {job}"))?;
-                ensure!(known.end.is_some(), "job {job} is not over. Cancel it first");
-                self.server.lock().check_cleanup(&job)?;
-                // Never hold the server lock while accessing a network file system.
-                let shared = shared
-                    && self.volume.as_ref().context("this cluster has no shared volume")?.clean(&known, dry_run)?;
-                let mut server = self.server.lock();
-                server.check_cleanup(&job)?;
-                let logs = logs && !server.logs_deleted(&job)?;
-                if logs && !dry_run {
-                    // Hold the same lock as log uploads. A delivery in progress must
-                    // still complete after cleanup, without recreating the logs.
-                    for stream in [Stream::Stdout, Stream::Stderr] {
-                        match fs::remove_file(self.outputs.join(format!("{}.{}", known.id, stream.file()))) {
-                            Ok(()) => {}
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(e) => return Err(e.into()),
-                        }
-                    }
-                    server.store().0.execute("UPDATE finished SET logs_deleted=1 WHERE job=?", [&job])?;
-                }
-                let lists = server.lists(&known)?;
-                let present = !lists.is_empty() || server.results(&job)?.is_none();
-                if !dry_run && present {
-                    server.clean(&job)?;
-                    drop(server);
-                    self.clone().sweep(lists.into_iter().collect());
-                }
-                Reply::Cleaned { server: present, shared, logs }
-            }
+            Request::Clean { job, dry_run, shared, logs } => self.clean(job, dry_run, shared, logs)?,
             Request::Cancel { job } => {
                 ensure!(
                     self.server.lock().cancel(&job)?,
@@ -771,6 +637,141 @@ impl Service {
             self.restrict(project, &mut reply)?;
         }
         Ok((reply, Vec::new()))
+    }
+
+    fn submit(&self, project: Option<&str>, preview: bool, server: String, job: String, spec: String) -> Result<Reply> {
+        ensure!(server == self.key.id, "job belongs to another server");
+        super::check_id(&job)?;
+        let _using = self.using.read();
+        let mut settings: Spec = serde_json::from_str(&spec).context("cannot understand the job")?;
+        settings.resources.check()?;
+        settings.runtime.check()?;
+        settings.workspace()?;
+        ensure!(
+            !settings.command_file || (settings.bash && settings.input.is_some() && settings.script.is_empty()),
+            "expected a shell command file"
+        );
+        if let Some(project) = project {
+            settings.project = project.to_owned();
+        }
+        if !preview && let Some(input) = &settings.input {
+            if !self.access(project, std::slice::from_ref(input))?.into_iter().all(|yes| yes) {
+                return Ok(Reply::Missing);
+            }
+            let Some(tree) = self.files.complete(input)? else { return Ok(Reply::Missing) };
+            ensure!(
+                !settings.command_file || matches!(tree.0.get("command"), Some(super::files::Entry::File { .. })),
+                "missing shell command file"
+            );
+            let contents: Vec<_> = tree.contents().into_iter().cloned().collect();
+            if !self.access(project, &contents)?.into_iter().all(|yes| yes) {
+                return Ok(Reply::Missing);
+            }
+            ensure!(
+                project.is_none()
+                    || tree.0.iter().all(|(path, entry)| {
+                        match path.split_once('/') {
+                            None if path == "command" => settings.command_file,
+                            None => {
+                                matches!(path.as_str(), "input" | "worktree")
+                                    && matches!(entry, super::files::Entry::Folder)
+                            }
+                            Some((dir, _)) => matches!(dir, "input" | "worktree"),
+                        }
+                    }),
+                "expected input or worktree files"
+            );
+            if project.is_none() && !settings.project.is_empty() {
+                self.remember(&settings.project, contents.iter().chain([input]))?;
+            }
+        }
+        let mut owner = self.server.lock();
+        if !settings.after.is_empty() && owner.store().get(&job)?.is_none() {
+            if !preview {
+                let tree = settings.input.as_ref().map(|c| self.files.tree(c)).transpose()?.unwrap_or_default();
+                super::after::check_names(&settings.after, &tree)?;
+            }
+            owner.pending(&settings.after, None)?;
+            for dep in settings.after.iter().filter(|d| d.target().is_some()) {
+                let upstream = owner.latest(&dep.job)?;
+                if upstream.end.is_some_and(|e| e.outcome == super::Outcome::Succeeded)
+                    && let Some(result) = owner.results(&upstream.id)?
+                {
+                    ensure!(
+                        result.problem != super::server::LOST_RESULTS,
+                        "the upstream files of {} were lost with the previous server",
+                        upstream.id
+                    );
+                    let list = result.list.context("the upstream files were deleted")?;
+                    dep.select(&self.files.tree(&list)?, &mut Default::default())?;
+                }
+            }
+        }
+        if let Some(label) = settings.image.as_ref() {
+            settings.image = Some(owner.image_id(&settings.project, label, &self.default_image)?);
+        } else if !self.default_image.is_empty() {
+            settings.image = Some(if let Some(original) = owner.store().get(&job)? {
+                serde_json::from_str::<Spec>(&original.spec)?.image.unwrap_or_else(|| self.default_image.clone())
+            } else {
+                self.default_image.clone()
+            });
+        }
+        // A repeated submission with the same ID must see the original limit.
+        settings.shared_output_gb = if let Some(old) = owner.store().get(&job)? {
+            serde_json::from_str::<Spec>(&old.spec)?.shared_output_gb
+        } else {
+            self.shared_output_gb(&owner)?
+        };
+        if preview {
+            if let Some(original) = owner.store().get(&job)? {
+                ensure!(
+                    original.server == server && original.spec == serde_json::to_string(&settings)?,
+                    "there is another job {job}"
+                );
+            } else if let Some(old) = &settings.replaces {
+                owner.replaceable(old, &settings)?;
+            }
+            return Ok(Reply::Done);
+        }
+        if let Some(old) = &settings.replaces {
+            owner.replace(&server, &job, old, &settings)?;
+        } else {
+            owner.submit(&server, &job, &serde_json::to_string(&settings)?)?;
+        }
+        step("submitted");
+        Ok(Reply::Done)
+    }
+
+    fn clean(self: &Arc<Self>, job: String, dry_run: bool, shared: bool, logs: bool) -> Result<Reply> {
+        let known = self.server.lock().store().get(&job)?.with_context(|| format!("there is no job {job}"))?;
+        ensure!(known.end.is_some(), "job {job} is not over. Cancel it first");
+        self.server.lock().check_cleanup(&job)?;
+        // Never hold the server lock while accessing a network file system.
+        let shared =
+            shared && self.volume.as_ref().context("this cluster has no shared volume")?.clean(&known, dry_run)?;
+        let mut server = self.server.lock();
+        server.check_cleanup(&job)?;
+        let logs = logs && !server.logs_deleted(&job)?;
+        if logs && !dry_run {
+            // Hold the same lock as log uploads. A delivery in progress must
+            // still complete after cleanup, without recreating the logs.
+            for stream in [Stream::Stdout, Stream::Stderr] {
+                match fs::remove_file(self.outputs.join(format!("{}.{}", known.id, stream.file()))) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            server.store().0.execute("UPDATE finished SET logs_deleted=1 WHERE job=?", [&job])?;
+        }
+        let lists = server.lists(&known)?;
+        let present = !lists.is_empty() || server.results(&job)?.is_none();
+        if !dry_run && present {
+            server.clean(&job)?;
+            drop(server);
+            self.clone().sweep(lists.into_iter().collect());
+        }
+        Ok(Reply::Cleaned { server: present, shared, logs })
     }
 
     fn export_image(&self, id: &str) -> Result<super::images::Image> {
@@ -1150,552 +1151,4 @@ impl Service {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::cluster::{
-        End, Store,
-        files::{Capture, Upload},
-    };
-
-    fn service(folder: &Path) -> Arc<Service> {
-        let (server, key) = Server::open(&folder.join("server.db")).unwrap();
-        let (addresses, outputs) = ("here:1".into(), folder.into());
-        let (server, workers, strangers) = (Mutex::new(server), Mutex::default(), Mutex::default());
-        let (files, using) = (Files::open(&folder.join("files"), true).unwrap(), RwLock::default());
-        Arc::new(Service {
-            default_image: String::new(),
-            sweeping: Mutex::default(),
-            exporting: Mutex::new(()),
-            sockets: Mutex::default(),
-            waiting: Mutex::default(),
-            volume: None,
-            server,
-            key,
-            addresses,
-            outputs,
-            files,
-            using,
-            workers,
-            strangers,
-        })
-    }
-
-    fn member(service: &Arc<Service>, token: &str, role: Role) -> Member {
-        service.server.lock().add(&digest(token.as_bytes()), token, role).unwrap()
-    }
-
-    fn submit(service: &Arc<Service>, job: &str) {
-        let mut server = service.server.lock();
-        let id = server.id().to_owned();
-        server.submit(&id, job, &spec(None)).unwrap();
-    }
-
-    fn sync(cpus: u32) -> Sync {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        Sync {
-            sequence: (1, NEXT.fetch_add(1, Ordering::Relaxed)),
-            stats: Default::default(),
-            volume: None,
-            former: vec![],
-            returned: vec![],
-            news: vec![],
-            open: vec![],
-            capacity: Some(super::super::placement::Capacity { cpus, ram_gb: 4 * cpus, ..Default::default() }),
-            seen: 0,
-            moving: vec![],
-        }
-    }
-
-    /// Jobs that a worker gets when it asks, and changes of the list.
-    fn work(service: &Arc<Service>, worker: &Member, sync: Sync) -> (Vec<Job>, Vec<Job>) {
-        match service.clone().answer(worker, Request::Sync(sync), &[]).unwrap().0 {
-            Reply::Work { jobs, list, .. } => (jobs, list),
-            reply => panic!("{reply:?}"),
-        }
-    }
-
-    fn ids(jobs: &[Job]) -> Vec<&str> {
-        jobs.iter().map(|job| job.id.as_str()).collect()
-    }
-
-    #[test]
-    fn log_cleanup_discards_late_uploads_even_after_a_server_restart() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let oak = {
-            let s = service(dir.path());
-            let admin = member(&s, "operator", Role::Admin);
-            let oak = member(&s, "oak", Role::Machine);
-            submit(&s, "test");
-            let job = work(&s, &oak, sync(1)).0.remove(0);
-            let news = vec![Job { end: Some(End::failed("")), ..job }];
-            work(&s, &oak, Sync { news, ..sync(1) });
-            let clean = |dry_run| {
-                let request = Request::Clean { job: "test".into(), dry_run, shared: false, logs: true };
-                Ok::<_, anyhow::Error>(s.clone().answer(&admin, request, &[])?.0)
-            };
-            s.save(&oak, "test", Stream::Stdout, 0, b"start")?;
-            assert!(matches!(clean(true)?, Reply::Cleaned { logs: true, .. }));
-            assert_eq!(s.read("test", Stream::Stdout, 0)?, b"start");
-            assert!(matches!(clean(false)?, Reply::Cleaned { logs: true, .. }));
-            assert!(matches!(clean(true)?, Reply::Cleaned { logs: false, .. }));
-            oak
-        };
-        let s = service(dir.path());
-        for stream in [Stream::Stdout, Stream::Stderr] {
-            assert_eq!(s.save(&oak, "test", stream, 0, b"late")?, LONGEST_OUTPUT as u64);
-            assert!(!s.output("test", stream)?.exists());
-            assert!(s.read("test", stream, 0).is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_role_allows_some_requests_and_no_others() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = service(dir.path());
-        submit(&service, "job");
-        let text = String::new;
-        // The first number says who may send it: 1 any machine, 2 the server's own user.
-        let none = || Content { hash: "0".repeat(64), size: 1 };
-        let requests: [(u8, &dyn Fn() -> Request); 20] = [
-            (1, &|| Request::Sources { job: "job".into() }),
-            (1, &|| Request::Sync(sync(0))),
-            (1, &|| Request::Save { job: "job".into(), stream: Stream::Stdout, from: 0 }),
-            (2, &|| Request::Submit { preview: false, server: text(), job: text(), spec: text() }),
-            (2, &|| Request::Cancel { job: text() }),
-            (3, &|| Request::Overview { skip: 0 }),
-            (3, &|| Request::Workers),
-            (3, &|| Request::List { seen: 0 }),
-            (3, &|| Request::Read { job: text(), stream: Stream::Stdout, from: 0 }),
-            (2, &|| Request::SetLimit { gb: 100 }),
-            (2, &|| Request::Access { project: text() }),
-            (2, &|| Request::Invite),
-            (2, &|| Request::Remove { name: text() }),
-            (3, &|| Request::Join { volume: None, secret: text(), name: text() }),
-            (3, &|| Request::Look { job: "job".into() }),
-            (3, &|| Request::Have(vec![])),
-            (3, &|| Request::Put(vec![])),
-            (3, &|| Request::Get(vec![])),
-            (1, &|| Request::Deliver { job: "job".into(), list: none(), problem: text() }),
-            (2, &|| Request::Clean { logs: false, dry_run: false, shared: false, job: "job".into() }),
-        ];
-        for (bit, role) in [(1, Role::Machine), (2, Role::Admin)] {
-            let member = member(&service, &format!("{role:?}"), role);
-            for (allowed, request) in &requests {
-                let result = service.clone().answer(&member, request(), &[]);
-                let refused = result.is_err_and(|error| error.to_string().contains("only the machine of the server"));
-                assert_eq!(refused, allowed & bit == 0, "{role:?} {:?}", request());
-            }
-        }
-        // A stranger can do nothing but join, and only with a secret.
-        for (_, request) in &requests {
-            assert!(service.join(&"x".repeat(64), request()).is_err());
-        }
-        let secret = service.server.lock().invite().unwrap();
-        let join = |token: &str| {
-            service.join(token, Request::Join { volume: None, secret: secret.clone(), name: "oak".into() })
-        };
-        assert!(join("short").is_err() && join(&"x".repeat(64)).is_ok());
-    }
-
-    #[test]
-    fn a_worker_gets_jobs_in_their_order_and_as_many_as_it_takes() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = service(dir.path());
-        let (oak, elm) = (member(&service, "oak", Role::Machine), member(&service, "elm", Role::Machine));
-        ["a", "b", "c", "d", "e"].iter().for_each(|job| submit(&service, job));
-        assert_eq!(ids(&work(&service, &oak, sync(0)).0), [""; 0]);
-        let (jobs, list) = work(&service, &oak, sync(2));
-        assert_eq!((ids(&jobs), list.len()), (vec!["a", "b"], 5));
-        assert_eq!(ids(&work(&service, &oak, sync(2)).0), ["a", "b"], "the first answer may have been lost");
-        assert_eq!(ids(&work(&service, &elm, sync(1)).0), ["c"]);
-        // Jobs of an earlier server take room too.
-        let old = Sync { open: vec!["x".into(), "y".into(), "z".into()], ..sync(3) };
-        assert_eq!(ids(&work(&service, &oak, old).0), ["a", "b"]);
-        // A job that has ended makes room.
-        let over = Job { end: Some(End::failed("")), ..jobs[0].clone() };
-        assert_eq!(ids(&work(&service, &oak, Sync { news: vec![over], ..sync(2) }).0), ["b", "d"]);
-    }
-
-    #[test]
-    fn worker_replies_keep_numeric_gpu_indices_and_exclusive_use() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let service = service(dir.path());
-        let oak = member(&service, "oak", Role::Machine);
-        let mut offer = sync(2);
-        offer
-            .capacity
-            .as_mut()
-            .unwrap()
-            .devices
-            .insert(0, crate::cluster::placement::Gpu { model: "NVIDIA L4".into(), memory_mib: 23000 });
-        let mut spec = Spec::default();
-        spec.resources.exclusive = true;
-        {
-            let mut owner = service.server.lock();
-            let id = owner.id().to_owned();
-            owner.submit(&id, "exclusive", &serde_json::to_string(&spec)?)?;
-        }
-        work(&service, &oak, offer);
-        let encoded = serde_json::to_vec(&Reply::Workers(service.worker_list()))?;
-        let Reply::Workers(mut workers) = serde_json::from_slice(&encoded)? else { panic!("expected workers") };
-        let free = workers.remove(0).free.unwrap();
-        assert!(free.left.devices.contains_key(&0));
-        assert!(free.allocate("oak", &Default::default()).is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn a_page_of_large_grants_leaves_room_for_changes_and_the_next_page_progresses() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let service = service(dir.path());
-        let oak = member(&service, "oak", Role::Machine);
-        let spec = serde_json::to_string(&Spec { script: "x".repeat(1 << 20), ..Default::default() })?;
-        {
-            let mut server = service.server.lock();
-            let id = server.id().to_owned();
-            for job in ["a", "b", "c", "d", "e"] {
-                server.submit(&id, job, &spec)?;
-            }
-        }
-        let reply = service.sync(&oak, sync(5))?;
-        assert!(serde_json::to_vec(&reply)?.len() < 16 << 20);
-        let Reply::Work { jobs, list, seen } = reply else { panic!("expected work") };
-        assert_eq!(ids(&jobs), ["a", "b", "c"]);
-        assert_eq!(ids(&list), ids(&jobs));
-        let open = jobs.into_iter().map(|j| j.id).collect();
-        let (next, changes) = work(&service, &oak, Sync { open, seen, ..sync(5) });
-        assert_eq!(ids(&next), ["d", "e"]);
-        assert_eq!(ids(&changes), ids(&next));
-        Ok(())
-    }
-
-    #[test]
-    fn prefer_the_recent_worker_only_while_eligible_and_within_grace() -> Result<()> {
-        for scenario in ["elapsed", "offline", "ineligible", "failed", "image", "available"] {
-            let dir = tempfile::tempdir()?;
-            let service = service(dir.path());
-            let oak = member(&service, "oak", Role::Machine);
-            let pine = member(&service, "pine", Role::Machine);
-            let mut build = Spec {
-                incremental: Some(crate::cluster::workspace::Workspace {
-                    name: "game".into(),
-                    worktree: "tree".into(),
-                }),
-                input: Some(Content { hash: "a".repeat(64), size: 1 }),
-                ..Default::default()
-            };
-            let enqueue = |job: &str, build: &Spec| -> Result<()> {
-                let mut server = service.server.lock();
-                let id = server.id().to_string();
-                server.submit(&id, job, &serde_json::to_string(build)?)
-            };
-            enqueue("first", &build)?;
-            let mut first = work(&service, &oak, sync(1)).0.remove(0);
-            if scenario == "ineligible" {
-                build.resources.cpus = 2;
-            }
-            if scenario == "image" {
-                build.image = Some("new".into());
-            }
-            enqueue("second", &build)?;
-            assert!(work(&service, &pine, sync(2)).0.is_empty());
-            assert!(service.waiting.lock().is_empty());
-            first.end = Some(End {
-                outcome: if scenario == "failed" {
-                    crate::cluster::Outcome::Failed
-                } else {
-                    crate::cluster::Outcome::Succeeded
-                },
-                reason: String::new(),
-            });
-            service.server.lock().learn(&[first], std::slice::from_ref(&oak.id))?;
-            if scenario == "offline" {
-                service.workers.lock().get_mut("oak").unwrap().last -= ONLINE;
-            }
-            if matches!(scenario, "elapsed" | "available") {
-                assert!(work(&service, &pine, sync(2)).0.is_empty());
-                assert_eq!(service.waiting.lock()["second"].preferred.as_deref(), Some("oak"));
-                if scenario == "available" {
-                    assert_eq!(ids(&work(&service, &oak, sync(1)).0), ["second"]);
-                    continue;
-                }
-                service.waiting.lock().get_mut("second").unwrap().since =
-                    Instant::now().checked_sub(super::super::placement::GRACE);
-            }
-            assert_eq!(ids(&work(&service, &pine, sync(2)).0), ["second"], "{scenario}");
-            assert!(service.server.lock().reuse("second")?.is_none());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn only_one_worker_holds_capacity_for_an_older_job() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = service(dir.path());
-        let (oak, elm) = (member(&service, "oak", Role::Machine), member(&service, "elm", Role::Machine));
-        submit(&service, "a");
-        let a = work(&service, &oak, sync(2)).0.remove(0);
-        submit(&service, "b");
-        work(&service, &elm, sync(2));
-        let mut big: Spec = serde_json::from_str(&spec(None)).unwrap();
-        big.resources.cpus = 2;
-        {
-            let mut server = service.server.lock();
-            let id = server.id().to_owned();
-            server.submit(&id, "big", &serde_json::to_string(&big).unwrap()).unwrap();
-        }
-        submit(&service, "small");
-        assert_eq!(ids(&work(&service, &oak, sync(2)).0), ["a", "small"]);
-        service.waiting.lock().get_mut("big").unwrap().since =
-            Instant::now().checked_sub(super::super::placement::GRACE);
-        submit(&service, "other");
-        let over = Job { end: Some(End::failed("")), ..a };
-        assert_eq!(ids(&work(&service, &oak, Sync { news: vec![over], ..sync(2) }).0), ["small"]);
-        assert_eq!(ids(&work(&service, &elm, sync(2)).0), ["b", "other"]);
-        let small = work(&service, &oak, sync(2)).0.remove(0);
-        let over = Job { end: Some(End::failed("")), ..small };
-        assert_eq!(ids(&work(&service, &oak, Sync { news: vec![over], ..sync(2) }).0), ["big"]);
-    }
-
-    #[test]
-    fn recovery_waits_for_the_journal_and_ignores_unaccepted_copies() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let service = service(dir.path());
-        let oak = member(&service, "oak", Role::Machine);
-        let job = Job {
-            id: "old".into(),
-            server: "first".into(),
-            worker: Some(digest(b"previous")),
-            end: None,
-            spec: String::new(),
-            devices: vec![],
-            canceled: false,
-        };
-        let report = |news| Sync { former: vec!["previous".into()], open: vec!["old".into()], news, ..sync(1) };
-        submit(&service, "new");
-        work(&service, &oak, report(vec![job.clone()]));
-        assert!(service.worker_list()[0].capacity.is_none());
-        let job = Job { spec: spec(None), ..job };
-        assert!(work(&service, &oak, report(vec![job.clone()])).0.is_empty());
-        assert_eq!(service.worker_list()[0].free.as_ref().unwrap().left.cpus, 0);
-        assert!(!service.server.lock().lost(&job)?);
-        let ended = Job { end: Some(End::failed("finished")), ..job };
-        assert_eq!(ids(&work(&service, &oak, Sync { open: vec![], ..report(vec![ended]) }).0), ["new"]);
-        Ok(())
-    }
-
-    #[test]
-    fn old_jobs_belong_to_whoever_shows_the_old_token() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = service(dir.path());
-        let (oak, elm) = (member(&service, "oak", Role::Machine), member(&service, "elm", Role::Machine));
-        let mut store = Store::open(&dir.path().join("old.db")).unwrap();
-        let worker = Some(digest(b"old oak"));
-        let job = Job {
-            devices: vec![],
-            id: "a".into(),
-            server: "old".into(),
-            spec: "".into(),
-            canceled: false,
-            worker,
-            end: None,
-        };
-        store.copy(std::slice::from_ref(&job)).unwrap();
-        let over = Job { end: Some(End::failed("")), ..job };
-        let news = || vec![over.clone()];
-        let known = || service.server.lock().store().get("a").unwrap().unwrap().end;
-        work(&service, &elm, Sync { former: vec!["guess".into()], news: news(), ..sync(0) });
-        assert_eq!(known(), None);
-        assert!(service.save(&elm, "a", Stream::Stdout, 0, b"x").is_err());
-        work(&service, &oak, Sync { former: vec!["old oak".into()], news: news(), ..sync(0) });
-        assert_eq!(known(), over.end);
-        assert_eq!(service.save(&oak, "a", Stream::Stdout, 0, b"x").unwrap(), 1);
-    }
-
-    #[test]
-    fn a_delayed_offer_cannot_undo_a_drain() {
-        let dir = tempfile::tempdir().unwrap();
-        let s = service(dir.path());
-        let oak = member(&s, "oak", Role::Machine);
-        let late = sync(1);
-        work(&s, &oak, Sync { capacity: None, ..sync(0) });
-        submit(&s, "new");
-        assert!(s.sync(&oak, late).is_err());
-        assert!(s.worker_list()[0].capacity.is_none());
-        assert!(s.server.lock().latest("new").unwrap().worker.is_none());
-        assert_eq!(ids(&work(&s, &oak, Sync { sequence: (2, 0), ..sync(1) }).0), ["new"]);
-    }
-
-    #[test]
-    fn a_worker_that_stops_asking_is_not_online() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = service(dir.path());
-        for (name, ago) in [("elm", 9), ("oak", 11)] {
-            let last = Instant::now().checked_sub(Duration::from_secs(ago)).unwrap();
-            service.workers.lock().insert(
-                name.into(),
-                Seen {
-                    sequence: (1, 1),
-                    stats: Default::default(),
-                    last,
-                    open: vec![],
-                    moving: vec![],
-                    capacity: None,
-                    free: None,
-                },
-            );
-        }
-        let Reply::List { workers, .. } = service.list(vec![], 0).unwrap() else { panic!("not a list") };
-        let online: Vec<_> = workers.iter().map(|worker| (worker.name.as_str(), worker.online)).collect();
-        assert_eq!(online, [("elm", true), ("oak", false)]);
-    }
-
-    /// Store some files and their list, as a client or a worker does.
-    fn store(service: &Arc<Service>, files: &[(&str, &str)]) -> Content {
-        let dir = tempfile::tempdir().unwrap();
-        let mut capture = Capture::default();
-        for (name, text) in files {
-            let path = dir.path().join(name);
-            fs::write(&path, text).unwrap();
-            capture.add(vec![((*name).into(), path)]).unwrap();
-        }
-        let list = capture.save(&dir.path().join("list")).unwrap();
-        let mut upload = Upload::new(capture);
-        upload.step(|parts, bytes| service.files.put(&parts, bytes)).unwrap();
-        assert!(upload.is_done(), "the small fixture should fit in one request");
-        list
-    }
-
-    fn spec(input: Option<Content>) -> String {
-        serde_json::to_string(&Spec { timeout: Some(1), input, ..Default::default() }).unwrap()
-    }
-
-    #[test]
-    fn files_stay_as_long_as_a_job_needs_them() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = service(dir.path());
-        let (oak, elm) = (member(&service, "oak", Role::Machine), member(&service, "elm", Role::Machine));
-        let admin = member(&service, "local", Role::Admin);
-        let id = service.server.lock().id().to_owned();
-        let ask = |who: &Member, request| service.clone().answer(who, request, &[]).map(|(reply, _)| reply);
-        let submit = |job: &str, input: Option<Content>| {
-            ask(&admin, Request::Submit { preview: false, server: id.clone(), job: job.into(), spec: spec(input) })
-                .unwrap()
-        };
-        // A job is only accepted with all its files.
-        let nothing = Content { hash: "0".repeat(64), size: 1 };
-        assert!(matches!(submit("a", Some(nothing.clone())), Reply::Missing));
-        assert!(service.server.lock().store().get("a").unwrap().is_none());
-        assert!(
-            ask(&admin, Request::Submit { preview: false, server: id.clone(), job: "a".into(), spec: "?".into() })
-                .is_err()
-        );
-        let (first, second) =
-            (store(&service, &[("x", "shared"), ("y", "first")]), store(&service, &[("x", "shared")]));
-        assert!(matches!(submit("a", Some(first.clone())), Reply::Done));
-        assert!(matches!(submit("b", Some(second.clone())), Reply::Done));
-
-        // Results count when everything is here, and only from the worker that had the job.
-        let deliver = |who: &Member, list: &Content, problem: &str| {
-            ask(who, Request::Deliver { job: "a".into(), list: list.clone(), problem: problem.into() })
-        };
-        let (jobs, _) = work(&service, &oak, sync(1));
-        let made = store(&service, &[("result", "made")]);
-        assert!(deliver(&oak, &made, "").unwrap_err().to_string().contains("not over"));
-        let over = Job { end: Some(End::failed("")), ..jobs[0].clone() };
-        work(&service, &oak, Sync { news: vec![over], ..sync(0) });
-        assert!(deliver(&elm, &made, "").unwrap_err().to_string().contains("another worker"));
-        assert!(matches!(deliver(&oak, &nothing, "").unwrap(), Reply::Missing));
-        assert!(matches!(deliver(&oak, &made, "note").unwrap(), Reply::Done));
-        assert!(matches!(deliver(&oak, &second, "").unwrap(), Reply::Done), "the first answer may have been lost");
-        let results = |job: &str| service.server.lock().results(job).unwrap();
-        let expected =
-            Results { job: "a".into(), list: Some(made.clone()), files: 1, bytes: 4, problem: "note".into() };
-        assert_eq!(results("a"), Some(expected.clone()));
-        let Reply::List { results: shown, .. } = ask(&elm, Request::Look { job: "a".into() }).unwrap() else {
-            panic!()
-        };
-        assert_eq!(shown, [expected]);
-
-        // Nobody deletes the files of an open job, or files that another job needs.
-        let is_there = |list: &Content| service.files.complete(list).unwrap().is_some();
-        let sweep =
-            |lists: &[&Content]| service.sweep_now(&lists.iter().map(|list| (*list).clone()).collect()).unwrap();
-        assert!(
-            ask(&admin, Request::Clean { logs: false, dry_run: false, shared: false, job: "b".into() })
-                .unwrap_err()
-                .to_string()
-                .contains("not over")
-        );
-        sweep(&[&first, &second, &made]);
-        assert!(is_there(&first) && is_there(&second) && is_there(&made));
-        assert!(matches!(
-            ask(&admin, Request::Clean { logs: false, dry_run: false, shared: false, job: "a".into() }).unwrap(),
-            Reply::Cleaned { logs: false, server: true, shared: false }
-        ));
-        let start = Instant::now();
-        while service.using.try_write().is_none() || service.files.have(&made).unwrap() > 0 {
-            assert!(start.elapsed() < Duration::from_secs(10), "the files are still there");
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(!is_there(&first) && !is_there(&made) && is_there(&second));
-        assert_eq!(results("a").unwrap().list, None);
-        assert!(matches!(deliver(&oak, &second, "").unwrap(), Reply::Done), "a late worker changes nothing");
-        assert_eq!(results("a").unwrap().list, None);
-        assert!(service.server.lock().store().get("a").unwrap().is_some(), "the record stays");
-        // A list that cannot be read could name anything, so nothing is deleted.
-        let orphan = store(&service, &[("z", "orphan")]);
-        fs::remove_dir_all(dir.path().join("files").join(second.hash.split_at(2).0)).unwrap();
-        assert!(service.sweep_now(&HashSet::from([orphan.clone()])).is_err() && is_there(&orphan));
-    }
-
-    #[test]
-    fn output_grows_without_gaps_or_repeats() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = service(dir.path());
-        let (oak, elm) = (member(&service, "oak", Role::Machine), member(&service, "elm", Role::Machine));
-        submit(&service, "a");
-        let save = |worker, from, bytes: &[u8]| service.save(worker, "a", Stream::Stdout, from, bytes);
-        assert!(save(&oak, 0, b"x").is_err(), "nobody has this job yet");
-        work(&service, &oak, sync(1));
-        assert_eq!(save(&oak, 0, b"one ").unwrap(), 4);
-        assert_eq!(save(&oak, 0, b"one ").unwrap(), 4, "the first answer may have been lost");
-        assert_eq!(save(&oak, 9, b"three").unwrap(), 4, "something is missing");
-        assert_eq!(save(&oak, 4, b"two").unwrap(), 7);
-        assert!(save(&elm, 7, b"x").is_err(), "not its job");
-        assert!(save(&oak, 7, &vec![0; LONGEST_OUTPUT]).is_err());
-        assert_eq!(service.read("a", Stream::Stdout, 0).unwrap(), b"one two");
-        assert_eq!(service.read("a", Stream::Stdout, 4).unwrap(), b"two");
-        assert_eq!(service.read("a", Stream::Stderr, 0).unwrap(), b"");
-        assert!(service.read("../a", Stream::Stdout, 0).is_err());
-    }
-    #[test]
-    fn an_agent_must_actually_supply_the_bytes_of_a_known_file() -> Result<()> {
-        use sha2::{Digest, Sha256};
-        let dir = tempfile::tempdir()?;
-        let service = service(dir.path());
-        let bytes = b"private";
-        let file = Content { hash: format!("{:x}", Sha256::digest(bytes)), size: bytes.len() as u64 };
-        let part = Part { content: file.clone(), length: file.size, from: 0 };
-        service.files.put(std::slice::from_ref(&part), bytes)?;
-        let agent = Member { id: "project".into(), role: Role::Agent, name: "agent".into() };
-        let get = || service.clone().answer(&agent, Request::Get(vec![part.clone()]), &[]);
-        assert!(get().is_err());
-        let Reply::Have(sizes) = service.clone().answer(&agent, Request::Have(vec![file.clone()]), &[])?.0 else {
-            bail!("unexpected answer")
-        };
-        assert_eq!(sizes, [0]);
-        let put = |p, b: &[u8]| service.clone().answer(&agent, Request::Put(vec![p]), b);
-        put(Part { from: 7, length: 0, ..part.clone() }, &[])?;
-        assert!(get().is_err());
-        assert!(put(part.clone(), b"guessed").is_err());
-        assert!(get().is_err());
-        put(Part { length: 3, ..part.clone() }, b"pri")?;
-        assert!(get().is_err());
-        put(Part { length: 4, from: 3, ..part.clone() }, b"vate")?;
-        assert_eq!(get()?.1, bytes);
-        Ok(())
-    }
-}
+mod tests;
