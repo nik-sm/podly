@@ -2007,3 +2007,25 @@ fn admin_and_rejoining_workers_use_the_new_listener_address() {
         lab.run("oak", &["cluster", "workers"]);
     }
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn an_unreadable_launcher_lock_does_not_end_a_running_job() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    assert!(lab.submit("s1", "held", 35).status.success());
+    lab.started("held");
+    lab.kill("oak");
+    let folder = lab.path("oak/cluster/worker/jobs").join(lab.id("held"));
+    let lock = folder.join("lock");
+    let held = folder.join("held");
+    fs::rename(&lock, &held).unwrap();
+    // Simulate an open error that also works for a privileged test runner.
+    std::os::unix::fs::symlink("lock", &lock).unwrap();
+    lab.work("oak", 1, "");
+    wait("the worker reports the lock error", || lab.log("oak").contains("cannot tell what became").then_some(()));
+    fs::rename(held, lock).unwrap();
+    assert!(succeeded(&lab.end("s1", "held", 35)));
+}

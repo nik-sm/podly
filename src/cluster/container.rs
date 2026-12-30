@@ -230,7 +230,13 @@ impl Containers {
     }
 
     pub(super) fn look_in(folder: &Path, id: &str) -> Result<Option<Gone>> {
-        if let Ok(lock) = File::open(folder.join("lock")) {
+        let lock = match File::open(folder.join("lock")) {
+            Ok(file) => Some(file),
+            // A power loss can leave a journal entry without a job folder.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("cannot open the job helper lock"),
+        };
+        if let Some(lock) = &lock {
             match lock.try_lock() {
                 Ok(()) => {}
                 Err(TryLockError::WouldBlock) => return Ok(None),
