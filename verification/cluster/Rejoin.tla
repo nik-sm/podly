@@ -1,0 +1,48 @@
+----------------------------- MODULE Rejoin -----------------------------
+\* The server assigned A to Oak before losing contact. A replacement B
+\* can run before Oak reconnects. A may already have started or finished.
+CONSTANT Fault
+VARIABLES oak, a, b, canceled, received, startedLate
+vars == <<oak,a,b,canceled,received,startedLate>>
+Init ==
+    /\ oak = "online" /\ a = "assigned" /\ b = "absent"
+    /\ canceled = FALSE /\ received = FALSE /\ startedLate = FALSE
+Remove ==
+    /\ oak = "online" /\ oak' = "removed"
+    /\ UNCHANGED <<a,b,canceled,received,startedLate>>
+Replace ==
+    /\ oak = "removed" /\ b = "absent"
+    /\ b' = "queued" /\ canceled' = (Fault # "omit")
+    /\ UNCHANGED <<oak,a,received,startedLate>>
+StartB ==
+    /\ b = "queued" /\ b' = "running"
+    /\ UNCHANGED <<oak,a,canceled,received,startedLate>>
+Rejoin ==
+    /\ oak = "removed" /\ b # "absent" /\ oak' = "joined"
+    /\ UNCHANGED <<a,b,canceled,received,startedLate>>
+\* Oak reports a journal entry or learns of an assignment still in transit.
+\* The reply includes the durable cancellation for either case.
+Sync ==
+    /\ oak = "joined" /\ ~received
+    /\ received' = TRUE
+    /\ a' = IF canceled /\ a = "assigned" /\ Fault # "launch" THEN "refused" ELSE a
+    /\ UNCHANGED <<oak,b,canceled,startedLate>>
+StartA ==
+    /\ a = "assigned" /\ a' = "running"
+    /\ startedLate' = received
+    /\ UNCHANGED <<oak,b,canceled,received>>
+FinishA ==
+    /\ a = "running" /\ a' = "finished"
+    /\ UNCHANGED <<oak,b,canceled,received,startedLate>>
+StopA ==
+    /\ received /\ canceled /\ a = "running" /\ Fault # "ignore"
+    /\ a' = "stopped"
+    /\ UNCHANGED <<oak,b,canceled,received,startedLate>>
+Restart ==
+    /\ canceled' = IF Fault = "forget" THEN FALSE ELSE canceled
+    /\ UNCHANGED <<oak,a,b,received,startedLate>>
+Next == Remove \/ Replace \/ StartB \/ Rejoin \/ Sync \/ StartA \/ FinishA \/ StopA \/ Restart
+Spec == Init /\ [][Next]_vars /\ WF_vars(Sync) /\ WF_vars(StopA)
+Safe == ~startedLate /\ (b # "absent" => canceled)
+Settles == (oak = "joined") ~> (a \in {"refused","finished","stopped"})
+=============================================================================

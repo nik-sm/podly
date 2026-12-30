@@ -80,6 +80,7 @@ The cluster check also runs the following models and verifies counterexamples wi
 |---|---|
 | [Depends](Depends.tla) | Dependencies, replacement, queue order and recovery |
 | [Membership](Membership.tla) | Recovery after worker removal, renaming and name reuse |
+| [Rejoin](Rejoin.tla) | Lost job replacement, cancellation across a server restart, refusal of an unseen assignment and eventual termination after reconnection |
 | [Recovery](Recovery.tla) | Former assignments, partial journal reports and lost results |
 | [Placement](Placement.tla) | Worker capacity, exclusive GPUs and reservations |
 | [Affinity](Affinity.tla) | Bounded preference for the previous build worker |
@@ -88,3 +89,9 @@ The cluster check also runs the following models and verifies counterexamples wi
 | [Volume](Volume.tla) | Shared volume identity, interrupted preparation and mount changes before launch |
 
 The volume model assumes the mount stays stable while Podman creates the container. The models use small clusters and abstract file contents. The [virtual machines](../machines/test.py) exercise real transfers, network storage, services, reboots, power loss and disconnection. A virtual power failure cannot reproduce every physical disk failure.
+
+### Replacement of a lost job
+
+The server can assign replacement B while worker Oak is offline. Original job A might still start or finish on Oak before Oak receives the cancellation. The server records cancellation of A in the same transaction as B. The server sends the cancellation when Oak reports the open job or asks for the undelivered assignment. After synchronization the worker refuses any new launch of A and stops a running A. A completed A keeps the recorded outcome.
+
+\`Rejoin.tla\` checks that a restart preserves cancellation and that A eventually stops after Oak rejoins. The progress check assumes that communication resumes and Podman can stop the container. The model allows A and B to overlap while Oak is disconnected. The model does not guarantee immediate remote cancellation.
