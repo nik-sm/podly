@@ -17,6 +17,7 @@ use crate::{
 
 pub const BASE_IMAGE: &str = "localhost/podly-base";
 pub const PROXY_IMAGE: &str = "localhost/podly-proxy";
+pub(crate) const SANDBOX_WORKSPACES: &str = "/workspaces";
 pub const ALLOWED_PODMAN_PREFIXES: &[&str] = &["--cap-add=", "--security-opt=", "--volume=", "--device="];
 
 #[derive(Debug, Clone)]
@@ -133,7 +134,7 @@ impl WorkspaceLocation {
             .map(|p| p.to_string_lossy().trim_start_matches('/').to_string())
             .unwrap_or_default();
         // The same with and without .podly/. Git worktrees and agents' transcripts name this path.
-        let cws = format!("/workspaces{}", ws.to_string_lossy()).trim_end_matches('/').to_owned();
+        let cws = format!("{SANDBOX_WORKSPACES}{}", ws.to_string_lossy()).trim_end_matches('/').to_owned();
         let workdir = if sub.is_empty() { cws.clone() } else { format!("{cws}/{sub}") };
         Self { ws, local_dir, approved: None, name, sub, cws, workdir }
     }

@@ -107,6 +107,7 @@ The server can assign replacement B while worker Oak is offline. Original job A 
 
 | What can go wrong | Model fault | Rust test in [the process suite](../../tests/cluster.rs) |
 |---|---|---|
+| A sandbox mount and the host checkout use separate keys | Workspace `mount` | `host_and_sandbox_builds_share_each_checkout_but_keep_subdirectories_separate` |
 | A returning build no longer has the latest grant and another build starts | Workspace `rejoin`, `journal` | `a_returning_build_blocks_new_grants_even_after_another_worker_finished_a_build` and [the grant tests](../../src/cluster/workspace.rs) |
 | An incomplete journal changes registration before sending details | Workspace `membership` | [The partial recovery test](../../src/cluster/serve/tests.rs) |
 | A restart loses report times and permits immediate removal | Rejoin `restart` | `a_server_restart_guards_existing_registrations_and_a_new_report_extends_the_guard` |

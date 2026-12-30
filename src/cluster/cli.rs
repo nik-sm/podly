@@ -321,6 +321,7 @@ pub struct Submission {
     /// Reuse a private workspace for this --worktree. Builds start clean by default.
     ///
     /// Builds with the same project, worktree and name run in sequence.
+    /// Host and sandbox submissions share the mounted checkout's workspace.
     /// Podly updates the sources. The build tool manages generated files.
     /// Podly can wait up to 30 seconds for the previous worker.
     #[arg(long, value_name = "NAME")]

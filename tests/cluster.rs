@@ -2143,6 +2143,82 @@ fn two_real_sandboxes_only_control_their_own_jobs() {
 
 #[test]
 #[ignore = "requires rootless Podman and the podly base image"]
+fn host_and_sandbox_builds_share_each_checkout_but_keep_subdirectories_separate() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 2, "");
+    let repo = lab.path("repo");
+    assert!(Command::new("git").args(["init", "-q"]).arg(&repo).status().unwrap().success());
+    for sub in ["one", "two"] {
+        fs::create_dir(repo.join(sub)).unwrap();
+        fs::write(repo.join(sub).join("file"), "source").unwrap();
+    }
+    let host = |tree: &str, script: &str| {
+        let out = lab
+            .command(
+                "s1",
+                &[
+                    "cluster",
+                    "submit",
+                    "--force",
+                    "--worktree",
+                    tree,
+                    "--incremental",
+                    "game",
+                    "--time-limit",
+                    "60s",
+                    "--cmd",
+                    script,
+                ],
+            )
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let root = host(
+        ".",
+        "echo root >>/witness/starts; while ! test -f /witness/release; do sleep .1; done; touch worktree/root",
+    );
+    lab.started("root");
+    let first = host("one", "test \"$PODLY_INCREMENTAL\" = fresh; touch worktree/one");
+    lab.run("s1", &["cluster", "wait", &first, "--timeout", "12s"]);
+
+    // No .podly directory. Changing directory inside the sandbox preserves
+    // the project bound to the socket and selects a different worktree.
+    let agent = lab.id("agent");
+    let script = format!(
+        r#"
+        podly cluster submit --id {agent}@"$(cat /run/podly-cluster/server)" --worktree . --incremental game \
+            --cmd 'test "$PODLY_INCREMENTAL" = reused; test -f worktree/root'
+        cd one
+        podly cluster submit --worktree . --incremental game --wait --timeout 12s \
+            --cmd 'test "$PODLY_INCREMENTAL" = reused; test -f worktree/one'
+        cd ../two
+        podly cluster submit --worktree . --incremental game --wait --timeout 12s \
+            --cmd 'test "$PODLY_INCREMENTAL" = fresh; test ! -e worktree/one; touch worktree/two'
+    "#
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_podly"))
+        .current_dir(&repo)
+        .env("PODLY_STATE_DIR", lab.path("s1"))
+        .env("PODLY_CONFIG_DIR", lab.path("config"))
+        .env_remove("PODLY_CLUSTER_DIR")
+        .args(["tmp", "--cluster", "--offline", "--", "bash", "-euc", &script])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let status = lab.run("s1", &["cluster", "status", &agent]);
+    assert!(status.contains("waiting") && status.contains(&root), "{status}");
+    fs::write(lab.path("witness/release"), "").unwrap();
+    let second = host("two", "test \"$PODLY_INCREMENTAL\" = reused; test -f worktree/two");
+    lab.run("s1", &["cluster", "wait", &root, &agent, &second, "--timeout", "15s"]);
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
 fn private_workspaces_serialize_and_keep_only_successful_builds() {
     let mut lab = Lab::new();
     lab.serve("s1", "");

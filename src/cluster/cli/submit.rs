@@ -1,5 +1,27 @@
 use super::*;
 
+// A project socket fixes the project even when the caller changes directory.
+// Undo just the sandbox mount prefix on the canonical worktree path.
+fn worktree_id(path: &Path, sandbox: bool) -> String {
+    if !sandbox {
+        return project_id(path);
+    }
+    match path.strip_prefix(crate::config::SANDBOX_WORKSPACES) {
+        Ok(relative) => project_id(&Path::new("/").join(relative)),
+        Err(_) => format!("sandbox:{}", project_id(path)),
+    }
+}
+
+#[test]
+fn worktree_identity_removes_one_mount_prefix_only_for_sandbox_paths() {
+    let host = |path: &str| worktree_id(Path::new(path), false);
+    let sandbox = |path: &str| worktree_id(Path::new(path), true);
+    assert_eq!(host("/workspaces/project"), sandbox("/workspaces/workspaces/project"));
+    assert_ne!(host("/workspaces/project"), host("/project"));
+    assert_ne!(host("/tmp/project"), sandbox("/tmp/project"));
+    assert_ne!(sandbox("/workspaces/tmp/project"), sandbox("/tmp/project"));
+}
+
 impl Client {
     pub(super) fn queue(&mut self, old: Option<String>, options: Submission) -> Result<i32> {
         let id = if let Some(value) = &options.id {
@@ -97,8 +119,8 @@ impl Client {
         if let Some(name) = options.incremental {
             ensure!(!name.is_empty(), "provide a workspace name");
             let dir = options.worktree.as_ref().context("--incremental needs --worktree DIR")?;
-            spec.incremental =
-                Some(crate::cluster::workspace::Workspace { name, worktree: project_id(&dir.canonicalize()?) });
+            let worktree = worktree_id(&dir.canonicalize()?, self.0.token.is_empty());
+            spec.incremental = Some(crate::cluster::workspace::Workspace { name, worktree });
         }
         if let Some(dir) = &options.worktree {
             for path in sources::worktree(dir, &options.exclude, &mut capture)? {
