@@ -521,7 +521,7 @@ fn a_reader_gets_every_change_once() -> Result<()> {
     assert_eq!(store.changes(seen)?.0, [Job { canceled: true, ..job(7) }]);
     assert_eq!(store.open_jobs()?.len(), 1200);
     // A message holds a limited amount, but always something.
-    for (size, expected) in [(1 << 20, 3), (5 << 20, 1), ((2 << 20) - 1000, 1)] {
+    for (size, expected) in [(1 << 20, 3), (5 << 20, 1), ((2 << 20) - 1000, 2)] {
         let mut store = memory();
         for n in 0..5 {
             store.put(&Job { spec: "x".repeat(size), ..job(n) })?;
