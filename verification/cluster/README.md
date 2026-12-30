@@ -119,6 +119,9 @@ The server can assign replacement B while worker Oak is offline. Original job A 
 | A replacement redirects an assigned consumer, or a delayed report bypasses removal | Membership `retarget`, `late` | [The removal test](../../src/cluster/tests.rs) |
 | A rejoined worker reuses an invalidated build | Workspace `removed` | `private_workspaces_serialize_and_keep_only_successful_builds` |
 | A log prefix looks complete or grows after cleanup | Delivery `prefix`, `deleted`, `append` | `cleanup_after_worker_removal_is_final_even_if_the_worker_returns` |
+| A power cut loses the only copy of finished output or logs | Delivery `unsynced` | [The virtual machine delivery test](../machines/test.py) |
+| Recovery accepts missing files or streams after success | Delivery `required`, `log` | `recovery_reports_missing_results_and_logs_after_success` |
+| A job replaces the output directory with a file or link | Delivery `root` | `collect_reports_an_invalid_output_directory` |
 | A worker silently drops unreadable results | Delivery `empty` | `files_travel_with_a_job_and_back` |
 | Cleanup races the last upload | Delivery `early`, `redeliver` | `cleanup_skips_unfinished_delivery_and_a_lost_ack_never_recreates_cleaned_results` |
 | A submission retry restores cleaned inputs | Delivery `retry` | `retry_advice_is_only_for_a_lost_reply_and_names_the_original_server` |

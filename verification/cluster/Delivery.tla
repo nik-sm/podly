@@ -2,12 +2,29 @@
 \* A command has exited. Logs can still be in transit. The worker owns
 \* the result until the server commits the manifest and acknowledges it.
 CONSTANT Fault
-VARIABLES logs, directory, packed, stored, worker, cleaned, eof, orphan, owner
-vars == <<logs,directory,packed,stored,worker,cleaned,eof,orphan,owner>>
+VARIABLES local, logs, directory, packed, stored, worker, cleaned, eof, orphan, owner
+delivery == <<logs,directory,packed,stored,worker,cleaned,eof,orphan,owner>>
+vars == <<local, delivery>>
 Init ==
-    /\ logs = FALSE /\ directory \in {"empty","unreadable","file"}
+    /\ local = "dirty" /\ logs = FALSE /\ directory \in {"empty","unreadable","file","invalid"}
     /\ packed = "none" /\ stored = "none" /\ worker = TRUE
     /\ cleaned = "no" /\ eof = FALSE /\ orphan = FALSE /\ owner = "online"
+\* The helper must sync both streams, all regular files and directory entries
+\* before leaving proof of success. Only committed bytes survive a power cut.
+Sync == local = "dirty" /\ local' = "synced" /\ UNCHANGED delivery
+Finish ==
+    /\ local = "synced" \/ (local = "dirty" /\ Fault = "unsynced")
+    /\ local' = IF local = "synced" THEN "finished" ELSE "unsafe"
+    /\ UNCHANGED delivery
+PowerCut ==
+    /\ local \in {"finished","unsafe"} /\ worker /\ packed = "none"
+    /\ local' = IF local = "unsafe" THEN "lost" ELSE local
+    /\ UNCHANGED delivery
+\* Even if someone deletes a required file or a stream after success,
+\* recovery must report the loss and never change the job's exit.
+Damage ==
+    /\ local = "finished" /\ directory = "file" /\ ~logs /\ packed = "none" /\ worker
+    /\ local' \in {"missingFile","missingLog"} /\ UNCHANGED delivery
 Membership ==
     /\ owner' \in CASE owner = "online" -> {"offline"}
                    [] owner = "offline" -> {"online","removed"}
@@ -23,7 +40,11 @@ RestoreAccess ==
 Pack ==
     /\ (logs \/ cleaned # "no") /\ packed = "none" /\ worker
     /\ directory # "unreadable" \/ Fault = "empty"
-    /\ packed' = IF directory = "file" THEN "file" ELSE "empty"
+    /\ packed' = CASE local = "missingLog" /\ Fault # "log" -> "incomplete"
+                      [] local = "missingFile" -> IF Fault = "required" THEN "empty" ELSE "incomplete"
+                      [] directory = "invalid" /\ Fault # "root" -> "incomplete"
+                      [] directory = "file" -> "file"
+                      [] OTHER -> "empty"
     /\ UNCHANGED <<logs,directory,stored,worker,cleaned,eof,orphan,owner>>
 Deliver ==
     /\ owner = "online" /\ packed # "none" /\ worker /\ stored = "none"
@@ -43,13 +64,20 @@ Clean ==
 Follow ==
     /\ stored # "none" \/ cleaned = "delivered"
        \/ (owner = "removed" /\ Fault = "prefix") \/ (cleaned # "no" /\ Fault = "deleted")
+    /\ local # "missingLog" \/ Fault = "log"
     /\ eof' = TRUE /\ UNCHANGED <<logs,directory,packed,stored,worker,cleaned,orphan,owner>>
 Retry ==
     /\ cleaned # "no" /\ orphan' = (orphan \/ Fault = "retry")
     /\ UNCHANGED <<logs,directory,packed,stored,worker,cleaned,eof,owner>>
-Spec == Init /\ [][Membership \/ FinishLogs \/ RestoreAccess \/ Pack \/ Deliver \/ Acknowledge \/ Clean \/ Follow \/ Retry]_vars
-Safe == /\ (eof => logs) /\ ~orphan /\ cleaned # "unsafe"
+Transfer ==
+    /\ local \in {"finished","unsafe","missingFile","missingLog"}
+    /\ Membership \/ FinishLogs \/ RestoreAccess \/ Pack \/ Deliver \/ Acknowledge \/ Clean \/ Follow \/ Retry
+    /\ UNCHANGED local
+Spec == Init /\ [][Sync \/ Finish \/ PowerCut \/ Damage \/ Transfer]_vars
+Safe == /\ local # "lost"
+        /\ (eof => logs /\ local # "missingLog") /\ ~orphan /\ cleaned # "unsafe"
+        /\ (local \in {"missingFile","missingLog"} => stored \in {"none","incomplete"})
         /\ (cleaned = "partial" => ~logs)
         /\ (stored = "empty" => directory = "empty")
-        /\ (~worker /\ cleaned = "no" => stored = directory)
+        /\ (~worker /\ cleaned = "no" => stored \in {directory,"incomplete"})
 =========================================================================

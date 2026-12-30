@@ -114,7 +114,7 @@ for fault in forget project lost traverse cycle canceled; do
     run_tlc Producers Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Delivery Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
-for fault in empty early retry redeliver append prefix deleted; do
+for fault in unsynced required log root empty early retry redeliver append prefix deleted; do
     run_tlc Delivery Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Reclaim Spec 'INVARIANT Safe
