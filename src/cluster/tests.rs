@@ -819,3 +819,36 @@ fn replacements_cannot_cross_projects_or_form_cycles_through_canceled_jobs() -> 
     s.replace(me, "new", "a", &a)?;
     Ok(())
 }
+
+#[test]
+fn a_shared_dependency_is_visited_once_and_a_partial_report_has_no_edges_yet() -> Result<()> {
+    let mut s = server(memory(), 0);
+    let me = SERVERS[0];
+    let deps = |ids: &str| ids.split_whitespace().map(str::parse).collect::<Result<Vec<after::After>>>();
+    for (id, upstream) in [("a", ""), ("b", ""), ("c", "a")] {
+        let spec = container::Spec { after: deps(upstream)?, ..Default::default() };
+        s.submit(me, id, &serde_json::to_string(&spec)?)?;
+    }
+    // Traversal visits c and its input a first, then b. The repeated edge to
+    // a must not hide the last distinct predecessor or expand its tree again.
+    assert_eq!(s.pending(&deps("a b c")?, None)?, Some(after::Pending::Waiting("b".into())));
+    let partial = Job { spec: String::new(), ..granted(1, 0) };
+    s.store.put(&partial)?;
+    assert_eq!(s.pending(&deps(&partial.id)?, Some("b"))?, None);
+    Ok(())
+}
+
+#[test]
+fn an_open_workspace_is_reserved_before_the_complete_job_description_arrives() -> Result<()> {
+    let mut s = server(memory(), 1);
+    s.add("current", "oak", Role::Machine)?;
+    s.store.0.execute("INSERT INTO recovering VALUES (?,?,?)", [ID, "current", "build"])?;
+    assert_eq!(s.recovering("build")?.as_deref(), Some(ID));
+    assert_eq!(s.recovering("other")?, None);
+    s.submit(SERVERS[1], "new", "{}")?;
+    let next = s.latest("new")?;
+    assert!(!s.assign_build(&next, "another", vec![], "build")?);
+    s.remove("oak")?;
+    assert!(s.assign_build(&next, "another", vec![], "build")?);
+    Ok(())
+}
