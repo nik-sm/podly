@@ -723,24 +723,40 @@ fn an_unassigned_job_from_another_server_requires_explicit_replacement() -> Resu
 fn overview_keeps_all_running_and_bounds_queue_and_history_within_each_project() -> Result<()> {
     let mut server = server(memory(), 0);
     for project in ["first", "second"] {
+        let spec = container::Spec { project: project.into(), ..Default::default() };
         for n in 0..50 {
             let id = format!("{project}-{n}");
-            let spec = container::Spec { project: project.into(), ..Default::default() };
             server.submit(SERVERS[0], &id, &serde_json::to_string(&spec)?)?;
-            if n < 12 {
-                server.cancel(&id)?;
-            } else if n < 15 {
+            if (12..15).contains(&n) {
                 server.grant(&id, "worker")?;
             }
         }
+        // Finish in the opposite order to submission.
+        for n in (0..12).rev() {
+            server.cancel(&format!("{project}-{n}"))?;
+        }
     }
-    assert_eq!(server.overview(None)?.len(), 36);
-    let jobs = server.overview(Some("second"))?;
-    assert_eq!(jobs.len(), 33);
-    assert!(jobs.iter().all(|job| job.id.starts_with("second-")));
-    for n in 0..50 {
-        assert_eq!(jobs.iter().any(|job| job.id == format!("second-{n}")), (2..35).contains(&n));
-    }
+    let ids = |jobs: Vec<Job>| jobs.into_iter().map(|job| job.id).collect::<Vec<_>>();
+    let all = ids(server.overview(None)?);
+    assert_eq!(all.len(), 36);
+    assert_eq!(&all[26..], (0..10).map(|n| format!("second-{n}")).collect::<Vec<_>>());
+    let first = (12..35).chain(0..10).map(|n| format!("first-{n}")).collect::<Vec<_>>();
+    assert_eq!(ids(server.overview(Some("first"))?), first);
+    assert_eq!(server.store.project_changes(0, Some("first"))?.0.len(), 50);
+
+    let spec = container::Spec { project: "first".into(), ..Default::default() };
+    server.replace(SERVERS[0], "replacement", "first-15", &spec)?;
+    server.cancel("first-12")?; // The worker still holds the grant.
+    let current = ids(server.overview(Some("first"))?);
+    assert_eq!(&current[..5], ["first-12", "first-13", "first-14", "replacement", "first-16"]);
+    assert_eq!(current[23], "first-15");
+    server.grant("replacement", "worker")?;
+    let granted = server.granted(&["worker".into()])?;
+    assert!(granted[0].canceled);
+    assert_eq!(
+        ids(granted),
+        ["first-12", "first-13", "first-14", "second-12", "second-13", "second-14", "replacement"]
+    );
     Ok(())
 }
 

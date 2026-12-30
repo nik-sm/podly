@@ -323,8 +323,9 @@ impl Server {
             r#""end" IS NULL AND worker IS NULL ORDER BY
             coalesce((SELECT place FROM replacements WHERE new=jobs.id),rowid) LIMIT 20"#,
         )?);
-        jobs.extend(select(
-            r#""end" IS NOT NULL ORDER BY (SELECT rowid FROM finished WHERE job=jobs.id) DESC LIMIT 10"#,
+        jobs.extend(self.store.select(
+            "JOIN finished f ON jobs.id=f.job WHERE (?1 IS NULL OR project=?1) ORDER BY f.rowid DESC LIMIT 10",
+            [project],
         )?);
         Ok(jobs)
     }
