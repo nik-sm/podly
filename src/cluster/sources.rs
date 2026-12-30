@@ -2,7 +2,8 @@
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
-    fs, io,
+    fs,
+    io::{self, Read},
     os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
     process::Command,
@@ -12,6 +13,25 @@ use anyhow::{Context, Result, ensure};
 use walkdir::WalkDir;
 
 use super::files::{Capture, Entry};
+
+/// Execute the exact file under its original name, even if the name contains shell syntax.
+pub fn script(path: &Path, capture: &mut Capture) -> Result<String> {
+    let name = path.file_name().and_then(OsStr::to_str).context("a script needs a file name")?;
+    ensure!(path.is_file(), "expected a script file at {}. Use --cmd for a shell command", path.display());
+    let mut start = [0; 2];
+    ensure!(
+        fs::File::open(path)?.read_exact(&mut start).is_ok() && &start == b"#!",
+        "{} needs a shebang such as #!/bin/sh",
+        path.display()
+    );
+    input(path, capture)?;
+    ensure!(
+        matches!(capture.tree.0.get(&format!("input/{name}")), Some(Entry::File { run: true, .. })),
+        "{} needs execute permission",
+        path.display()
+    );
+    Ok(format!("exec './input/{}'", name.replace('\'', "'\\''")))
+}
 
 /// A file or folder goes to `input/` under its own name. Links are followed,
 /// because a job cannot reach what is behind them.

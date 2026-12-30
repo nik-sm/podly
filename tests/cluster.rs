@@ -785,3 +785,35 @@ fn a_server_restored_from_a_copy_stops_granting_jobs() {
     wait("the job ends", || (lab.seen("ends", "job") > 0).then_some(()));
     assert_eq!(lab.seen("starts", "job"), 1);
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn scripts_run_only_in_the_job_and_keep_their_names() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    let script = lab.path("agent's $(exit 2) script");
+    let file = script.to_str().unwrap();
+    let submit = ["cluster", "submit", "--id", &lab.id("file"), file];
+    assert!(!lab.ask("s1", &["cluster", "submit", file, "--cmd", "false"]).status.success());
+    fs::write(&script, "echo missing").unwrap();
+    assert!(!lab.ask("s1", &submit).status.success());
+    fs::write(&script, "#!/bin/sh\necho missing").unwrap();
+    assert!(!lab.ask("s1", &submit).status.success());
+    program::write_program(&script, "#!/bin/sh\nprintf '%s' \"$0\" >output/path\n");
+    lab.run("s1", &submit);
+    fs::remove_file(script).unwrap();
+    let mut pipe = lab
+        .command("s1", &["cluster", "submit", "--id", &lab.id("pipe"), "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    writeln!(pipe.stdin.take().unwrap(), "var=hello\necho $var >output/greeting").unwrap();
+    assert!(pipe.wait().unwrap().success());
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    assert!(lab.collect("s1", "file", "out").status.success());
+    assert_eq!(fs::read_to_string(lab.path("out/path")).unwrap(), "./input/agent's $(exit 2) script");
+    assert!(lab.collect("s1", "pipe", "piped").status.success());
+    assert_eq!(fs::read_to_string(lab.path("piped/greeting")).unwrap(), "hello\n");
+}

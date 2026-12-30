@@ -2,7 +2,7 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{IsTerminal, Write, stderr, stdin, stdout},
+    io::{IsTerminal, Read, Write, stderr, stdin, stdout},
     net::{IpAddr, TcpListener, UdpSocket},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -51,14 +51,24 @@ pub enum ClusterCommand {
         /// Name in the cluster
         name: String,
     },
-    /// Queue a command, and print the ID of the job
+    /// Queue a command or script and print the job ID
     ///
     /// The command runs in a folder of its own, with your files in `input/` and
     /// `worktree/`. What it writes to `output/` comes back to the server.
+    #[command(after_help = "Examples:
+  podly cluster submit --cmd 'echo hello'
+  podly cluster submit --input data.csv ./run.py
+  printf 'echo hello\\n' | podly cluster submit -
+
+Podly sends ./run.py as input/run.py and runs ./input/run.py in the job container.
+The script needs a shebang and execute permission. Use --cmd or - for shell text.")]
     Submit {
+        /// Executable script to send, or - to read shell commands from standard input
+        #[arg(value_name = "SCRIPT", required_unless_present = "cmd", conflicts_with = "cmd")]
+        script: Option<PathBuf>,
         /// Shell command or script text
         #[arg(long, value_name = "COMMAND", allow_hyphen_values = true)]
-        cmd: String,
+        cmd: Option<String>,
         /// Send a file or folder. The job finds it in `input/` (repeatable)
         #[arg(long, value_name = "PATH")]
         input: Vec<PathBuf>,
@@ -315,11 +325,21 @@ impl Client {
 
     fn run(&mut self, command: ClusterCommand) -> Result<i32> {
         match command {
-            ClusterCommand::Submit { cmd, input, worktree, exclude, collect, time_limit, id } => {
+            ClusterCommand::Submit { script, cmd, input, worktree, exclude, collect, time_limit, id } => {
                 if let Some(folder) = &collect {
                     is_new(folder)?;
                 }
                 let mut capture = Capture::default();
+                let cmd = match (cmd, script) {
+                    (Some(cmd), None) => cmd,
+                    (None, Some(path)) if path == Path::new("-") => {
+                        let mut text = String::new();
+                        stdin().read_to_string(&mut text)?;
+                        text
+                    }
+                    (None, Some(path)) => sources::script(&path, &mut capture)?,
+                    _ => bail!("submit a script or use --cmd"),
+                };
                 for path in &input {
                     sources::input(path, &mut capture)?;
                 }

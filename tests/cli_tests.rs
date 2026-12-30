@@ -64,7 +64,7 @@ fn discover_commands_without_a_home_or_podman() {
     assert!(!index.iter().any(|e| e["command"] == "podly worker job-helper"));
     let submit = "podly cluster submit";
     let cmd = option(submit, "--cmd");
-    assert!(cmd["value"] == "COMMAND" && cmd["required"] == true && cmd.get("repeatable").is_none());
+    assert!(cmd["value"] == "COMMAND" && cmd.get("required").is_none() && cmd.get("repeatable").is_none());
     let limit = option(submit, "--time-limit");
     assert!(limit.get("default").is_none() && limit.get("required").is_none());
     assert!(option(submit, "--help").is_null());
