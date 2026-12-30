@@ -1,7 +1,9 @@
-Examples:
-  podly worker run            Run jobs. Leave this open
-  podly worker run --cpus 4   Offer four CPUs to jobs
+Join a cluster first with podly cluster join.
 
-Join a cluster first with `podly cluster join`.
-Jobs run without network access, each in a container of its own. If you stop
-the worker, running jobs go on, and the next `podly worker run` finds them.
+  podly worker start                 Run the worker in the foreground
+  podly worker run --cpus 4 --save   Offer four CPUs and save the settings
+  podly worker stop --drain --wait   Finish assigned jobs, return results and exit
+  podly worker stop                  Cancel assigned jobs and stop
+
+Each job runs without network access in a private container. A terminal
+interrupt leaves running jobs alone. The next worker run finds those jobs.

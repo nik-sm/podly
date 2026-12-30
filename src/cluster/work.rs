@@ -2,7 +2,7 @@
 //! and the next worker process on the same folder finds them again.
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::Child,
@@ -39,7 +39,47 @@ const LOOK_AT_DISK: Duration = Duration::from_secs(10);
 /// How much output one request contains.
 const PIECE: u64 = 1 << 20;
 
+#[derive(Copy, Clone, PartialEq)]
+enum Mode {
+    Run,
+    Drain,
+    Cancel,
+}
+
+fn lock_file(dir: &Path) -> Result<File> {
+    Ok(File::options().create(true).truncate(false).read(true).write(true).open(dir.join("running"))?)
+}
+
+/// Keep the lock through the last delivery and closure of the journal.
+pub(super) fn running(dir: &Path) -> Result<File> {
+    let lock = lock_file(dir)?;
+    lock.try_lock().context("a worker is already running")?;
+    for request in ["cancel", "drain"] {
+        match fs::remove_file(dir.join(request)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(lock)
+}
+
+pub(super) fn stop(dir: &Path, drain: bool, wait: bool) -> Result<()> {
+    let lock = lock_file(dir)?;
+    match lock.try_lock() {
+        Ok(()) => return Ok(()),
+        Err(TryLockError::WouldBlock) => {}
+        Err(TryLockError::Error(error)) => return Err(error.into()),
+    }
+    fs::write(dir.join(if drain { "drain" } else { "cancel" }), [])?;
+    if wait {
+        lock.lock()?;
+    }
+    Ok(())
+}
+
 pub struct Worker {
+    mode: Mode,
     journal: Journal,
     /// The list of jobs that the servers told this worker about.
     copies: Store,
@@ -126,6 +166,7 @@ impl Worker {
         let (seen, canceled, helpers, stopping) = (0, HashSet::new(), Vec::new(), HashMap::new());
         let (sent, problems) = (HashMap::new(), HashMap::new());
         Ok(Self {
+            mode: Mode::Run,
             journal,
             copies,
             containers,
@@ -159,11 +200,25 @@ impl Worker {
         })
     }
 
-    pub fn run(&mut self, stop: &AtomicBool) -> Result<()> {
+    pub fn run(&mut self, dir: &Path, stop: &AtomicBool) -> Result<()> {
         println!("ready for jobs with {} CPUs and {} GB RAM", self.capacity.cpus, self.capacity.ram_gb);
         let (mut looked, mut synced) = (None::<Instant>, None::<Instant>);
         let due = |last: Option<Instant>, pause| last.is_none_or(|last| last.elapsed() >= pause);
         while !stop.load(Ordering::Relaxed) {
+            let before = self.mode;
+            if dir.join("cancel").try_exists()? {
+                self.mode = Mode::Cancel;
+            } else if dir.join("drain").try_exists()? {
+                self.mode = Mode::Drain;
+            }
+            if before != self.mode {
+                synced = None;
+                if self.mode == Mode::Cancel {
+                    for item in self.preparing.values() {
+                        item.canceled.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
             // Do not bother Podman or the server too much while they have a problem.
             if due(looked, if self.problems.contains_key(PODMAN) { PAUSE } else { TICK }) {
                 let result = self.watch()?;
@@ -176,6 +231,17 @@ impl Worker {
             let troubled = self.problems.contains_key(SERVER);
             if due(synced, if troubled { PAUSE } else { SYNC }) || (!troubled && !self.news.is_empty()) {
                 let result = self.sync().and_then(|()| self.send_outputs());
+                if self.mode != Mode::Run
+                    && result.is_ok()
+                    && self.news.is_empty()
+                    && self.preparing.is_empty()
+                    && self.journal.store().open_jobs()?.is_empty()
+                    && self.outputs.is_empty()
+                    && self.delivery.moving().is_empty()
+                    && self.delivery.trouble().is_ok()
+                {
+                    return Ok(());
+                }
                 self.note(SERVER, result);
                 synced = Some(Instant::now());
             }
@@ -227,7 +293,7 @@ impl Worker {
                     self.outputs.push_back(job.id.clone());
                 }
                 Ok(None) if !self.stopping.contains_key(&job.id) => {
-                    let why = if self.canceled.contains(&job.id) {
+                    let why = if self.mode == Mode::Cancel || self.canceled.contains(&job.id) {
                         "canceled"
                     } else if self.sizes.exceeded.contains(&job.id) {
                         "shared output exceeded its limit"
@@ -263,7 +329,7 @@ impl Worker {
         let count = news.len();
         let open = self.journal.store().open_jobs()?.into_iter().map(|job| job.id).collect();
         let available = self.containers.volume.as_ref().is_none_or(|volume| self.probe.ready(volume));
-        let capacity = (available && !self.is_full()?).then(|| self.capacity.clone());
+        let capacity = (self.mode == Mode::Run && available && !self.is_full()?).then(|| self.capacity.clone());
         let volume = self.containers.volume.as_ref().map(|v| v.id.clone());
         let mut moving = self.delivery.moving();
         moving.extend(self.outputs.iter().map(|job| Moving::unknown(job)));
@@ -305,7 +371,7 @@ impl Worker {
             preparing.canceled.fetch_or(job.canceled, Ordering::Relaxed);
             return Ok(());
         }
-        if job.canceled {
+        if self.mode == Mode::Cancel || job.canceled {
             return self.refuse(job, "canceled");
         }
         if !self.fits_here(job)? {

@@ -1200,3 +1200,24 @@ fn inspect_worker_and_follow_a_real_job_after_the_client_times_out() {
         serde_json::from_str(&lab.run("s1", &["cluster", "status", &other, "--json"])).unwrap();
     assert_eq!(line["details"]["script"], "exit 9");
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn explicit_stop_cancels_and_drain_finishes_without_taking_another_job() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    assert!(lab.submit("s1", "first", 15).status.success());
+    lab.started("first");
+    assert!(lab.submit("s1", "second", 300).status.success());
+    lab.run("oak", &["worker", "stop", "--drain", "--wait"]);
+    assert_eq!(lab.status("s1", "second").unwrap().state, "queued");
+    assert_eq!(lab.end("s1", "first", 15).state, "succeeded");
+    lab.kill("oak");
+    lab.work("oak", 1, "");
+    lab.started("second");
+    lab.run("oak", &["worker", "stop", "--wait"]);
+    assert_eq!(lab.end("s1", "second", 300).reason, "canceled");
+    lab.run("oak", &["worker", "stop"]);
+}

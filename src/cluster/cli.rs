@@ -318,13 +318,23 @@ pub enum ConfigCommand {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum WorkerCommand {
-    /// Run jobs here, until you stop it. Running jobs go on
+    /// Start this worker in the foreground. A terminal interrupt leaves jobs running.
+    #[command(visible_alias = "start")]
     Run {
         #[command(flatten)]
         offer: super::resources::Offer,
         /// Remember these worker settings for later runs on this machine
         #[arg(long)]
         save: bool,
+    },
+    /// Stop taking jobs and cancel current jobs, or finish them with --drain
+    Stop {
+        /// Finish jobs already assigned to this worker
+        #[arg(long)]
+        drain: bool,
+        /// Wait until the worker has returned the results and exited
+        #[arg(long)]
+        wait: bool,
     },
     /// Runs one job for the worker
     #[command(hide = true)]
@@ -358,16 +368,18 @@ pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
 pub fn worker(command: WorkerCommand, state: &Path) -> Result<()> {
     match command {
         WorkerCommand::JobHelper { folder, args } => container::help(&folder, &args, &crate::cli::install_stop_flag()),
+        WorkerCommand::Stop { drain, wait } => super::work::stop(&folder(state, "worker")?, drain, wait),
         WorkerCommand::Run { offer, save } => {
             let program = PathBuf::from("/proc/self/exe");
             let dir = folder(state, "worker")?;
+            let _running = super::work::running(&dir)?;
             let offer = offer.resolve(&dir)?;
             let mut worker = super::work::Worker::open(&dir, offer.image(), program, &offer)?;
             worker.check()?;
             if save {
                 offer.save(&dir)?;
             }
-            worker.run(&crate::cli::install_stop_flag())
+            worker.run(&dir, &crate::cli::install_stop_flag())
         }
     }
 }
