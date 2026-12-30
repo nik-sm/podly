@@ -213,3 +213,28 @@ fn only_matching_and_available_gpus_may_reach_a_job() {
     assert_eq!(free.allocate("oak", &request), Some(vec![2]));
     assert!(!free.permits(&request, &[0]));
 }
+
+#[test]
+fn invalid_requests_and_gpu_requirements_have_separate_checks() {
+    for r in [
+        Request { cpus: 0, ..Default::default() },
+        Request { ram_gb: 0, ..Default::default() },
+        Request { gpu_model: Some("A".into()), ..Default::default() },
+        Request { gpu_memory_gb: Some(4), ..Default::default() },
+    ] {
+        assert!(r.check().is_err());
+    }
+    let c = Capacity {
+        cpus: 1,
+        ram_gb: 4,
+        devices: [(0, Gpu { model: "NVIDIA L4".into(), memory_mib: 953 })].into(),
+        ..Default::default()
+    };
+    for (model, gb, fits) in [("l4", 1, false), ("OTHER", 0, false), ("l4", 0, true)] {
+        let r = Request { gpus: 1, gpu_model: Some(model.into()), gpu_memory_gb: Some(gb), ..Default::default() };
+        assert!(r.check().is_ok());
+        assert_eq!(c.free().allocate("x", &r).is_some(), fits);
+    }
+    let r = Request { tags: vec!["large".into()], ..Default::default() };
+    assert!(c.free().allocate("x", &r).is_none());
+}
