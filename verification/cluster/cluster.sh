@@ -90,7 +90,7 @@ for fault in keep ignore; do
     run_tlc Membership Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Rejoin Spec 'PROPERTY OnlyOffline' 0 'CONSTANT Fault = "none"'
-run_tlc Rejoin Spec 'PROPERTY OnlyOffline' 12 'CONSTANT Fault = "online"'
+run_tlc Rejoin Spec 'PROPERTY OnlyOffline' 13 'CONSTANT Fault = "online"'
 run_tlc Rejoin Fair 'INVARIANT Safe
 PROPERTY Settles' 0 'CONSTANT Fault = "none"'
 for fault in omit stale forget launch; do
