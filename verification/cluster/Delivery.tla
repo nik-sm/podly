@@ -21,7 +21,7 @@ Pack ==
 Deliver ==
     /\ packed # "none" /\ worker /\ stored = "none"
     /\ stored' = IF cleaned THEN "none" ELSE packed
-    /\ orphan' = cleaned
+    /\ orphan' = (orphan \/ (cleaned /\ Fault = "redeliver"))
     /\ UNCHANGED <<logs,directory,packed,worker,cleaned,eof>>
 Acknowledge ==
     /\ stored # "none" \/ cleaned
