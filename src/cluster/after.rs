@@ -361,6 +361,9 @@ fn selection_includes_the_exact_root_and_only_descendants() -> Result<()> {
         let error = absent.select(producer, &tree, &mut Tree::default()).unwrap_err();
         assert_eq!(error.to_string(), expected);
     }
+    let prefixed = "build/output/one/sub".parse::<After>()?;
+    let hint = prefixed.select("build", &tree, &mut Tree::default()).unwrap_err().to_string();
+    assert!(hint.contains("For output/one/sub, select one/sub"), "{hint}");
     assert!("build/one/link".parse::<After>()?.select("one", &tree, &mut Tree::default()).is_err());
     let mut empty = Tree::default();
     "build".parse::<After>()?.select("one", &tree, &mut empty)?;
