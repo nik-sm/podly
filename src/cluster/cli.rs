@@ -754,9 +754,9 @@ struct Response {
 #[derive(Serialize)]
 struct CleanupReport {
     id: String,
-    server: bool,
-    shared: bool,
-    logs: bool,
+    server: Option<bool>,
+    shared: Option<bool>,
+    logs: Option<bool>,
     dry_run: bool,
     error: Option<String>,
 }
@@ -769,16 +769,16 @@ impl CleanupReport {
             return Ok(());
         }
         let action = if self.dry_run { "would remove" } else { "removed" };
-        if self.server {
+        if self.server == Some(true) {
             writeln!(out, "{job}: {action} server inputs and results")?;
         }
-        if self.shared {
+        if self.shared == Some(true) {
             writeln!(out, "{job}: {action} /shared/output/{job}")?;
         }
-        if self.logs {
+        if self.logs == Some(true) {
             writeln!(out, "{job}: {action} logs")?;
         }
-        if explicit && !self.server && !self.shared && !self.logs {
+        if explicit && ![self.server, self.shared, self.logs].contains(&Some(true)) {
             writeln!(out, "{job}: nothing to remove")?;
         }
         Ok(())
@@ -887,8 +887,15 @@ impl Client {
                     .map(|id| {
                         let request = Request::Clean { job: id.clone(), dry_run, shared: clean_shared_output, logs };
                         let (server, shared, logs, error) = match self.ask(&request) {
-                            Ok((Reply::Cleaned { server, shared, logs }, _)) => (server, shared, logs, None),
-                            Err(e) => (false, false, false, Some(e.to_string())),
+                            Ok((Reply::Cleaned { server, shared, logs }, _)) => {
+                                (Some(server), Some(shared), Some(logs), None)
+                            }
+                            Err(e) => (
+                                None,
+                                (!clean_shared_output).then_some(false),
+                                (!logs).then_some(false),
+                                Some(e.to_string()),
+                            ),
                             _ => bail!("unexpected answer"),
                         };
                         Ok(CleanupReport { id, server, shared, logs, dry_run, error })

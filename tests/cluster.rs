@@ -1984,7 +1984,16 @@ fn cleanup_requires_confirmation_and_preserves_logs_by_default() {
     assert!(!deleted.status.success());
     let report: serde_json::Value = serde_json::from_slice(&deleted.stdout).unwrap();
     assert!(report[0]["error"].is_string());
+    for key in ["server", "logs"] {
+        assert_eq!(report[0].get(key), Some(&serde_json::Value::Null));
+    }
+    assert_eq!(report[0]["shared"], false);
     assert_eq!(report[1]["logs"], true);
+    let failed = lab.ask("s1", &["cluster", "cleanup", "--clean-shared-output", "no-such-job", "--json"]);
+    assert!(!failed.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(report[0].get("shared"), Some(&serde_json::Value::Null));
+    assert_eq!(report[0]["logs"], false);
     assert!(!lab.ask("s1", &["cluster", "logs", &id]).status.success());
 }
 

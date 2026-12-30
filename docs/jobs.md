@@ -137,3 +137,5 @@ If a submission loses the reply, check the job ID with `podly cluster status JOB
 **On the server host, bulk cleanup covers every project.** A sandbox can clean up only the project associated with the sandbox. Preview the selection before adding `--yes` to an age-based cleanup.
 
 Plan periodic cleanup. The server keeps inputs, results and logs until a cleanup command removes the selected data. Ordinary cleanup protects unfinished consumers and keeps logs and shared output. The server retains the first and last parts of long logs, up to 64 MiB each for stdout and stderr. Add `--logs` or `--clean-shared-output` explicitly. Check for active readers before deleting shared output. Cleanup preserves job records and published images.
+
+With `cleanup --json`, the server reports each job separately. The fields `server`, `shared` and `logs` describe each group of files. A value of `true` means cleanup removed the files or a dry run selected the files. A value of `false` means cleanup skipped the group. A value of `null` means the client could not confirm the result. Read `error` before retrying.
