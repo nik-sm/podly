@@ -246,7 +246,9 @@ mod tests {
             Containers { volume: None, folder: dir.path().into(), image: String::new(), podly: "podly".into() };
         let files = Files::open(&dir.path().join("files"), false).unwrap();
         let input = Some(Content { hash: "0".repeat(64), size: 1 });
-        let spec = serde_json::to_string(&Spec { script: String::new(), timeout: Some(1), input }).unwrap();
+        let spec =
+            serde_json::to_string(&Spec { shared_output_gb: None, script: String::new(), timeout: Some(1), input })
+                .unwrap();
         let job = Job { id: "job".into(), server: String::new(), spec, canceled: false, worker: None, end: None };
         let canceled = AtomicBool::new(false);
         // Nobody listens there.

@@ -39,6 +39,9 @@ pub enum ClusterCommand {
         #[arg(long, value_name = "DIR")]
         shared_data: Option<PathBuf>,
     },
+    /// Change a setting on the server for future submissions
+    #[command(subcommand)]
+    Config(ConfigCommand),
     /// Print an invitation for all machines that join in the next ten minutes
     Invite,
     /// Join a cluster. Asks for an invitation
@@ -145,6 +148,17 @@ impl ClusterCommand {
     pub fn only_prints(&self) -> bool {
         matches!(self, Self::Status { .. } | Self::Logs { .. })
     }
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum ConfigCommand {
+    /// Set the maximum shared output per job, in GB
+    Set {
+        #[arg(value_parser = ["shared-output-gb"])]
+        setting: String,
+        #[arg(value_parser=clap::value_parser!(u32).range(1..))]
+        gb: u32,
+    },
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -390,6 +404,10 @@ impl Client {
             }
             ClusterCommand::Cancel { job } => drop(self.ask(&Request::Cancel { job })?),
             ClusterCommand::Remove { name } => drop(self.ask(&Request::Remove { name })?),
+            ClusterCommand::Config(ConfigCommand::Set { gb, .. }) => {
+                self.ask(&Request::SetLimit { gb })?;
+                println!("Shared output limit for new jobs: {gb} GB");
+            }
             ClusterCommand::Invite => {
                 let Reply::Invitation { secret, addresses } = self.ask(&Request::Invite)?.0 else {
                     bail!("unexpected answer")
@@ -445,7 +463,7 @@ impl Client {
     fn submit(&mut self, id: &str, script: String, timeout: Option<u32>, mut capture: Capture) -> Result<()> {
         let list = tempfile::NamedTempFile::new()?;
         let input = if capture.tree.0.is_empty() { None } else { Some(capture.save(list.path())?) };
-        let spec = serde_json::to_string(&Spec { script, timeout, input })?;
+        let spec = serde_json::to_string(&Spec { shared_output_gb: None, script, timeout, input })?;
         let request = Request::Submit { server: self.0.server.clone(), job: id.into(), spec };
         let mut upload = Upload::new(capture);
         for _ in 0..5 {

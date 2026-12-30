@@ -901,3 +901,34 @@ fn shared_output_is_live_and_only_its_owner_can_write() {
     assert!(lab.collect("s1", "producer", "empty").status.success());
     assert_eq!(fs::read_to_string(share.join(format!("output/{other}/own"))).unwrap(), "ok\n");
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn shared_output_limits_apply_to_new_jobs_even_after_a_server_restart() {
+    let mut lab = Lab::new();
+    lab.shared();
+    let set = |lab: &Lab, gb: &str| lab.run("s1", &["cluster", "config", "set", "shared-output-gb", gb]);
+    set(&lab, "1");
+    let id = lab.id("large");
+    let submit = ["cluster", "submit", "--id", &id, "--cmd", "truncate -s 1100000000 /shared-output/large && sleep 30"];
+    lab.run("s1", &submit);
+    set(&lab, "2");
+    lab.kill("s1");
+    lab.serve("s1", "");
+    lab.run("s1", &submit);
+    lab.work("oak", 2, "");
+    lab.run(
+        "s1",
+        &[
+            "cluster",
+            "submit",
+            "--id",
+            &lab.id("larger"),
+            "--cmd",
+            "truncate -s 1100000000 /shared-output/large && sleep 3",
+        ],
+    );
+    assert_eq!(lab.collect("s1", "large", "one").status.code(), Some(1));
+    assert_eq!(lab.status("s1", "large").unwrap().reason, "shared output exceeded its limit");
+    assert!(lab.collect("s1", "larger", "two").status.success());
+}

@@ -162,3 +162,68 @@ impl Probe {
         self.ready && self.checked.is_some_and(|t| t.elapsed() < Duration::from_secs(3))
     }
 }
+
+/// Size checks may wait for an NFS server. Never block worker supervision.
+#[derive(Default)]
+pub struct Sizes {
+    scan: Option<thread::JoinHandle<Vec<String>>>,
+    next: Option<Instant>,
+    pub exceeded: Vec<String>,
+}
+
+impl Sizes {
+    pub fn check(&mut self, volume: &Volume, running: &[super::Job]) {
+        if self.scan.as_ref().is_some_and(|t| t.is_finished()) {
+            self.exceeded = self.scan.take().and_then(|t| t.join().ok()).unwrap_or_default();
+        }
+        if running.is_empty() || self.scan.is_some() || self.next.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        self.next = Some(Instant::now() + Duration::from_secs(1));
+        let limits: Vec<_> = running
+            .iter()
+            .filter_map(|job| {
+                let spec = serde_json::from_str::<super::container::Spec>(&job.spec).ok()?;
+                Some((job.id.clone(), u64::from(spec.shared_output_gb?) * 1_000_000_000))
+            })
+            .collect();
+        let volume = volume.clone();
+        self.scan = Some(thread::spawn(move || {
+            let mut exceeded = Vec::new();
+            for (job, limit) in limits {
+                match volume.over_limit(&job, limit) {
+                    Ok(true) => exceeded.push(job),
+                    Ok(false) => {}
+                    Err(error) => eprintln!("cannot check shared output for {job}: {error:#}"),
+                }
+            }
+            exceeded
+        }));
+    }
+}
+
+impl Volume {
+    fn over_limit(&self, job: &str, limit: u64) -> Result<bool> {
+        self.check()?;
+        let mut bytes = 0u64;
+        for item in walkdir::WalkDir::new(self.path.join("output").join(job)).follow_root_links(false) {
+            let item = match item {
+                Err(error) if error.io_error().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => continue,
+                other => other?,
+            };
+            if item.file_type().is_file() {
+                match item.metadata() {
+                    Ok(meta) => bytes = bytes.saturating_add(meta.len()),
+                    Err(error) if error.io_error().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                if bytes > limit {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}

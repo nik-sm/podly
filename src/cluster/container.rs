@@ -39,6 +39,9 @@ pub struct Spec {
     pub script: String,
     /// In seconds.
     pub timeout: Option<u32>,
+    /// The server records the operator's limit when accepting the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_output_gb: Option<u32>,
     /// The list of the files that the job needs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Content>,
@@ -170,7 +173,12 @@ impl Containers {
     /// file expects. A new version of Podman or the kernel could change that.
     pub fn check(&self) -> Result<()> {
         let id = format!("check-{}", super::digest(super::secret()?.as_bytes()));
-        let spec = serde_json::to_string(&Spec { script: CHECK.into(), timeout: Some(60), input: None })?;
+        let spec = serde_json::to_string(&Spec {
+            shared_output_gb: None,
+            script: CHECK.into(),
+            timeout: Some(60),
+            input: None,
+        })?;
         let job = Job { id: id.clone(), server: String::new(), spec, canceled: false, worker: None, end: None };
         // The startup test uses only local storage, even if the share is offline.
         let local = Self { volume: None, ..self.clone() };

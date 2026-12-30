@@ -87,6 +87,9 @@ pub enum Request {
         stream: Stream,
         from: u64,
     },
+    SetLimit {
+        gb: u32,
+    },
     Invite,
     Remove {
         name: String,
@@ -316,6 +319,7 @@ impl Service {
             Request::Submit { .. }
             | Request::Cancel { .. }
             | Request::Clean { .. }
+            | Request::SetLimit { .. }
             | Request::Invite
             | Request::Remove { .. } => member.role == Role::Admin,
         };
@@ -340,15 +344,38 @@ impl Service {
             }
             Request::Get(parts) => return Ok((Reply::Output, self.files.get(&parts)?)),
             Request::Deliver { job, list, problem } => self.deliver(member, job, list, problem)?,
+            Request::SetLimit { gb } => {
+                ensure!(self.volume.is_some(), "this cluster has no shared volume");
+                ensure!(gb > 0, "the limit must be positive");
+                self.server
+                    .lock()
+                    .store()
+                    .0
+                    .execute("INSERT OR REPLACE INTO settings VALUES ('shared-output-gb', ?)", [gb])?;
+                Reply::Done
+            }
             Request::Submit { server, job, spec } => {
                 let _using = self.using.read();
-                let Spec { input, .. } = serde_json::from_str(&spec).context("cannot understand the job")?;
-                if let Some(input) = input
-                    && self.files.complete(&input)?.is_none()
+                let mut settings: Spec = serde_json::from_str(&spec).context("cannot understand the job")?;
+                if let Some(input) = &settings.input
+                    && self.files.complete(input)?.is_none()
                 {
                     return Ok((Reply::Missing, Vec::new()));
                 }
-                self.server.lock().submit(&server, &job, &spec)?;
+                let mut owner = self.server.lock();
+                // A repeated submission with the same ID must see the original limit.
+                settings.shared_output_gb = if let Some(old) = owner.store().get(&job)? {
+                    serde_json::from_str::<Spec>(&old.spec)?.shared_output_gb
+                } else if self.volume.is_some() {
+                    Some(owner.store().0.query_row(
+                        "SELECT coalesce((SELECT value FROM settings WHERE name = 'shared-output-gb'), 100)",
+                        [],
+                        |row| row.get(0),
+                    )?)
+                } else {
+                    None
+                };
+                owner.submit(&server, &job, &serde_json::to_string(&settings)?)?;
                 step("submitted");
                 Reply::Done
             }
@@ -578,13 +605,14 @@ mod tests {
         let text = String::new;
         // The first number says who may send it: 1 any machine, 2 the server's own user.
         let none = || Content { hash: "0".repeat(64), size: 1 };
-        let requests: [(u8, &dyn Fn() -> Request); 15] = [
+        let requests: [(u8, &dyn Fn() -> Request); 16] = [
             (1, &|| Request::Sync(sync(0))),
             (1, &|| Request::Save { job: "job".into(), stream: Stream::Stdout, from: 0 }),
             (2, &|| Request::Submit { server: text(), job: text(), spec: text() }),
             (2, &|| Request::Cancel { job: text() }),
             (3, &|| Request::List { seen: 0 }),
             (3, &|| Request::Read { job: text(), stream: Stream::Stdout, from: 0 }),
+            (2, &|| Request::SetLimit { gb: 100 }),
             (2, &|| Request::Invite),
             (2, &|| Request::Remove { name: text() }),
             (3, &|| Request::Join { volume: None, secret: text(), name: text() }),
@@ -684,7 +712,7 @@ mod tests {
     }
 
     fn spec(input: Option<Content>) -> String {
-        serde_json::to_string(&Spec { script: String::new(), timeout: Some(1), input }).unwrap()
+        serde_json::to_string(&Spec { shared_output_gb: None, script: String::new(), timeout: Some(1), input }).unwrap()
     }
 
     #[test]

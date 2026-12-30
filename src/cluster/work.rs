@@ -51,6 +51,7 @@ pub struct Worker {
     delivery: Delivery,
     slots: usize,
     probe: Probe,
+    sizes: super::volume::Sizes,
     /// Whether the disk was almost full, and when somebody looked.
     full: Option<(Instant, bool)>,
     server: Membership,
@@ -118,6 +119,7 @@ impl Worker {
             delivery,
             slots,
             probe: Probe::default(),
+            sizes: Default::default(),
             full: None,
             server,
             former,
@@ -178,7 +180,11 @@ impl Worker {
         let mut problem = Ok(());
         self.helpers.retain_mut(is_running);
         self.stopping.retain(|_, child| is_running(child));
-        for job in self.journal.store().open_jobs()? {
+        let running = self.journal.store().open_jobs()?;
+        if let Some(volume) = &self.containers.volume {
+            self.sizes.check(volume, &running);
+        }
+        for job in running {
             match self.containers.look(&job.id) {
                 Ok(Some(gone)) => {
                     self.journal.finish(gone)?;
@@ -189,6 +195,8 @@ impl Worker {
                 Ok(None) if !self.stopping.contains_key(&job.id) => {
                     let why = if self.canceled.contains(&job.id) {
                         "canceled"
+                    } else if self.sizes.exceeded.contains(&job.id) {
+                        "shared output exceeded its limit"
                     } else if self.containers.overdue(&job).unwrap_or(false) {
                         "stopped at its time limit"
                     } else {
