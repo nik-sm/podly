@@ -1316,6 +1316,18 @@ fn resubmit_redirects_waiters_and_keeps_inputs_and_settings() {
     let changed: serde_json::Value =
         serde_json::from_str(&lab.run("s1", &["cluster", "status", &fixed, "--json"])).unwrap();
     assert!(changed["name"].as_str().unwrap().starts_with("echo "));
+    assert!(changed["finished_at"].as_i64().unwrap() > 0);
+    let consumer: serde_json::Value =
+        serde_json::from_str(&lab.run("s1", &["cluster", "status", &test, "--json"])).unwrap();
+    assert_eq!(consumer["details"]["after"][0], format!("{first}/app:renamed"));
+    assert_eq!(consumer["resolved_after"][0], format!("{fixed}/app:renamed"));
+    assert!(lab.run("s1", &["cluster", "status", &first]).contains(&format!("Replaced by {next}")));
+    assert!(lab.run("s1", &["cluster", "status", &test]).contains(&format!("resolved to {fixed}/app:renamed")));
+    for extra in [vec![], vec!["--all"]] {
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(&lab.run("s1", &[&["cluster", "status", "--json"][..], &extra].concat())).unwrap();
+        assert_eq!(rows[0]["id"], test);
+    }
     assert!(!lab.ask("s1", &["cluster", "resubmit", &fixed]).status.success());
     for (machine, args, message) in [
         ("s1", vec!["resubmit", &fixed], "successful job"),

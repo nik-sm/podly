@@ -84,25 +84,23 @@ fn job_view(client: &mut Client, id: &str, view: &View) -> Result<Vec<String>> {
         0 => {
             let job = client.lookup(id)?;
             rows.push(summary(&job));
-            if let Some(s) = job.details {
+            if let Some(s) = job.details.as_ref() {
                 let command = s.command_text()?;
                 let r = &s.resources;
                 rows.push(format!(
                     "Request   {} CPU   {} GB RAM   {} GPU   {} GB scratch",
                     r.cpus, r.ram_gb, r.gpus, r.scratch_gb
                 ));
-                if let Some(img) = s.image {
+                if let Some(img) = &s.image {
                     rows.push(format!("Image     {img}"));
                 }
-                if let Some(build) = s.incremental {
+                if let Some(build) = &s.incremental {
                     rows.push(format!("Workspace {}", build.name));
                 }
-                if !s.after.is_empty() {
-                    rows.push(format!(
-                        "After     {}",
-                        s.after.into_iter().map(String::from).collect::<Vec<_>>().join(", ")
-                    ));
+                if let Some(next) = &job.replaced_by {
+                    rows.push(format!("Replaced by {next}"));
                 }
+                rows.extend(job.dependencies(s));
                 rows.push(format!("Command   {}", plain(&command)));
             }
             if let Some(result) = job.results {

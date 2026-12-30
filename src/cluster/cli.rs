@@ -749,6 +749,9 @@ struct Response {
 #[derive(Serialize)]
 struct Line {
     name: Option<String>,
+    finished_at: Option<i64>,
+    replaced_by: Option<String>,
+    resolved_after: Vec<super::after::After>,
     exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<Spec>,
@@ -1258,7 +1261,7 @@ impl Client {
     ) -> Result<i32> {
         let mut told = String::new();
         let (outcome, results, line) = loop {
-            let Reply::List { jobs, results, workers, names, pending, .. } =
+            let Reply::List { jobs, results, workers, names, pending, mut history, .. } =
                 self.read_until(Request::Look { job: id.into() }, deadline)?.0
             else {
                 bail!("unexpected answer")
@@ -1275,6 +1278,7 @@ impl Client {
             }
             if let (Some(outcome), Some(results)) = (outcome, &results) {
                 let mut line = self.describe(job, Some(results.clone()), &workers, &names);
+                line.history(&mut history);
                 line.details = None;
                 break (outcome, results.clone(), line);
             }
@@ -1355,9 +1359,10 @@ impl Client {
 
     fn status(&mut self, all_jobs: bool) -> Result<Vec<Line>> {
         let mut waits = HashMap::new();
-        let (mut all, mut last, mut delivered) = (Vec::<Job>::new(), 0, HashMap::new());
+        let mut histories = HashMap::new();
+        let (mut all, mut last, mut delivered) = (HashMap::new(), 0, HashMap::new());
         loop {
-            let Reply::List { jobs, results, seen, workers, names, pending } =
+            let Reply::List { jobs, results, seen, workers, names, pending, history } =
                 self.ask(&if all_jobs { Request::List { seen: last } } else { Request::Overview })?.0
             else {
                 bail!("unexpected answer")
@@ -1366,17 +1371,26 @@ impl Client {
                 waits.remove(&job.id);
             }
             waits.extend(pending);
+            histories.extend(history);
             delivered.extend(results.into_iter().map(|results| (results.job.clone(), results)));
             // A job that changed in the meantime comes again.
-            all.retain(|old| !jobs.iter().any(|job| job.id == old.id));
-            all.extend(jobs);
+            all.extend(jobs.into_iter().map(|job| (job.id.clone(), job)));
             if seen == last {
+                let mut all: Vec<_> = all.into_values().collect();
+                all.sort_by_key(|job| {
+                    (
+                        job.end.is_some(),
+                        job.end.is_none() && job.worker.is_none(),
+                        histories.get(&job.id).map(|h| h.position),
+                    )
+                });
                 return Ok(all
                     .into_iter()
                     .map(|job| {
                         let results = delivered.remove(&job.id);
                         let reason = waits.remove(&job.id);
                         let mut line = self.describe(job, results, &workers, &names);
+                        line.history(&mut histories);
                         line.explain(reason, &workers);
                         line.details = None;
                         line
@@ -1419,7 +1433,19 @@ impl Client {
         let details = serde_json::from_str::<Spec>(&job.spec).ok();
         let name = details.as_ref().and_then(|s| s.name.clone());
         let exit_code = reason.strip_prefix("exit code ").and_then(|s| s.split_whitespace().next()?.parse().ok());
-        Line { id: job.id, state, worker, reason, results, name, exit_code, details }
+        Line {
+            id: job.id,
+            state,
+            worker,
+            reason,
+            results,
+            name,
+            exit_code,
+            details,
+            finished_at: None,
+            replaced_by: None,
+            resolved_after: vec![],
+        }
     }
 }
 

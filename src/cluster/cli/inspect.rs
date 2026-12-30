@@ -16,6 +16,29 @@ impl Spec {
 }
 
 impl Line {
+    pub(super) fn history(&mut self, histories: &mut HashMap<String, crate::cluster::serve::History>) {
+        if let Some(info) = histories.remove(&self.id) {
+            self.finished_at = info.finished_at;
+            self.replaced_by = info.replaced_by;
+            self.resolved_after = info.resolved_after;
+        }
+    }
+
+    pub(super) fn dependencies(&self, spec: &Spec) -> Vec<String> {
+        spec.after
+            .iter()
+            .zip(&self.resolved_after)
+            .map(|(requested, resolved)| {
+                let original = String::from(requested.clone());
+                if requested == resolved {
+                    format!("After {original}")
+                } else {
+                    format!("After {original} (resolved to {})", String::from(resolved.clone()))
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn explain(&mut self, pending: Option<Pending>, workers: &[Worker]) {
         if self.state != "queued" {
             return;
@@ -69,13 +92,14 @@ impl Client {
     }
 
     pub(super) fn lookup(&mut self, id: &str) -> Result<Line> {
-        let Reply::List { jobs, results, workers, names, mut pending, .. } =
+        let Reply::List { jobs, results, workers, names, mut pending, mut history, .. } =
             self.ask(&Request::Look { job: id.into() })?.0
         else {
             bail!("unexpected answer")
         };
         let job = jobs.into_iter().next().context("unknown job")?;
         let mut line = self.describe(job, results.into_iter().next(), &workers, &names);
+        line.history(&mut history);
         line.explain(pending.remove(id), &workers);
         Ok(line)
     }
@@ -230,7 +254,10 @@ pub(super) fn print_lines(lines: &[Line], single: bool, json: bool) -> Result<()
         })
         .collect();
     print_table(["JOB", "NAME", "STATE", "WORKER", "DETAILS"], &rows);
-    if single && let Some(ref spec) = lines.first().context("missing job")?.details {
+    if single
+        && let Some(line) = lines.first()
+        && let Some(spec) = &line.details
+    {
         let r = &spec.resources;
         println!("{} CPUs, {} GB RAM, {} GPUs, {} GB scratch", r.cpus, r.ram_gb, r.gpus, r.scratch_gb);
         if let Some(image) = &spec.image {
@@ -239,8 +266,11 @@ pub(super) fn print_lines(lines: &[Line], single: bool, json: bool) -> Result<()
         if let Some(old) = &spec.replaces {
             println!("Replaces {old}");
         }
-        for after in &spec.after {
-            println!("After {}", String::from(after.clone()));
+        if let Some(next) = &line.replaced_by {
+            println!("Replaced by {next}");
+        }
+        for dependency in line.dependencies(spec) {
+            println!("{dependency}");
         }
         println!("Command {}", crate::output::plain(&spec.command_text()?));
     }

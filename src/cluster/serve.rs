@@ -216,6 +216,7 @@ pub enum Reply {
         seen: i64,
         workers: Vec<Worker>,
         pending: HashMap<String, super::after::Pending>,
+        history: HashMap<String, History>,
         names: Vec<(String, String)>,
     },
     /// How much of each file the server has.
@@ -226,6 +227,14 @@ pub enum Reply {
     Full,
     /// The bytes follow.
     Output,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct History {
+    pub finished_at: Option<i64>,
+    pub replaced_by: Option<String>,
+    pub resolved_after: Vec<super::after::After>,
+    pub position: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1072,9 +1081,33 @@ impl Service {
         let workers = self.worker_list();
         let mut results = Vec::new();
         let mut pending = HashMap::new();
+        let mut history = HashMap::new();
+        let mut record = server.store.0.prepare_cached(
+            r#"SELECT (SELECT at FROM finished WHERE job=?1),
+              (SELECT new FROM replacements WHERE old=?1),
+              CASE WHEN "end" IS NULL THEN coalesce((SELECT place FROM replacements WHERE new=?1),rowid)
+                   ELSE -changed END FROM jobs WHERE id=?1"#,
+        )?;
         for job in &jobs {
+            let mut info = record.query_row([&job.id], |r| {
+                Ok(History {
+                    finished_at: r.get(0)?,
+                    replaced_by: r.get(1)?,
+                    position: r.get(2)?,
+                    resolved_after: vec![],
+                })
+            })?;
+            let spec = if job.spec.is_empty() { Spec::default() } else { serde_json::from_str(&job.spec)? };
+            for requested in &spec.after {
+                let mut dep = requested.clone();
+                // A replacement server can have an incomplete copy of the history.
+                if let Ok(upstream) = server.latest(&dep.job) {
+                    dep.job = upstream.id;
+                }
+                info.resolved_after.push(dep);
+            }
+            history.insert(job.id.clone(), info);
             if server.waits(job) && !job.spec.is_empty() {
-                let spec: Spec = serde_json::from_str(&job.spec)?;
                 if let Some(reason) = server.pending(&spec.after, None)? {
                     pending.insert(job.id.clone(), reason);
                 } else if let Some(key) = spec.workspace()? {
@@ -1090,7 +1123,7 @@ impl Service {
             }
             results.extend(server.results(&job.id)?);
         }
-        Ok(Reply::List { jobs, results, seen, workers, pending, names: server.names()? })
+        Ok(Reply::List { jobs, results, seen, workers, pending, history, names: server.names()? })
     }
 }
 
