@@ -431,9 +431,12 @@ mod tests {
         let key = key();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (address, id) = (listener.local_addr().unwrap().to_string(), key.id.clone());
-        let server = thread::spawn(move || drop(Caller::accept(listener.accept().unwrap().0, &key).unwrap()));
+        let server = thread::spawn(move || {
+            Caller::accept(listener.accept().unwrap().0, &key).unwrap().request::<String>(true).unwrap();
+        });
         let error = try_to_ask(&address, &id, "", "", &[]).unwrap_err();
-        assert_eq!(format!("{error:#}"), "the other side went away");
+        assert!(error.is::<Unanswered>());
+        assert_eq!(format!("{error:#}"), "no reply from the server: the other side went away");
         server.join().unwrap();
         assert_eq!(gone(io::ErrorKind::TimedOut.into()).to_string(), "the other side does not answer");
     }
