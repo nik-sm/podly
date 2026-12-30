@@ -49,7 +49,7 @@ pub struct Worker {
     /// Jobs that are not started yet, because their files are still on the way.
     preparing: HashMap<String, Preparing>,
     delivery: Delivery,
-    slots: usize,
+    capacity: super::placement::Capacity,
     probe: Probe,
     sizes: super::volume::Sizes,
     /// Whether the disk was almost full, and when somebody looked.
@@ -83,7 +83,7 @@ fn is_running(child: &mut Child) -> bool {
 }
 
 impl Worker {
-    pub fn open(folder: &Path, image: String, podly: PathBuf, slots: usize) -> Result<Self> {
+    pub fn open(folder: &Path, image: String, podly: PathBuf, offer: &super::resources::Offer) -> Result<Self> {
         let journal = Journal::open(&folder.join("journal.db"))?;
         let copies = Store::open(&folder.join("copies.db"))?;
         let mut memberships = journal.memberships()?.into_iter();
@@ -96,7 +96,8 @@ impl Worker {
         news.extend(own.iter().map(|job| (true, job.id.clone())));
         fs::create_dir_all(folder.join("jobs"))?;
         let volume = Volume::load(&folder.join(format!("volume-{}.json", server.id())))?;
-        let containers = Containers { volume, folder: folder.join("jobs"), image, podly };
+        let capacity = offer.capacity()?;
+        let containers = Containers { enforced: capacity.enforced, volume, folder: folder.join("jobs"), image, podly };
         // A folder without a journal entry is from a job that never started here.
         for entry in fs::read_dir(&containers.folder)? {
             let path = entry?.path();
@@ -117,7 +118,7 @@ impl Worker {
             files,
             preparing: HashMap::new(),
             delivery,
-            slots,
+            capacity,
             probe: Probe::default(),
             sizes: Default::default(),
             full: None,
@@ -134,9 +135,18 @@ impl Worker {
         })
     }
 
+    pub fn check(&self) -> Result<()> {
+        self.containers.check().with_context(|| {
+            if self.capacity.enforced {
+                "worker startup check failed. If this host cannot enforce CPU and RAM limits, use --accounting-only"
+            } else {
+                "worker startup check failed"
+            }
+        })
+    }
+
     pub fn run(&mut self, stop: &AtomicBool) -> Result<()> {
-        self.containers.check()?;
-        println!("ready for {} jobs at once", self.slots);
+        println!("ready for jobs with {} CPUs and {} GB RAM", self.capacity.cpus, self.capacity.ram_gb);
         let (mut looked, mut synced) = (None::<Instant>, None::<Instant>);
         let due = |last: Option<Instant>, pause| last.is_none_or(|last| last.elapsed() >= pause);
         while !stop.load(Ordering::Relaxed) {
@@ -229,12 +239,12 @@ impl Worker {
         let count = news.len();
         let open = self.journal.store().open_jobs()?.into_iter().map(|job| job.id).collect();
         let available = self.containers.volume.as_ref().is_none_or(|volume| self.probe.ready(volume));
-        let slots = if !available || self.is_full()? { 0 } else { self.slots };
+        let capacity = (available && !self.is_full()?).then(|| self.capacity.clone());
         let volume = self.containers.volume.as_ref().map(|v| v.id.clone());
         let mut moving = self.delivery.moving();
         moving.extend(self.outputs.iter().map(|job| Moving::unknown(job)));
         let former = self.former.clone();
-        let sync = Sync { volume, former, news, open, slots, seen: self.seen, moving };
+        let sync = Sync { volume, former, news, open, capacity, seen: self.seen, moving };
         let Reply::Work { jobs, list, seen } = self.ask(&Request::Sync(sync), &[])? else { bail!("unexpected answer") };
         self.news.drain(..count);
         self.copies.copy(&list)?;
@@ -242,8 +252,25 @@ impl Worker {
         jobs.iter().try_for_each(|job| self.receive(job))
     }
 
+    /// A grant could predate a change in local settings. A remote request
+    /// must never expose a device that the operator did not offer.
+    fn fits_here(&self, job: &Job) -> Result<bool> {
+        let mut free = self.capacity.free();
+        let running = self.journal.store().open_jobs()?;
+        for held in running.iter().chain(self.preparing.values().map(|item| &item.job)) {
+            let spec: super::container::Spec = serde_json::from_str(&held.spec)?;
+            free.hold(&spec.resources, &held.devices);
+        }
+        let mut request = serde_json::from_str::<super::container::Spec>(&job.spec)?.resources;
+        request.check()?;
+        // Placement by worker name is a server-side constraint.
+        request.worker = None;
+        Ok(free.permits(&request, &job.devices))
+    }
+
     /// A job that the server has granted to this worker, now or earlier.
     fn receive(&mut self, job: &Job) -> Result<()> {
+        super::check_id(&job.id)?;
         if self.journal.store().get(&job.id)?.is_some() {
             if job.canceled {
                 self.canceled.insert(job.id.clone());
@@ -256,6 +283,9 @@ impl Worker {
         }
         if job.canceled {
             return self.refuse(job, "canceled");
+        }
+        if !self.fits_here(job)? {
+            return self.refuse(job, "the job exceeds the resources offered by this worker");
         }
         let canceled = Arc::new(AtomicBool::new(false));
         let (containers, files, mut server) = (self.containers.clone(), self.files.clone(), self.server.clone());

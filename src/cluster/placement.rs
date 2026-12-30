@@ -20,7 +20,7 @@ pub struct Request {
     #[arg(long, default_value_t=4, value_parser=clap::value_parser!(u32).range(1..))]
     pub ram_gb: u32,
     /// Local scratch space to reserve in GB
-    #[arg(long, default_value_t = 1)]
+    #[arg(long = "disk-gb", default_value_t = 1)]
     pub scratch_gb: u32,
     /// Whole GPUs to reserve exclusively
     #[arg(long, default_value_t = 0)]
@@ -128,6 +128,11 @@ impl Free {
         (devices.len() == count).then_some(devices)
     }
 
+    pub fn permits(mut self, r: &Request, assigned: &[u32]) -> bool {
+        self.left.devices.retain(|id, _| assigned.contains(id));
+        self.allocate("", r).as_deref() == Some(assigned)
+    }
+
     pub fn hold(&mut self, r: &Request, devices: &[u32]) {
         self.busy = true;
         self.exclusive |= r.exclusive;
@@ -196,4 +201,24 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn only_matching_and_available_gpus_may_reach_a_job() {
+    let gpu = |model: &str, memory_mib| Gpu { model: model.into(), memory_mib };
+    let capacity = Capacity {
+        cpus: 8,
+        ram_gb: 32,
+        devices: [(0, gpu("NVIDIA L4", 23000)), (2, gpu("NVIDIA L4", 23000)), (5, gpu("2080 Super", 8192))].into(),
+        ..Default::default()
+    };
+    let request = Request { gpus: 1, gpu_model: Some("L4".into()), gpu_memory_gb: Some(20), ..Default::default() };
+    assert!(capacity.free().permits(&request, &[2]));
+    for wrong in [&[5][..], &[0, 2], &[3], &[]] {
+        assert!(!capacity.free().permits(&request, wrong));
+    }
+    let mut free = capacity.free();
+    free.hold(&request, &[0]);
+    assert_eq!(free.allocate("oak", &request), Some(vec![2]));
+    assert!(!free.permits(&request, &[0]));
 }

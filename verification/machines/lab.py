@@ -112,7 +112,7 @@ class Machine:
                  f"ip=10.7.0.{self.number}::10.7.0.254:255.255.255.0:{self.name}:eth0:off"]
         accelerator = "kvm" if self.lab.kvm else "tcg"
         self.process = self.lab.start([
-            "-accel", accelerator, "-cpu", "host" if self.lab.kvm else "max", "-smp", 2, "-m", 1536,
+            "-accel", accelerator, "-cpu", "host" if self.lab.kvm else "max", "-smp", 2, "-m", 9216,
             "-nodefaults", "-no-reboot", "-display", "none", "-serial", f"file:{self.log}",
             "-kernel", self.lab.base / "vmlinuz", "-initrd", self.lab.base / "initrd", "-append", " ".join(words),
             "-drive", f"file={self.disk},if=virtio,cache=writeback",

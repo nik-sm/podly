@@ -54,7 +54,7 @@ END
     def work(self, slots=2):
         ready = lambda: self.machine.ask("cat worker.log", user="dev")[1].count("ready for")
         before = ready()
-        self.start(f"podly worker run --slots {slots} --image {IMAGE}", "worker.log")
+        self.start(f"podly worker run --cpus {slots} --ram-gb 8 --image {IMAGE}", "worker.log")
         try:
             wait("the worker is ready", lambda: ready() > before)
         except AssertionError as late:

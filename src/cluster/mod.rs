@@ -18,6 +18,7 @@ mod journal;
 pub mod link;
 mod names;
 pub mod placement;
+mod resources;
 pub mod serve;
 mod server;
 pub mod sources;

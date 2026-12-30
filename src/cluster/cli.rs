@@ -65,6 +65,8 @@ pub enum ClusterCommand {
     ///
     /// The command runs in a folder of its own, with your files in `input/` and
     /// `worktree/`. What it writes to `output/` comes back to the server.
+    /// Each job reserves 1 CPU and 4 GB RAM by default. Use --cpus and
+    /// --ram-gb for parallel builds and larger computations.
     #[command(after_help = "Examples:
   podly cluster submit --cmd 'echo hello'
   podly cluster submit --input data.csv ./run.py
@@ -73,6 +75,8 @@ pub enum ClusterCommand {
 Podly sends ./run.py as input/run.py and runs ./input/run.py in the job container.
 The script needs a shebang and execute permission. Use --cmd or - for shell text.")]
     Submit {
+        #[command(flatten)]
+        resources: Box<super::placement::Request>,
         /// Executable script to send, or - to read shell commands from standard input
         #[arg(value_name = "SCRIPT", required_unless_present = "cmd", conflicts_with = "cmd")]
         script: Option<PathBuf>,
@@ -173,12 +177,11 @@ pub enum ConfigCommand {
 pub enum WorkerCommand {
     /// Run jobs here, until you stop it. Running jobs go on
     Run {
-        /// Image for all jobs. `podly build` makes the default one
-        #[arg(long, default_value = "localhost/podly-base")]
-        image: String,
-        /// How many jobs may run at once
-        #[arg(long, value_name = "N", default_value_t = 1)]
-        slots: usize,
+        #[command(flatten)]
+        offer: super::resources::Offer,
+        /// Remember these worker settings for later runs on this machine
+        #[arg(long)]
+        save: bool,
     },
     /// Runs one job for the worker
     #[command(hide = true)]
@@ -212,9 +215,15 @@ pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
 pub fn worker(command: WorkerCommand, state: &Path) -> Result<()> {
     match command {
         WorkerCommand::JobHelper { folder, args } => container::help(&folder, &args, &crate::cli::install_stop_flag()),
-        WorkerCommand::Run { image, slots } => {
+        WorkerCommand::Run { offer, save } => {
             let program = PathBuf::from("/proc/self/exe");
-            let mut worker = super::work::Worker::open(&folder(state, "worker")?, image, program, slots)?;
+            let dir = folder(state, "worker")?;
+            let offer = offer.resolve(&dir)?;
+            let mut worker = super::work::Worker::open(&dir, offer.image(), program, &offer)?;
+            worker.check()?;
+            if save {
+                offer.save(&dir)?;
+            }
             worker.run(&crate::cli::install_stop_flag())
         }
     }
@@ -369,7 +378,7 @@ impl Client {
 
     fn run(&mut self, command: ClusterCommand) -> Result<i32> {
         match command {
-            ClusterCommand::Submit { script, cmd, input, worktree, exclude, collect, time_limit, id } => {
+            ClusterCommand::Submit { resources, script, cmd, input, worktree, exclude, collect, time_limit, id } => {
                 if let Some(folder) = &collect {
                     is_new(folder)?;
                 }
@@ -393,7 +402,7 @@ impl Client {
                     }
                 }
                 let id = id.map_or_else(names::job_id, Ok)?;
-                self.submit(&id, cmd, time_limit, capture)?;
+                self.submit(&id, cmd, time_limit, capture, *resources)?;
                 println!("{id}");
                 if let Some(folder) = collect {
                     stdout().flush()?;
@@ -479,10 +488,18 @@ impl Client {
 
     /// Send what the server does not have, and then the job. The server only
     /// accepts a job if it has all its files.
-    fn submit(&mut self, id: &str, script: String, timeout: Option<u32>, mut capture: Capture) -> Result<()> {
+    fn submit(
+        &mut self,
+        id: &str,
+        script: String,
+        timeout: Option<u32>,
+        mut capture: Capture,
+        resources: super::placement::Request,
+    ) -> Result<()> {
+        resources.check()?;
         let list = tempfile::NamedTempFile::new()?;
         let input = if capture.tree.0.is_empty() { None } else { Some(capture.save(list.path())?) };
-        let spec = serde_json::to_string(&Spec { shared_output_gb: None, script, timeout, input })?;
+        let spec = serde_json::to_string(&Spec { resources, shared_output_gb: None, script, timeout, input })?;
         let request = Request::Submit { server: self.0.server.clone(), job: id.into(), spec };
         let mut upload = Upload::new(capture);
         for _ in 0..5 {

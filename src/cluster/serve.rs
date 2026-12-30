@@ -107,7 +107,7 @@ pub struct Sync {
     pub news: Vec<Job>,
     /// The worker's open jobs, and how many it takes at once.
     pub open: Vec<String>,
-    pub slots: usize,
+    pub capacity: Option<super::placement::Capacity>,
     pub volume: Option<String>,
     /// How much of the list the worker has copied.
     pub seen: i64,
@@ -216,7 +216,14 @@ struct Seen {
     moving: Vec<Moving>,
 }
 
+#[derive(Default)]
+struct Waiting {
+    since: Option<Instant>,
+    reserved: Option<String>,
+}
+
 struct Service {
+    waiting: Mutex<HashMap<String, Waiting>>,
     volume: Option<Volume>,
     server: Mutex<Server>,
     key: Key,
@@ -261,7 +268,18 @@ pub fn serve(
     let files = Files::open(&folder.join("files"), true)?;
     let (server, workers, strangers) = (Mutex::new(server), Mutex::default(), Mutex::default());
     let using = RwLock::default();
-    let service = Arc::new(Service { volume, server, key, addresses, outputs, files, using, workers, strangers });
+    let service = Arc::new(Service {
+        waiting: Mutex::default(),
+        volume,
+        server,
+        key,
+        addresses,
+        outputs,
+        files,
+        using,
+        workers,
+        strangers,
+    });
     service.clone().sweep(HashSet::new());
     for stream in listener.incoming() {
         let service = service.clone();
@@ -363,6 +381,7 @@ impl Service {
             Request::Submit { server, job, spec } => {
                 let _using = self.using.read();
                 let mut settings: Spec = serde_json::from_str(&spec).context("cannot understand the job")?;
+                settings.resources.check()?;
                 if let Some(input) = &settings.input
                     && self.files.complete(input)?.is_none()
                 {
@@ -450,12 +469,18 @@ impl Service {
             step("learned");
         }
         server.compare(&sync.open)?;
-        // Grant waiting jobs in their order, as long as the worker has room.
-        let mut busy = server.granted(&ids)?.len().max(sync.open.len());
-        for job in server.store().open_jobs()? {
-            if busy < sync.slots && server.grant(&job.id, &member.id)? {
-                step("granted");
-                busy += 1;
+        let held = server.granted(&ids)?;
+        // A worker catching up with a new server may still have jobs missing
+        // from its first batch of news. Wait for their resource reservations.
+        if let Some(capacity) = sync.capacity.as_ref()
+            && sync.open.iter().all(|id| held.iter().any(|job| &job.id == id))
+        {
+            self.schedule(&mut server, member, capacity, &held)?;
+        } else {
+            for waiting in self.waiting.lock().values_mut() {
+                if waiting.reserved.as_ref() == Some(&member.name) {
+                    waiting.reserved = None;
+                }
             }
         }
         self.workers
@@ -463,6 +488,56 @@ impl Service {
             .insert(member.name.clone(), Seen { last: Instant::now(), open: sync.open, moving: sync.moving });
         let (list, seen) = server.store().changes(sync.seen)?;
         Ok(Reply::Work { jobs: server.granted(&ids)?, list, seen })
+    }
+
+    fn schedule(
+        &self,
+        server: &mut Server,
+        member: &Member,
+        capacity: &super::placement::Capacity,
+        held: &[Job],
+    ) -> Result<()> {
+        let mut free = capacity.free();
+        for job in held {
+            let spec: Spec = serde_json::from_str(&job.spec)?;
+            free.hold(&spec.resources, &job.devices);
+        }
+        let now = Instant::now();
+        let mut waiting = self.waiting.lock();
+        let queue = server.store().open_jobs()?;
+        let queued: HashSet<_> = queue.iter().filter(|j| server.waits(j)).map(|j| &j.id).collect();
+        waiting.retain(|id, _| queued.contains(id));
+        let workers = self.workers.lock();
+        for job in queue.iter().filter(|j| queued.contains(&j.id)) {
+            let request = serde_json::from_str::<Spec>(&job.spec)?.resources;
+            let wait = waiting.entry(job.id.clone()).or_default();
+            let since = *wait.since.get_or_insert(now);
+            if let Some(devices) = free.allocate(&member.name, &request) {
+                if server.assign(&job.id, &member.id, devices.clone())? {
+                    free.hold(&request, &devices);
+                    waiting.remove(&job.id);
+                    step("granted");
+                }
+            } else if capacity.free().allocate(&member.name, &request).is_none() {
+                if wait.reserved.as_ref() == Some(&member.name) {
+                    wait.reserved = None;
+                }
+            } else if now.duration_since(since) >= super::placement::GRACE {
+                // Only one eligible worker drains. A different worker may run
+                // the job sooner if all requested resources become available.
+                if wait
+                    .reserved
+                    .as_ref()
+                    .is_none_or(|w| workers.get(w).is_none_or(|seen| seen.last.elapsed() >= ONLINE))
+                {
+                    wait.reserved = Some(member.name.clone());
+                }
+                if wait.reserved.as_ref() == Some(&member.name) {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn output(&self, job: &str, stream: Stream) -> Result<PathBuf> {
@@ -579,7 +654,18 @@ mod tests {
         let (addresses, outputs) = ("here:1".into(), folder.into());
         let (server, workers, strangers) = (Mutex::new(server), Mutex::default(), Mutex::default());
         let (files, using) = (Files::open(&folder.join("files"), true).unwrap(), RwLock::default());
-        Arc::new(Service { volume: None, server, key, addresses, outputs, files, using, workers, strangers })
+        Arc::new(Service {
+            waiting: Mutex::default(),
+            volume: None,
+            server,
+            key,
+            addresses,
+            outputs,
+            files,
+            using,
+            workers,
+            strangers,
+        })
     }
 
     fn member(service: &Arc<Service>, token: &str, role: Role) -> Member {
@@ -589,11 +675,19 @@ mod tests {
     fn submit(service: &Arc<Service>, job: &str) {
         let mut server = service.server.lock();
         let id = server.id().to_owned();
-        server.submit(&id, job, "").unwrap();
+        server.submit(&id, job, &spec(None)).unwrap();
     }
 
-    fn sync(slots: usize) -> Sync {
-        Sync { volume: None, former: vec![], news: vec![], open: vec![], slots, seen: 0, moving: vec![] }
+    fn sync(cpus: u32) -> Sync {
+        Sync {
+            volume: None,
+            former: vec![],
+            news: vec![],
+            open: vec![],
+            capacity: Some(super::super::placement::Capacity { cpus, ram_gb: 4 * cpus, ..Default::default() }),
+            seen: 0,
+            moving: vec![],
+        }
     }
 
     /// Jobs that a worker gets when it asks, and changes of the list.
@@ -673,6 +767,35 @@ mod tests {
     }
 
     #[test]
+    fn only_one_worker_holds_capacity_for_an_older_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = service(dir.path());
+        let (oak, elm) = (member(&service, "oak", Role::Machine), member(&service, "elm", Role::Machine));
+        submit(&service, "a");
+        let a = work(&service, &oak, sync(2)).0.remove(0);
+        submit(&service, "b");
+        work(&service, &elm, sync(2));
+        let mut big: Spec = serde_json::from_str(&spec(None)).unwrap();
+        big.resources.cpus = 2;
+        {
+            let mut server = service.server.lock();
+            let id = server.id().to_owned();
+            server.submit(&id, "big", &serde_json::to_string(&big).unwrap()).unwrap();
+        }
+        submit(&service, "small");
+        assert_eq!(ids(&work(&service, &oak, sync(2)).0), ["a", "small"]);
+        service.waiting.lock().get_mut("big").unwrap().since =
+            Instant::now().checked_sub(super::super::placement::GRACE);
+        submit(&service, "other");
+        let over = Job { end: Some(End::failed("")), ..a };
+        assert_eq!(ids(&work(&service, &oak, Sync { news: vec![over], ..sync(2) }).0), ["small"]);
+        assert_eq!(ids(&work(&service, &elm, sync(2)).0), ["b", "other"]);
+        let small = work(&service, &oak, sync(2)).0.remove(0);
+        let over = Job { end: Some(End::failed("")), ..small };
+        assert_eq!(ids(&work(&service, &oak, Sync { news: vec![over], ..sync(2) }).0), ["big"]);
+    }
+
+    #[test]
     fn old_jobs_belong_to_whoever_shows_the_old_token() {
         let dir = tempfile::tempdir().unwrap();
         let service = service(dir.path());
@@ -731,7 +854,14 @@ mod tests {
     }
 
     fn spec(input: Option<Content>) -> String {
-        serde_json::to_string(&Spec { shared_output_gb: None, script: String::new(), timeout: Some(1), input }).unwrap()
+        serde_json::to_string(&Spec {
+            resources: Default::default(),
+            shared_output_gb: None,
+            script: String::new(),
+            timeout: Some(1),
+            input,
+        })
+        .unwrap()
     }
 
     #[test]

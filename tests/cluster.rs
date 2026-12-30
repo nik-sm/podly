@@ -130,7 +130,11 @@ exec {podman} \"$@\"
         let count = || self.log(machine).matches("ready for").count();
         let before = count();
         let image = std::env::var("PODLY_TEST_IMAGE").unwrap_or_else(|_| "localhost/podly-base".into());
-        self.start(machine, &["worker", "run", "--slots", &slots.to_string(), "--image", &image], crash);
+        self.start(
+            machine,
+            &["worker", "run", "--accounting-only", "--cpus", &slots.to_string(), "--image", &image],
+            crash,
+        );
         wait("the worker is ready", || (self.log(machine).matches("ready for").count() > before).then_some(()));
     }
 
@@ -554,7 +558,7 @@ fn a_worker_takes_no_jobs_if_podman_does_not_isolate_them() {
     lab.join("s1", "oak");
     let image = std::env::var("PODLY_TEST_IMAGE").unwrap_or_else(|_| "localhost/podly-base".into());
     let refused = |without: &str, image: &str| -> String {
-        let mut worker = lab.command("oak", &["worker", "run", "--image", image]);
+        let mut worker = lab.command("oak", &["worker", "run", "--accounting-only", "--image", image]);
         let worker = worker.env("WITHOUT", without).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         let mut worker = worker.spawn().unwrap();
         let ended = wait_or_kill(&mut worker);
@@ -965,4 +969,52 @@ fn preview_and_remove_server_and_shared_results_separately() {
     assert!(!path.exists());
     assert!(share.join("data").is_dir());
     assert!(clean(&["--clean-shared-output"]).contains("nothing to remove"));
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn saved_worker_resources_and_job_requests_control_real_jobs() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    let image = std::env::var("PODLY_TEST_IMAGE").unwrap_or_else(|_| "localhost/podly-base".into());
+    lab.start(
+        "oak",
+        &[
+            "worker",
+            "run",
+            "--accounting-only",
+            "--save",
+            "--tag",
+            "build",
+            "--cpus",
+            "2",
+            "--ram-gb",
+            "6",
+            "--image",
+            &image,
+        ],
+        "",
+    );
+    wait("worker starts", || lab.log("oak").contains("ready for jobs with 2 CPUs and 6 GB").then_some(()));
+    lab.kill("oak");
+    lab.start("oak", &["worker", "run"], "");
+    wait("worker uses saved settings", || {
+        (lab.log("oak").matches("ready for jobs with 2 CPUs and 6 GB").count() == 2).then_some(())
+    });
+    assert_eq!(lab.log("oak").matches("reservations are not enforced").count(), 2);
+    let script = "echo $PODLY_CPUS $PODLY_RAM_GB >output/resources";
+    lab.run("s1", &["cluster", "submit", "--id", &lab.id("large"), "--cpus", "3", "--cmd", script]);
+    lab.run("s1",&["cluster","submit","--id",&lab.id("a"),"--cmd","echo $PODLY_CPUS $PODLY_RAM_GB >output/resources; echo a >>/witness/starts; while [ ! -f /witness/release ]; do sleep 0.1; done"]);
+    lab.started("a");
+    lab.run("s1", &["cluster", "submit", "--id", &lab.id("b"), "--tag", "build", "--ram-gb", "3", "--cmd", script]);
+    lab.run("s1", &["cluster", "submit", "--id", &lab.id("c"), "--ram-gb", "2", "--cmd", script]);
+    assert!(lab.collect("s1", "c", "small").status.success());
+    assert_eq!(lab.status("s1", "b").unwrap().state, "queued");
+    fs::write(lab.path("witness/release"), "").unwrap();
+    assert!(lab.collect("s1", "a", "first").status.success());
+    assert!(lab.collect("s1", "b", "second").status.success());
+    assert_eq!(fs::read_to_string(lab.path("first/resources")).unwrap(), "1 4\n");
+    assert_eq!(fs::read_to_string(lab.path("second/resources")).unwrap(), "1 3\n");
+    assert_eq!(lab.status("s1", "large").unwrap().state, "queued");
 }

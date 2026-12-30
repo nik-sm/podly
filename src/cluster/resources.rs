@@ -1,0 +1,129 @@
+//! Local worker policy. The server cannot increase the resources offered here.
+use std::{collections::BTreeMap, fs, path::Path, process::Command};
+
+use anyhow::{Context, Result, ensure};
+
+use super::placement::{Capacity, Gpu};
+
+#[derive(Debug, Default, clap::Args, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Offer {
+    /// Default image for jobs (localhost/podly-base unless saved)
+    #[arg(long)]
+    image: Option<String>,
+    /// CPUs available to jobs (default all but one)
+    #[arg(long)]
+    cpus: Option<u32>,
+    /// Memory available to jobs in GB (default 95%, leaving at least 2 GB)
+    #[arg(long)]
+    ram_gb: Option<u32>,
+    /// Total local scratch space to reserve for jobs in GB
+    #[arg(long)]
+    scratch_gb: Option<u32>,
+    /// NVIDIA GPU indices, for example 0,2, or auto for all
+    #[arg(long)]
+    gpus: Option<String>,
+    /// Advertise this tag to jobs (repeatable)
+    #[arg(long = "tag")]
+    tags: Vec<String>,
+    /// Allow jobs to exceed CPU and memory reservations. Use --save to remember this choice.
+    #[arg(long)]
+    accounting_only: bool,
+}
+
+impl Offer {
+    pub fn resolve(mut self, folder: &Path) -> Result<Self> {
+        let path = folder.join("settings.json");
+        if path.try_exists()? {
+            let base: Self = serde_json::from_slice(&fs::read(path)?)?;
+            self.image = self.image.or(base.image);
+            self.cpus = self.cpus.or(base.cpus);
+            self.ram_gb = self.ram_gb.or(base.ram_gb);
+            self.scratch_gb = self.scratch_gb.or(base.scratch_gb);
+            self.gpus = self.gpus.or(base.gpus);
+            if self.tags.is_empty() {
+                self.tags = base.tags;
+            }
+            self.accounting_only |= base.accounting_only;
+        }
+        Ok(self)
+    }
+
+    pub fn save(&self, folder: &Path) -> Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new_in(folder)?;
+        serde_json::to_writer_pretty(&mut tmp, self)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(folder.join("settings.json"))?;
+        Ok(())
+    }
+
+    pub fn image(&self) -> String {
+        self.image.clone().unwrap_or_else(|| "localhost/podly-base".into())
+    }
+
+    pub fn capacity(&self) -> Result<Capacity> {
+        let available = u32::try_from(std::thread::available_parallelism()?.get())?;
+        let info = fs::read_to_string("/proc/meminfo")?;
+        let kib: u64 = info
+            .lines()
+            .find_map(|line| line.strip_prefix("MemTotal:")?.split_whitespace().next()?.parse().ok())
+            .context("cannot measure memory")?;
+        let total = u32::try_from(kib * 1024 / 1_000_000_000)?;
+        let cpus = self.cpus.unwrap_or_else(|| available.saturating_sub(1).max(1));
+        let ram_gb = self.ram_gb.unwrap_or_else(|| (total * 95 / 100).min(total.saturating_sub(2)).max(1));
+        ensure!((1..=available).contains(&cpus), "this worker has {available} CPUs");
+        ensure!((1..=total).contains(&ram_gb), "this worker has {total} GB of RAM");
+        let devices = devices(self.gpus.as_deref().unwrap_or("none"))?;
+        let mut tags: std::collections::BTreeSet<_> = self.tags.iter().cloned().collect();
+        tags.insert(std::env::consts::ARCH.into());
+        tags.insert(if devices.is_empty() { "cpu" } else { "gpu" }.into());
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("avx2") {
+                tags.insert("avx2".into());
+            }
+            if std::is_x86_feature_detected!("avx512f") {
+                tags.insert("avx512".into());
+            }
+        }
+        let enforced = !self.accounting_only;
+        if enforced {
+            ensure!(
+                Path::new("/sys/fs/cgroup/cgroup.controllers").exists(),
+                "rootless CPU and RAM limits require cgroups v2. Use --accounting-only to allow jobs to exceed reservations"
+            );
+        } else {
+            eprintln!("Warning: CPU and RAM reservations are not enforced. Jobs can exhaust this machine.");
+        }
+        Ok(Capacity { cpus, ram_gb, scratch_gb: self.scratch_gb, devices, tags, enforced })
+    }
+}
+
+fn devices(select: &str) -> Result<BTreeMap<u32, Gpu>> {
+    if select == "none" {
+        return Ok(BTreeMap::new());
+    }
+    let out = Command::new("nvidia-smi")
+        .args(["--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"])
+        .output()
+        .context("cannot list GPUs with nvidia-smi")?;
+    ensure!(out.status.success(), "nvidia-smi could not list GPUs");
+    let mut all = BTreeMap::new();
+    for line in std::str::from_utf8(&out.stdout)?.lines() {
+        let mut fields = line.split(',').map(str::trim);
+        let index = fields.next().context("missing GPU index")?.parse()?;
+        let model = fields.next().context("missing GPU model")?.to_owned();
+        let memory_mib = fields.next().context("missing GPU memory")?.parse()?;
+        all.insert(index, Gpu { model, memory_mib });
+    }
+    if select == "auto" {
+        return Ok(all);
+    }
+    select
+        .split(',')
+        .map(|n| {
+            let index = n.parse()?;
+            Ok((index, all.remove(&index).with_context(|| format!("unknown or repeated GPU {index}"))?))
+        })
+        .collect()
+}

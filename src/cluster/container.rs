@@ -37,6 +37,8 @@ pub(super) const LONGEST_OUTPUT: usize = 64 << 20;
 #[serde(deny_unknown_fields)]
 pub struct Spec {
     pub script: String,
+    #[serde(default)]
+    pub resources: super::placement::Request,
     /// In seconds.
     pub timeout: Option<u32>,
     /// The server records the operator's limit when accepting the job.
@@ -60,6 +62,7 @@ pub struct Containers {
     /// - `stopped`: why the worker ended the job
     pub folder: PathBuf,
     pub image: String,
+    pub enforced: bool,
     pub volume: Option<Volume>,
     /// This program, for the helper.
     pub podly: PathBuf,
@@ -68,6 +71,7 @@ pub struct Containers {
 /// A job that is ready to start, with its lock.
 pub struct Prepared {
     lock: File,
+    options: Vec<String>,
 }
 
 /// Sandboxes are called `podly-...`. A job must never be mistaken for one.
@@ -111,7 +115,15 @@ impl Containers {
         let mut lock = File::options().create_new(true).read(true).write(true).open(folder.join("lock"))?;
         lock.lock()?;
         write!(lock, "{}", uptime()?)?;
-        Ok(Prepared { lock })
+        let r = &spec.resources;
+        let mut options = vec![format!("--env=PODLY_CPUS={}", r.cpus), format!("--env=PODLY_RAM_GB={}", r.ram_gb)];
+        if self.enforced {
+            options.extend([format!("--cpus={}", r.cpus), format!("--memory={}", u64::from(r.ram_gb) * 1_000_000_000)]);
+        }
+        for id in &job.devices {
+            options.push(format!("--device=nvidia.com/gpu={id}"));
+        }
+        Ok(Prepared { lock, options })
     }
 
     /// Start a job, and use up the permit. Whatever goes wrong from here on,
@@ -119,10 +131,12 @@ impl Containers {
     pub fn launch(&self, permit: Permit, prepared: Prepared) -> Result<Child> {
         let Permit { job: id } = permit;
         let folder = self.job(&id);
+        let mut args = run_args(&id, &folder, &self.image, self.volume.as_ref())?;
+        args.splice(1..1, prepared.options);
         Command::new(&self.podly)
             .args(["worker", "job-helper"])
             .arg(&folder)
-            .args(run_args(&id, &folder, &self.image, self.volume.as_ref())?)
+            .args(args)
             .stdin(prepared.lock)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -175,7 +189,8 @@ impl Containers {
         let id = format!("check-{}", super::digest(super::secret()?.as_bytes()));
         let spec = serde_json::to_string(&Spec {
             shared_output_gb: None,
-            script: CHECK.into(),
+            resources: super::placement::Request { ram_gb: 1, ..Default::default() },
+            script: if self.enforced { format!("{LIMIT_CHECK}\n{CHECK}") } else { CHECK.into() },
             timeout: Some(60),
             input: None,
         })?;
@@ -221,6 +236,13 @@ impl Containers {
         Ok(uptime()? - started > f64::from(seconds))
     }
 }
+
+// Check the actual cgroup. Some hosts accept the options but ignore them.
+const LIMIT_CHECK: &str = r#"
+read -r quota period </sys/fs/cgroup/cpu.max && [ "$quota" = "$period" ] &&
+read -r memory </sys/fs/cgroup/memory.max && [ "$memory" -le 1000065536 ] && [ "$memory" -ge 999934464 ] ||
+{ echo 'CPU or memory limit missing. Use --accounting-only to accept unenforced reservations.' >&2; exit 1; }
+"#;
 
 /// Reports what a job can do. Uses nothing but the shell of the image.
 const CHECK: &str = r#"
@@ -283,7 +305,6 @@ fn run_args(id: &str, folder: &Path, image: &str, volume: Option<&Volume>) -> Re
         "--read-only",
         "--cap-drop=all",
         "--security-opt=no-new-privileges",
-        "--pids-limit=4096",
         "--userns=keep-id",
         "--workdir=/job",
         "--env=HOME=/job",
@@ -291,6 +312,9 @@ fn run_args(id: &str, folder: &Path, image: &str, volume: Option<&Volume>) -> Re
     ]
     .map(String::from)
     .into();
+    if Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+        args.push("--pids-limit=4096".into());
+    }
     args.push(format!("--user={}:{}", owner.uid(), owner.gid()));
     args.push(format!("--name={}", name(id)));
     args.push(format!("--volume={folder}/files:/job"));
@@ -389,8 +413,13 @@ mod tests {
     #[test]
     fn only_an_explicit_time_limit_ends_a_long_job() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let containers =
-            Containers { volume: None, folder: dir.path().into(), image: String::new(), podly: PathBuf::new() };
+        let containers = Containers {
+            enforced: false,
+            volume: None,
+            folder: dir.path().into(),
+            image: String::new(),
+            podly: PathBuf::new(),
+        };
         let mut job = Job {
             devices: vec![],
             id: "long".into(),
