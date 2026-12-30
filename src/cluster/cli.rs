@@ -719,8 +719,8 @@ fn start_server(
 ) -> Result<()> {
     let listener = TcpListener::bind(listen).with_context(|| format!("cannot listen on {listen}"))?;
     let (mut server, key) = Server::open(&folder.join("server.db"))?;
-    let volume = Volume::server(folder, shared)?;
     let pin = super::images::local(image)?;
+    let volume = Volume::server(folder, shared)?;
     let here = listener.local_addr()?;
     // The user of this machine can do everything.
     let mut admin = here;

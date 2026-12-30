@@ -915,6 +915,27 @@ fn a_foreground_server_cannot_confirm_a_service_installation() {
 }
 
 #[test]
+fn a_missing_image_cannot_enable_shared_storage_in_the_foreground() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "");
+    lab.kill("s1");
+    let wrong = lab.path("wrong");
+    fs::create_dir(&wrong).unwrap();
+    program::write_program(&lab.path("bin/podman"), "#!/bin/sh\nexit 1\n");
+    let out = lab
+        .command("s1", &["cluster", "init", "--listen", "127.0.0.1:0", "--image", "missing", "--shared-data"])
+        .arg(&wrong)
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("cannot find local image missing"));
+    assert!(!lab.path("s1/cluster/server/volume.json").exists());
+    assert_eq!(fs::read_dir(wrong).unwrap().count(), 0);
+    lab.fake_default_image();
+    assert!(lab.shared().join(".podly-volume").is_file());
+}
+
+#[test]
 fn a_running_service_cannot_adopt_a_new_shared_folder() {
     let mut lab = Lab::new();
     lab.fake_default_image();
