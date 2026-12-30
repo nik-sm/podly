@@ -484,7 +484,8 @@ pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
         matches!(&command, ClusterCommand::Submit(options) | ClusterCommand::Resubmit { options, .. } if options.json);
     let result = run_cluster(command, state, env);
     if json && let Err(error) = &result {
-        writeln!(stdout().lock(), "{}", serde_json::json!({"id": null, "error": format!("{error:#}")}))?;
+        let report = Response { id: None, error: Some(format!("{error:#}")) };
+        writeln!(stdout().lock(), "{}", serde_json::to_string(&report)?)?;
     }
     result
 }
@@ -739,7 +740,7 @@ pub(crate) fn project_id(ws: &Path) -> String {
 
 #[derive(Serialize)]
 struct Response {
-    id: String,
+    id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -904,7 +905,7 @@ impl Client {
                             eprintln!("{job}: {e}");
                         }
                     }
-                    results.push(Response { id: job, error });
+                    results.push(Response { id: Some(job), error });
                 }
                 if json {
                     println!("{}", serde_json::to_string(&results)?);

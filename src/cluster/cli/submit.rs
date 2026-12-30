@@ -144,7 +144,7 @@ impl Client {
                 eprintln!("{id}");
             }
         } else if options.json {
-            println!("{}", serde_json::to_string(&Response { id: id.clone(), error: None })?);
+            println!("{}", serde_json::to_string(&Response { id: Some(id.clone()), error: None })?);
         } else {
             println!("{id}");
         }
