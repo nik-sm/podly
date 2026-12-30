@@ -35,7 +35,8 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
             let c = client.as_mut().map_err(|e| anyhow::anyhow!("{e:#}"))?;
             let workers = c.workers()?;
             let online = workers.iter().filter(|w| w.online).count();
-            Ok(format!("{} reachable, {online} online workers", c.0.server))
+            let accepting = workers.iter().filter(|w| w.online && w.capacity.is_some()).count();
+            Ok(format!("{} reachable, {online} workers in contact, {accepting} accepting jobs", c.0.server))
         })(),
     );
     let default = (|| {
@@ -59,18 +60,28 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
         })(),
     );
     if worker {
+        report(
+            "local registration",
+            if dir.join("journal.db").is_file() && dir.join("current-volume.json").is_file() {
+                Ok("worker has joined a cluster".into())
+            } else {
+                Err(anyhow::anyhow!("this machine has no worker registration. Run podly cluster join"))
+            },
+        );
         let offer = Offer::default().resolve(&dir);
         let capacity = offer.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")).and_then(Offer::capacity);
         let devices: Vec<_> = capacity.iter().flat_map(|c| c.devices.keys().copied()).collect();
         let enforced = capacity.as_ref().is_ok_and(|c| c.enforced);
         report(
-            "worker settings",
+            "saved settings",
             capacity.map(|c| {
                 format!(
-                    "{} CPUs, {} GB RAM, {} GPUs, {}",
+                    "{} CPUs, {} GB RAM, {} scratch, {} GPUs, tags {}, {}",
                     c.cpus,
                     c.ram_gb,
+                    c.scratch_gb.map_or_else(|| "unbudgeted".to_owned(), |gb| format!("{gb} GB")),
                     c.devices.len(),
+                    c.tags.into_iter().collect::<Vec<_>>().join(","),
                     if c.enforced {
                         "CPU and RAM enforcement requested"
                     } else {

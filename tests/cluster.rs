@@ -610,6 +610,8 @@ fn a_worker_takes_no_jobs_if_podman_does_not_isolate_them() {
 fn a_listed_but_unusable_gpu_blocks_start_and_fails_doctor() {
     let mut lab = Lab::new();
     lab.serve("s1", "");
+    let out = lab.ask("s1", &["worker", "doctor", "--json"]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stdout).contains("no worker registration"));
     lab.join("s1", "oak");
     program::write_program(&lab.path("bin/nvidia-smi"), "#!/bin/sh\necho '113, Test, 8000'\n");
     let settings = lab.path("oak/cluster/worker/settings.json");
@@ -1123,6 +1125,8 @@ fn saved_worker_resources_and_job_requests_control_real_jobs() {
             "--save",
             "--tag",
             "build",
+            "--scratch-gb",
+            "9",
             "--cpus",
             "2",
             "--ram-gb",
@@ -1139,6 +1143,10 @@ fn saved_worker_resources_and_job_requests_control_real_jobs() {
         (lab.log("oak").matches("ready for jobs with 2 CPUs and 6 GB").count() == 2).then_some(())
     });
     assert_eq!(lab.log("oak").matches("reservations are not enforced").count(), 2);
+    wait("worker advertises scratch capacity", || lab.run("s1", &["cluster", "workers"]).contains("9/9").then_some(()));
+    assert!(
+        !lab.ask("s1", &["cluster", "submit", "--cmd", "true", "--scratch-gb", "10", "--dry-run"]).status.success()
+    );
     let script = "echo $PODLY_CPUS $PODLY_RAM_GB >output/resources";
     lab.run("s1", &["cluster", "submit", "--force", "--id", &lab.id("large"), "--cpus", "3", "--cmd", script]);
     lab.run("s1",&["cluster","submit","--force", "--id",&lab.id("a"),"--cmd","echo $PODLY_CPUS $PODLY_RAM_GB >output/resources; echo a >>/witness/starts; while [ ! -f /witness/release ]; do sleep 0.1; done"]);

@@ -288,24 +288,28 @@ pub(super) fn print_workers(workers: Vec<Worker>, json: bool) -> Result<()> {
             let status = if !worker.online {
                 "offline"
             } else if worker.capacity.is_none() {
-                "unavailable"
+                if worker.stats.state == "ready" { "recovering" } else { &worker.stats.state }
             } else {
                 "online"
             };
-            let (cpus, ram, gpus, limits, tags) = match (worker.capacity, worker.free) {
+            let (cpus, ram, scratch, gpus, limits, tags) = match (worker.capacity, worker.free) {
                 (Some(c), Some(f)) => (
                     format!("{}/{}", f.left.cpus, c.cpus),
                     format!("{}/{}", f.left.ram_gb, c.ram_gb),
+                    match (f.left.scratch_gb, c.scratch_gb) {
+                        (Some(left), Some(budget)) => format!("{left}/{budget}"),
+                        _ => "-".to_owned(),
+                    },
                     format!("{}/{}", f.left.devices.len(), c.devices.len()),
                     if c.enforced { "enforced" } else { "accounting only" },
                     c.tags.into_iter().collect::<Vec<_>>().join(","),
                 ),
-                _ => (String::new(), String::new(), String::new(), "", String::new()),
+                _ => (String::new(), String::new(), String::new(), String::new(), "", String::new()),
             };
-            [worker.name, status.into(), cpus, ram, gpus, limits.into(), tags]
+            [worker.name, status.into(), cpus, ram, scratch, gpus, limits.into(), tags]
         })
         .collect();
-    print_table(["WORKER", "STATE", "FREE CPU", "FREE GB", "FREE GPU", "LIMITS", "TAGS"], &rows);
+    print_table(["WORKER", "STATE", "FREE CPU", "RAM GB", "SCRATCH GB", "FREE GPU", "LIMITS", "TAGS"], &rows);
     Ok(())
 }
 

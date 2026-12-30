@@ -20,7 +20,7 @@ pub struct Offer {
     /// Total local scratch space to reserve for jobs in GB
     #[arg(long)]
     scratch_gb: Option<u32>,
-    /// NVIDIA GPU indices, for example 0,2, or auto for all
+    /// Offer NVIDIA indices such as 0,2 or auto for all. Use none to withdraw GPUs. Jobs request a count.
     #[arg(long)]
     gpus: Option<String>,
     /// Advertise this tag to jobs (repeatable)
@@ -29,6 +29,10 @@ pub struct Offer {
     /// Allow jobs to exceed CPU and memory reservations. Use --save to remember this choice.
     #[arg(long)]
     accounting_only: bool,
+    /// Require CPU and RAM limits again. Use --save to revoke saved accounting-only consent.
+    #[arg(long, conflicts_with = "accounting_only")]
+    #[serde(skip)]
+    enforce: bool,
 }
 
 impl Offer {
@@ -44,8 +48,9 @@ impl Offer {
             if self.tags.is_empty() {
                 self.tags = base.tags;
             }
-            self.accounting_only |= base.accounting_only;
+            self.accounting_only |= base.accounting_only && !self.enforce;
         }
+        ensure!(self.tags.iter().all(|tag| !tag.trim().is_empty()), "a worker tag cannot be empty");
         Ok(self)
     }
 
@@ -126,4 +131,18 @@ fn devices(select: &str) -> Result<BTreeMap<u32, Gpu>> {
             Ok((index, all.remove(&index).with_context(|| format!("unknown or repeated GPU {index}"))?))
         })
         .collect()
+}
+
+#[test]
+fn enforcing_again_only_changes_saved_settings_with_save() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    Offer { accounting_only: true, cpus: Some(3), ..Default::default() }.save(dir)?;
+    let enforced = Offer { enforce: true, ..Default::default() }.resolve(dir)?;
+    assert!(!enforced.accounting_only);
+    assert!(Offer::default().resolve(dir)?.accounting_only);
+    enforced.save(dir)?;
+    assert!(!Offer::default().resolve(dir)?.accounting_only);
+    assert_eq!(Offer::default().resolve(dir)?.cpus, Some(3));
+    Ok(())
 }

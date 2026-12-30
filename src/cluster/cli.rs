@@ -30,7 +30,7 @@ use crate::{
 
 #[derive(Debug, clap::Subcommand)]
 pub enum ClusterCommand {
-    /// Check connectivity, storage, Podman, images and service readiness
+    /// Check the operator’s host, connectivity, storage, Podman, images and services
     Doctor {
         /// Print JSON
         #[arg(long)]
@@ -296,7 +296,7 @@ pub struct ResourceOptions {
     /// Reserve local scratch space in GB on workers with a scratch budget (default 1, no quota)
     #[arg(long)]
     pub scratch_gb: Option<u32>,
-    /// Whole GPUs to reserve exclusively (default 0)
+    /// Number of whole GPUs to reserve (default 0). A worker uses --gpus to select indices.
     #[arg(long)]
     pub gpus: Option<u32>,
     /// Require a GPU model, for example L4
@@ -463,7 +463,7 @@ pub enum ConfigCommand {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum WorkerCommand {
-    /// Check connectivity, storage, Podman, images and service readiness
+    /// Check the operator’s host, connectivity, storage, Podman, images and services
     Doctor {
         /// Print JSON
         #[arg(long)]
@@ -552,7 +552,8 @@ pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
             }
             join(&dir, &client, &name.unwrap_or_else(|| env.hostname()), shared_data.as_deref())?;
             if !no_start && !install_services {
-                worker(WorkerCommand::Start { offer, save }, state)?;
+                worker(WorkerCommand::Start { offer, save }, state)
+                    .context("worker registration succeeded. Correct the problem and run podly worker start with the desired settings")?;
             } else if save || install_services {
                 let offer = offer.resolve(&dir)?;
                 offer.capacity()?;
@@ -909,7 +910,8 @@ impl Client {
                 let Reply::Invitation { secret, addresses } = self.ask(&Request::Invite)?.0 else {
                     bail!("unexpected answer")
                 };
-                println!("podly:{}-{secret}@{addresses}", self.0.server);
+                writeln!(stdout().lock(), "podly:{}-{secret}@{addresses}", self.0.server)
+                    .context("cannot write the invitation")?;
             }
             ClusterCommand::Logs { job, stderr, follow, tail } => {
                 self.logs(&job, if stderr { Stream::Stderr } else { Stream::Stdout }, follow, tail)?;
@@ -928,7 +930,7 @@ impl Client {
             | ClusterCommand::UninstallServices { .. }
             | ClusterCommand::Init { .. }
             | ClusterCommand::Join { .. } => {
-                bail!("not a request")
+                bail!("this command needs the operator on the host. Use podly cluster workers to check capacity")
             }
         }
         Ok(0)
@@ -1097,6 +1099,7 @@ impl Client {
             !spec.command_file || capture.tree.0.contains_key("command"),
             "the original command is missing. Supply --cmd or a script"
         );
+        ensure!(spec.resources.tags.iter().all(|t| !t.trim().is_empty()), "a job tag cannot be empty");
         spec.resources.check()?;
         super::after::check_names(&spec.after, &capture.tree)?;
         let retry = options.id.is_some() && self.lookup(&id).is_ok();
