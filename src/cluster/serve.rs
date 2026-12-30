@@ -40,6 +40,19 @@ pub enum Request {
     Previous {
         job: String,
     },
+    Storage,
+    JobFiles {
+        job: String,
+        output: bool,
+        skip: usize,
+    },
+    LogTail {
+        job: String,
+        stream: Stream,
+    },
+    Page {
+        skip: usize,
+    },
     DefaultImage,
     Image {
         id: String,
@@ -165,6 +178,12 @@ pub enum Reply {
     Image(super::images::Image),
     ImageId(String),
     Workers(Vec<Worker>),
+    Storage {
+        free: u64,
+        total: u64,
+        shared: bool,
+        image: String,
+    },
     Ids(Vec<String>),
     Cleaned {
         logs: bool,
@@ -402,7 +421,11 @@ impl Service {
             true
         } else {
             match request {
-                Request::DefaultImage
+                Request::Storage
+                | Request::JobFiles { .. }
+                | Request::LogTail { .. }
+                | Request::Page { .. }
+                | Request::DefaultImage
                 | Request::Resolve { .. }
                 | Request::Overview
                 | Request::Workers
@@ -434,6 +457,41 @@ impl Service {
                 let server = self.server.lock();
                 ensure!(server.had(member, &job)?, "not assigned to this worker");
                 Reply::Previous(server.reuse(&job)?)
+            }
+            Request::Storage => {
+                let (free, total) = super::files::space(&self.outputs)?;
+                Reply::Storage { free, total, shared: self.volume.is_some(), image: self.default_image.clone() }
+            }
+            Request::LogTail { job, stream } => {
+                let path = self.output(&job, stream)?;
+                let length = path.metadata().map(|m| m.len()).unwrap_or_default();
+                return Ok((Reply::Output, self.read(&job, stream, length.saturating_sub(64 * 1024))?));
+            }
+            Request::JobFiles { job, output, skip } => {
+                let manifest = {
+                    let server = self.server.lock();
+                    let record = server.store().get(&job)?.context("unknown job")?;
+                    let results = server.results(&job)?;
+                    ensure!(!results.as_ref().is_some_and(|r| r.list.is_none()), "files deleted");
+                    if output {
+                        results.and_then(|r| r.list)
+                    } else {
+                        serde_json::from_str::<Spec>(&record.spec)?.input
+                    }
+                };
+                let tree = manifest.map(|list| self.files.tree(&list)).transpose()?.unwrap_or_default();
+                Reply::Ids(tree.0.into_keys().skip(skip).take(100).collect())
+            }
+            Request::Page { skip } => {
+                let mut jobs = self.server.lock().store.select(
+                    r#"WHERE (?1 IS NULL OR (spec<>'' AND json_extract(spec,'$.project')=?1))
+                       ORDER BY ("end" IS NOT NULL), (worker IS NULL AND "end" IS NULL),
+                       CASE WHEN "end" IS NULL THEN coalesce((SELECT place FROM replacements WHERE new=jobs.id),rowid)
+                            ELSE -changed END LIMIT 50 OFFSET ?2"#,
+                    rusqlite::params![project, i64::try_from(skip)?],
+                )?;
+                super::store::shorten(&mut jobs);
+                self.list(jobs, 0)?
             }
             Request::DefaultImage => Reply::ImageId(self.default_image.clone()),
             Request::Image { id } => Reply::Image(self.export_image(&id)?),

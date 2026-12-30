@@ -1,0 +1,507 @@
+//! The input loop owns the terminal. Only the reader waits for the server.
+use std::{
+    collections::{BTreeMap, HashSet, VecDeque},
+    sync::{atomic::Ordering, mpsc},
+};
+
+use super::{
+    terminal::{FullScreen, Key},
+    *,
+};
+use crate::{
+    cluster::metrics::{Load, Times},
+    output::{plain, screen},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Item {
+    Worker(String),
+    Job(String),
+}
+#[derive(Default, Clone, PartialEq)]
+struct View {
+    page: usize,
+    opened: Option<Item>,
+    tab: usize,
+    files: usize,
+}
+
+#[derive(Default)]
+struct Data {
+    storage: String,
+    workers: Vec<Worker>,
+    jobs: Vec<Line>,
+    details: Vec<String>,
+    view: View,
+}
+
+fn space((free, total): (u64, u64)) -> String {
+    format!("{} free of {}", size(free), size(total))
+}
+
+fn server_data(client: &mut Client, view: View) -> Result<Data> {
+    let Reply::Storage { free, total, image, shared } = client.ask(&Request::Storage)?.0 else {
+        bail!("unexpected answer")
+    };
+    let Reply::List { jobs, results, workers, names, mut pending, .. } =
+        client.ask(&Request::Page { skip: view.page })?.0
+    else {
+        bail!("unexpected answer")
+    };
+    let volume = if shared {
+        workers
+            .iter()
+            .filter(|w| w.online && w.stats.state == "ready")
+            .find_map(|w| w.stats.load.shared)
+            .map(space)
+            .unwrap_or_else(|| "no reading".into())
+    } else {
+        "off".into()
+    };
+    let storage = format!("Server {}   Shared {volume}   Default {}", space((free, total)), short(&image));
+    let mut lines = Vec::new();
+    for job in jobs {
+        let found = results.iter().find(|r| r.job == job.id).cloned();
+        let mut line = client.describe(job, found, &workers, &names);
+        line.explain(pending.remove(&line.id), &workers);
+        lines.push(line);
+    }
+    let mut details = Vec::new();
+    if let Some(Item::Job(id)) = &view.opened {
+        details = job_view(client, id, &view).unwrap_or_else(|error| vec![format!("{error:#}")]);
+    }
+    Ok(Data { storage, workers, jobs: lines, details, view })
+}
+
+fn short(id: &str) -> String {
+    id.trim_start_matches("sha256:").chars().take(12).collect()
+}
+
+const TABS: [&str; 5] = ["Job", "stdout", "stderr", "Inputs", "Results"];
+fn job_view(client: &mut Client, id: &str, view: &View) -> Result<Vec<String>> {
+    let mut rows = vec![];
+    match view.tab {
+        0 => {
+            let job = client.lookup(id)?;
+            rows.push(summary(&job));
+            if let Some(s) = job.details {
+                let r = &s.resources;
+                rows.push(format!(
+                    "Request   {} CPU   {} GB RAM   {} GPU   {} GB scratch",
+                    r.cpus, r.ram_gb, r.gpus, r.scratch_gb
+                ));
+                if let Some(img) = s.image {
+                    rows.push(format!("Image     {img}"));
+                }
+                if let Some(build) = s.incremental {
+                    rows.push(format!("Workspace {}", build.name));
+                }
+                if !s.after.is_empty() {
+                    rows.push(format!(
+                        "After     {}",
+                        s.after.into_iter().map(String::from).collect::<Vec<_>>().join(", ")
+                    ));
+                }
+                rows.push(format!("Command   {}", s.script));
+                if s.runtime.direct.is_some() {
+                    rows.push(format!("Entrypoint {}", serde_json::to_string(&s.runtime)?));
+                }
+            }
+            if let Some(result) = job.results {
+                rows.push(format!("Results   {} {}", result.state, result.text()));
+            }
+        }
+        1 | 2 => {
+            let stream = if view.tab == 1 { Stream::Stdout } else { Stream::Stderr };
+            let (_, bytes) = client.ask(&Request::LogTail { job: id.into(), stream })?;
+            rows.extend(String::from_utf8_lossy(&bytes).lines().map(plain));
+        }
+        _ => {
+            let Reply::Ids(names) =
+                client.ask(&Request::JobFiles { job: id.into(), output: view.tab == 4, skip: view.files })?.0
+            else {
+                bail!("unexpected answer")
+            };
+            rows = names;
+        }
+    }
+    if rows.is_empty() {
+        rows.push("No data yet".into());
+    }
+    Ok(rows)
+}
+
+fn summary(job: &Line) -> String {
+    let title = job.name.as_deref().or_else(|| job.details.as_ref().map(|s| s.script.as_str())).unwrap_or("");
+    format!("{:<22} {:<12} {:<12} {}  {}", job.id, job.state, job.worker.as_deref().unwrap_or("-"), job.reason, title)
+}
+
+fn worker(w: &Worker) -> String {
+    let mut text = format!("{}  ", w.name);
+    if !w.online {
+        return format!("{text}offline   last seen {}s ago", w.last_seen_secs);
+    }
+    text.push_str(&w.stats.state);
+    if let (Some(cap), Some(free)) = (&w.capacity, &w.free) {
+        text += &format!(
+            "   free {}/{} CPU   {}/{} GB RAM   {}/{} GPU   {}",
+            free.cpus,
+            cap.cpus,
+            free.ram_gb,
+            cap.ram_gb,
+            free.devices.len(),
+            cap.devices.len(),
+            if cap.enforced { "enforced" } else { "accounting only" }
+        );
+    }
+    if let Some(job) = &w.reserved_for {
+        text += &format!("   reserving for {job}");
+    }
+    text
+}
+
+type History = BTreeMap<String, VecDeque<(Instant, Load)>>;
+
+fn record(history: &mut History, workers: &[Worker], now: Instant) {
+    for w in workers {
+        let samples = history.entry(w.name.clone()).or_default();
+        samples.retain(|(t, _)| now.duration_since(*t) < Duration::from_secs(600));
+        if w.online {
+            samples.push_back((now, w.stats.load.clone()));
+        }
+    }
+}
+
+fn plot(samples: &VecDeque<(Instant, Load)>, now: Instant, width: usize, read: impl Fn(&Load) -> Option<u8>) -> String {
+    let mut cells = vec![' '; width];
+    for (time, load) in samples {
+        let age = now.duration_since(*time).as_millis();
+        let offset = usize::try_from(age * width as u128 / 600_000).unwrap_or(width);
+        if let Some(cell) = cells.iter_mut().rev().nth(offset)
+            && let Some(percent) = read(load)
+        {
+            *cell = "▁▂▃▄▅▆▇█".chars().nth(usize::from(percent) * 7 / 100).unwrap_or('█');
+        }
+    }
+    cells.into_iter().collect()
+}
+
+fn charts(w: &Worker, history: &History, now: Instant, width: usize) -> Vec<String> {
+    let mut rows = vec![];
+    let Some(samples) = history.get(&w.name) else { return rows };
+    let width = width.saturating_sub(21).min(100);
+    let mut chart = |label: &str, read: &dyn Fn(&Load) -> Option<u8>| {
+        let percent = read(&w.stats.load).filter(|_| w.online).map_or_else(|| "  - ".into(), |p| format!("{p:>3}%"));
+        rows.push(format!("    {label:<7} {percent} │{}│", plot(samples, now, width, read)));
+    };
+    chart("CPU", &|l| l.cpu);
+    chart("RAM", &|l| l.ram);
+    if let Some(cap) = &w.capacity {
+        for id in cap.devices.keys() {
+            chart(&format!("GPU {id}"), &|l| l.gpu.get(id).copied());
+        }
+    }
+    rows
+}
+
+fn times(t: &Times) -> String {
+    match t.total_ms.checked_div(t.count) {
+        Some(ms) => format!("{} builds, mean {ms} ms", t.count),
+        None => "no builds".into(),
+    }
+}
+
+fn worker_detail(w: &Worker, history: &History, now: Instant, width: usize) -> Vec<String> {
+    let mut rows = vec![worker(w), format!("Last contact {}s ago. Charts cover ten minutes.", w.last_seen_secs)];
+    rows.extend(charts(w, history, now, width));
+    if let Some(cap) = &w.capacity {
+        rows.push(format!("Tags   {}", cap.tags.iter().cloned().collect::<Vec<_>>().join(", ")));
+        for (index, device) in &cap.devices {
+            rows.push(format!("GPU {index}   {}   {} MiB", device.model, device.memory_mib));
+        }
+    }
+    if let Some(disk) = w.stats.load.disk {
+        rows.push(format!("Local disk   {}", space(disk)));
+    }
+    let b = &w.stats.builds;
+    rows.push(format!("Job images since start   {} local   {} fetched", b.local_images, b.fetched_images));
+    rows.push(format!("Incremental builds   fresh {}   reused {}", times(&b.fresh), times(&b.reused)));
+    for job in &w.open {
+        rows.push(format!("Running   {job}"));
+    }
+    for m in &w.stats.incoming {
+        rows.push(format!(
+            "Receiving {}   {}   {} / {}",
+            if m.image { "image" } else { "inputs" },
+            m.job,
+            size(m.received),
+            size(m.bytes)
+        ));
+    }
+    for m in &w.moving {
+        rows.push(format!(
+            "{} results   {}   {} / {}",
+            if m.paused { "Paused" } else { "Sending" },
+            m.job,
+            size(m.sent),
+            size(m.bytes)
+        ));
+    }
+    rows
+}
+
+#[derive(Default)]
+struct Ui {
+    view: View,
+    selected: Option<Item>,
+    charts: HashSet<String>,
+    scroll: usize,
+    data: Data,
+    history: History,
+    error: String,
+}
+
+impl Ui {
+    fn items(&self) -> Vec<Item> {
+        self.data
+            .workers
+            .iter()
+            .map(|w| Item::Worker(w.name.clone()))
+            .chain(self.data.jobs.iter().map(|j| Item::Job(j.id.clone())))
+            .collect()
+    }
+    fn refresh(&mut self, data: Data) {
+        record(&mut self.history, &data.workers, Instant::now());
+        self.data = data;
+        let items = self.items();
+        if self.selected.as_ref().is_none_or(|it| !items.contains(it)) {
+            self.selected = items.first().cloned();
+        }
+        self.error.clear();
+    }
+    fn key(&mut self, key: Key, height: usize) {
+        let items = self.items();
+        let here = items.iter().position(|it| Some(it) == self.selected.as_ref()).unwrap_or_default();
+        let page = height.saturating_sub(4).max(1);
+        if self.view.opened.is_some() {
+            match key {
+                Key::Back | Key::Left => {
+                    self.view.opened = None;
+                    self.scroll = 0;
+                }
+                Key::Tab | Key::BackTab | Key::Right => {
+                    let next = if key == Key::BackTab { TABS.len() - 1 } else { 1 };
+                    self.view.tab = (self.view.tab + next) % TABS.len();
+                    self.view.files = 0;
+                    self.scroll = if matches!(self.view.tab, 1 | 2) { usize::MAX } else { 0 };
+                }
+                Key::PageDown if self.view.tab >= 3 && self.data.details.len() == 100 => {
+                    self.view.files += 100;
+                    self.scroll = 0;
+                }
+                Key::PageUp if self.view.tab >= 3 && self.view.files != 0 => {
+                    self.view.files = self.view.files.saturating_sub(100);
+                    self.scroll = 0;
+                }
+                Key::Top => self.scroll = 0,
+                Key::Bottom => self.scroll = usize::MAX,
+                _ => {
+                    let offset = self.scroll.min(self.data.details.len().saturating_sub(page));
+                    self.scroll = motion(key, offset, page);
+                }
+            }
+            return;
+        }
+        match key {
+            Key::Open | Key::Right => {
+                self.view.opened = self.selected.clone();
+                self.view.tab = 0;
+                self.view.files = 0;
+            }
+            Key::Expand => {
+                if let Some(Item::Worker(name)) = &self.selected
+                    && !self.charts.remove(name)
+                {
+                    self.charts.insert(name.clone());
+                }
+            }
+            Key::ExpandAll => {
+                if self.charts.is_empty() {
+                    self.charts.extend(self.data.workers.iter().map(|w| w.name.clone()));
+                } else {
+                    self.charts.clear()
+                }
+            }
+            Key::Tab if !self.data.jobs.is_empty() => {
+                self.selected = self.data.jobs.first().map(|j| Item::Job(j.id.clone()))
+            }
+            Key::BackTab | Key::Top => {
+                self.view.page = 0;
+                self.selected = items.first().cloned();
+            }
+            Key::Bottom => self.selected = items.last().cloned(),
+            Key::PageDown | Key::Down if here + 1 == items.len() && self.data.jobs.len() == 50 => {
+                self.view.page += self.data.jobs.len();
+                self.selected = None;
+            }
+            Key::PageUp | Key::Up if here == 0 && self.view.page > 0 => {
+                self.view.page = self.view.page.saturating_sub(50);
+            }
+            _ => self.selected = items.get(motion(key, here, page).min(items.len().saturating_sub(1))).cloned(),
+        }
+    }
+
+    fn draw(&self, width: usize, height: usize) -> Vec<String> {
+        let now = Instant::now();
+        let mut out = vec![
+            format!("PODLY   {} workers   jobs from {}   read only", self.data.workers.len(), self.view.page + 1),
+            self.data.storage.clone(),
+        ];
+        let mut body = vec![];
+        let mut focus = None;
+        let help = match &self.view.opened {
+            Some(Item::Worker(name)) => {
+                if let Some(w) = self.data.workers.iter().find(|w| &w.name == name) {
+                    body = worker_detail(w, &self.history, now, width);
+                }
+                "Esc list    q quit"
+            }
+            Some(Item::Job(id)) => {
+                out.push(format!(
+                    "{id}    {}",
+                    TABS.iter()
+                        .enumerate()
+                        .map(|(i, s)| if i == self.view.tab { format!("[{s}]") } else { s.to_string() })
+                        .collect::<Vec<_>>()
+                        .join("   ")
+                ));
+                if self.view == self.data.view {
+                    body = self.data.details.clone();
+                }
+                "Tab next view    ↑↓ scroll    PgUp/PgDn page    Esc list    q quit"
+            }
+            None => {
+                body.push("WORKERS     Charts span ten minutes. A gap means no reading.".into());
+                for w in &self.data.workers {
+                    let marker = if self.selected == Some(Item::Worker(w.name.clone())) {
+                        focus = Some(body.len());
+                        "→"
+                    } else {
+                        " "
+                    };
+                    body.push(format!("{marker} {}", worker(w)));
+                    if self.charts.contains(&w.name) {
+                        body.extend(charts(w, &self.history, now, width));
+                    }
+                }
+                body.push(format!("  {:<22} {:<12} {:<12} DETAILS", "JOB", "STATE", "WORKER"));
+                for job in &self.data.jobs {
+                    let marker = if self.selected == Some(Item::Job(job.id.clone())) {
+                        focus = Some(body.len());
+                        "→"
+                    } else {
+                        " "
+                    };
+                    body.push(format!("{marker} {}", summary(job)));
+                }
+                "↑↓ select    Enter details    Space charts    e all charts    Tab jobs    q quit"
+            }
+        };
+        let room = height.saturating_sub(out.len() + 1);
+        let from = focus.map_or(self.scroll, |i| i.saturating_sub(room / 2)).min(body.len().saturating_sub(room));
+        out.extend(body.into_iter().skip(from).take(room));
+        out.resize(height.saturating_sub(1), String::new());
+        out.push(if self.error.is_empty() { help.into() } else { format!("Disconnected   {}", self.error) });
+        let color = std::env::var_os("NO_COLOR").is_none();
+        out.into_iter()
+            .enumerate()
+            .map(|(n, line)| {
+                let text: String = plain(line).chars().take(width).collect();
+                if !color {
+                    text
+                } else if text.starts_with('→') {
+                    format!("\x1b[7m{text}\x1b[0m")
+                } else if n == 0 || n + 1 == height {
+                    format!("\x1b[1;36m{text}\x1b[0m")
+                } else {
+                    text
+                }
+            })
+            .collect()
+    }
+}
+
+fn motion(key: Key, offset: usize, page: usize) -> usize {
+    match key {
+        Key::Up => offset.saturating_sub(1),
+        Key::Down => offset.saturating_add(1),
+        Key::PageUp => offset.saturating_sub(page),
+        Key::PageDown => offset.saturating_add(page),
+        Key::HalfUp => offset.saturating_sub(page / 2),
+        Key::HalfDown => offset.saturating_add(page / 2),
+        _ => offset,
+    }
+}
+
+pub(super) fn run(client: &Client, seconds: u64) -> Result<()> {
+    let stopped = crate::cli::install_stop_flag();
+    let terminal = FullScreen::open()?;
+    let mut reader = Client(client.0.clone());
+    let (send, requests) = mpsc::channel();
+    let (reply, answers) = mpsc::channel();
+    thread::spawn(move || {
+        while let Ok(view) = requests.recv() {
+            if reply.send(server_data(&mut reader, view)).is_err() {
+                break;
+            }
+        }
+    });
+    let mut ui = Ui::default();
+    let mut last = None::<(Instant, View)>;
+    let mut busy = false;
+    let mut previous = vec![];
+    while !stopped.load(Ordering::Relaxed) {
+        if let Ok(answer) = answers.try_recv() {
+            busy = false;
+            match answer {
+                Ok(data) => ui.refresh(data),
+                Err(e) => ui.error = format!("{e:#}"),
+            }
+        }
+        if !busy
+            && last
+                .as_ref()
+                .is_none_or(|(when, view)| *view != ui.view || when.elapsed() >= Duration::from_secs(seconds))
+        {
+            send.send(ui.view.clone()).context("dashboard reader stopped")?;
+            busy = true;
+            last = Some((Instant::now(), ui.view.clone()));
+        }
+        let (width, height) = screen().unwrap_or((80, 24));
+        let lines = ui.draw(width, height);
+        if lines != previous {
+            terminal.draw(&lines)?;
+            previous = lines;
+        }
+        let Some(keys) = terminal.keys(100) else { break };
+        for key in keys {
+            if key == Key::Quit {
+                return Ok(());
+            }
+            ui.key(key, height);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn charts_share_one_time_axis_and_gaps_are_not_idle() {
+    let t = Instant::now();
+    let old = t.checked_sub(Duration::from_secs(100)).unwrap();
+    let data = VecDeque::from([
+        (old, Load { cpu: Some(100), ..Default::default() }),
+        (t, Load { ram: Some(0), ..Default::default() }),
+    ]);
+    assert_eq!(plot(&data, t, 6, |l| l.cpu), "    █ ");
+    assert_eq!(plot(&data, t, 6, |l| l.ram), "     ▁");
+}

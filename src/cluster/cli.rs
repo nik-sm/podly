@@ -155,6 +155,15 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         #[command(flatten)]
         options: Box<Submission>,
     },
+    /// Read-only terminal dashboard. Arrows select a worker or job, Enter opens details.
+    ///
+    /// Space toggles worker charts. Press e for all charts. Tab switches
+    /// detail views. Esc returns to the list. Press q to quit.
+    Dashboard {
+        /// Refresh every N seconds
+        #[arg(long,short='n',default_value="2",value_parser=clap::value_parser!(u64).range(1..))]
+        interval: u64,
+    },
     /// Show worker availability, capacity and enforcement
     Workers {
         /// Print JSON
@@ -407,7 +416,10 @@ fn seconds(raw: &str) -> Result<u32> {
 
 impl ClusterCommand {
     pub fn only_prints(&self) -> bool {
-        matches!(self, Self::Status { .. } | Self::Logs { .. } | Self::Workers { .. } | Self::Wait { .. })
+        matches!(
+            self,
+            Self::Dashboard { .. } | Self::Status { .. } | Self::Logs { .. } | Self::Workers { .. } | Self::Wait { .. }
+        )
     }
 }
 
@@ -857,6 +869,7 @@ impl Client {
                 self.logs(&job, if stderr { Stream::Stderr } else { Stream::Stdout }, follow, tail)?;
             }
             ClusterCommand::Wait { jobs, any, timeout, json } => return self.wait(jobs, any, timeout, json),
+            ClusterCommand::Dashboard { interval } => dashboard::run(self, interval)?,
             ClusterCommand::Workers { json } => print_workers(self.workers()?, json)?,
             ClusterCommand::Status { json, job, all } => {
                 if let Some(id) = job {
@@ -1260,9 +1273,11 @@ impl Client {
 }
 
 mod build;
+mod dashboard;
 mod doctor;
 mod inspect;
 mod services;
+mod terminal;
 use inspect::{print_lines, print_workers};
 
 fn find_results(job: &str, results: Option<Results>, workers: &[Worker], had: Option<&str>) -> ResultsLine {

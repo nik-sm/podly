@@ -27,7 +27,9 @@ impl Service {
             Ok(())
         };
         match request {
-            Request::DefaultImage
+            Request::Storage
+            | Request::Page { .. }
+            | Request::DefaultImage
             | Request::Resolve { .. }
             | Request::Publish { .. }
             | Request::OlderThan { .. }
@@ -43,7 +45,9 @@ impl Service {
                     "files unavailable to this project"
                 );
             }
-            Request::Read { job, .. }
+            Request::LogTail { job, .. }
+            | Request::JobFiles { job, .. }
+            | Request::Read { job, .. }
             | Request::Look { job }
             | Request::Cancel { job }
             | Request::Clean { job, .. } => owns(job)?,
