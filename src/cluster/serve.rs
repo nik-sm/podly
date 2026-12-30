@@ -115,6 +115,7 @@ pub enum Request {
         job: String,
     },
     /// Only this job.
+    First(Vec<String>),
     Look {
         job: String,
     },
@@ -180,6 +181,7 @@ pub struct Moving {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
+    First(Option<String>),
     Preview(Option<super::after::Pending>),
     Previous(Option<String>),
     Image(super::images::Image),
@@ -463,6 +465,7 @@ impl Service {
                 | Request::Workers
                 | Request::Join { .. }
                 | Request::List { .. }
+                | Request::First(_)
                 | Request::Look { .. }
                 | Request::Read { .. } => true,
                 Request::Have(_) | Request::Put(_) | Request::Get(_) => true,
@@ -621,6 +624,15 @@ impl Service {
             Request::List { seen } => {
                 let (jobs, seen) = self.server.lock().store().project_changes(seen, project)?;
                 self.list(jobs, seen)?
+            }
+            Request::First(ids) => {
+                use rusqlite::OptionalExtension;
+                // One snapshot, including jobs that ended during the client’s poll.
+                let first = self.server.lock().store().0.query_row(
+                    "SELECT job FROM finished WHERE job IN (SELECT value FROM json_each(?)) ORDER BY at,job LIMIT 1",
+                    [serde_json::to_string(&ids)?],|row|row.get(0)
+                ).optional()?;
+                Reply::First(first)
             }
             Request::Look { job } => {
                 let found = self.server.lock().store().get(&job)?;

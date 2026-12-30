@@ -1063,7 +1063,9 @@ impl Client {
         let results = ran.then(|| find_results(&job.id, results, workers, worker.as_deref()));
         let details = serde_json::from_str::<Spec>(&job.spec).ok();
         let name = details.as_ref().and_then(|s| s.name.clone());
-        let exit_code = reason.strip_prefix("exit code ").and_then(|s| s.split_whitespace().next()?.parse().ok());
+        let exit_code = reason
+            .strip_prefix("exit code ")
+            .and_then(|s| s.split_whitespace().next()?.trim_end_matches(',').parse().ok());
         Line {
             id: job.id,
             state,

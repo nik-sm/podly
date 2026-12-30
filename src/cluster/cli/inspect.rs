@@ -155,17 +155,39 @@ impl Client {
             if lines.iter().any(|line| line.error.is_some()) {
                 break 3;
             }
-            if any
-                && let Some((_, _, index, code)) = lines
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, line)| {
-                        Some((line.finished_at.unwrap_or(i64::MAX), &line.id, index, line.code()?))
-                    })
-                    .min()
-            {
-                for (i, line) in lines.iter_mut().enumerate() {
-                    line.selected = Some(i == index);
+            if any && lines.iter().any(|line| line.code().is_some()) {
+                let winner = self.read_until(Request::First(jobs.clone()), deadline);
+                let id = match winner {
+                    Ok((Reply::First(Some(id)), _)) => id,
+                    // Lost jobs have no recorded completion.
+                    Ok((Reply::First(None), _)) => lines
+                        .iter()
+                        .filter(|l| l.state == "lost")
+                        .map(|l| l.id.clone())
+                        .min()
+                        .context("missing completion")?,
+                    Err(_) if expired() => break 124,
+                    Err(e) => {
+                        eprintln!("podly: {e:#}");
+                        break 3;
+                    }
+                    _ => bail!("unexpected answer"),
+                };
+                let winner = lines.iter_mut().find(|l| l.id == id).context("unknown completion")?;
+                if winner.code().is_none() {
+                    *winner = match self.lookup_until(&id, deadline) {
+                        Ok((line, _)) => line,
+                        Err(_) if expired() => break 124,
+                        Err(e) => {
+                            *winner = Line::error(&id, format!("{e:#}"));
+                            break 3;
+                        }
+                    };
+                    winner.details = None;
+                }
+                let code = winner.code().context("job has no outcome")?;
+                for line in &mut lines {
+                    line.selected = Some(line.id == id);
                 }
                 break code;
             }
@@ -255,10 +277,14 @@ pub(super) fn print_lines(lines: &[Line], single: bool, json: bool) -> Result<()
         .iter()
         .map(|line| {
             let results = line.results.as_ref().map(ResultsLine::text).unwrap_or_default();
-            let details: Vec<_> = [line.error.as_deref().unwrap_or(&line.reason), results.as_str()]
-                .into_iter()
-                .filter(|t| !t.is_empty())
-                .collect();
+            let details: Vec<_> = [
+                if line.selected == Some(true) { "selected" } else { "" },
+                line.error.as_deref().unwrap_or(&line.reason),
+                results.as_str(),
+            ]
+            .into_iter()
+            .filter(|t| !t.is_empty())
+            .collect();
             let name: String =
                 line.name.as_deref().unwrap_or_default().chars().filter(|c| !c.is_control()).take(48).collect();
             [line.id.clone(), name, line.state.into(), line.worker.clone().unwrap_or_default(), details.join(", ")]

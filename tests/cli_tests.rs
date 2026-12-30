@@ -17,7 +17,14 @@ use serde_json::Value;
 fn cli() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_podly"));
     // These tests can run inside a sandbox themselves.
-    for name in ["PODLY_SANDBOX", "PODLY_STATE_DIR", "PODLY_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME"] {
+    for name in [
+        "PODLY_CLUSTER_DIR",
+        "PODLY_SANDBOX",
+        "PODLY_STATE_DIR",
+        "PODLY_CONFIG_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+    ] {
         cmd.env_remove(name);
     }
     cmd

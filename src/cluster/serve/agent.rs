@@ -38,6 +38,11 @@ impl Service {
             | Request::List { .. }
             | Request::Have(_)
             | Request::Put(_) => {}
+            Request::First(ids) => {
+                for id in ids {
+                    owns(id)?;
+                }
+            }
             Request::Get(parts) => {
                 let files: Vec<_> = parts.iter().map(|p| p.content.clone()).collect();
                 ensure!(

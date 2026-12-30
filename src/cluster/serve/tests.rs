@@ -105,7 +105,7 @@ fn a_role_allows_some_requests_and_no_others() {
     let text = String::new;
     // The first number says who may send it: 1 any machine, 2 the server's own user.
     let none = || Content { hash: "0".repeat(64), size: 1 };
-    let requests: [(u8, &dyn Fn() -> Request); 20] = [
+    let requests: [(u8, &dyn Fn() -> Request); 21] = [
         (1, &|| Request::Sources { job: "job".into() }),
         (1, &|| Request::Sync(sync(0))),
         (1, &|| Request::Save { job: "job".into(), stream: Stream::Stdout, from: 0 }),
@@ -120,6 +120,7 @@ fn a_role_allows_some_requests_and_no_others() {
         (2, &|| Request::Invite),
         (2, &|| Request::Remove { name: text() }),
         (3, &|| Request::Join { volume: None, secret: text(), name: text() }),
+        (3, &|| Request::First(vec!["job".into()])),
         (3, &|| Request::Look { job: "job".into() }),
         (3, &|| Request::Have(vec![])),
         (3, &|| Request::Put(vec![])),
@@ -531,5 +532,29 @@ fn an_agent_must_actually_supply_the_bytes_of_a_known_file() -> Result<()> {
     assert!(get().is_err());
     put(Part { length: 4, from: 3, ..part.clone() }, b"vate")?;
     assert_eq!(get()?.1, bytes);
+    Ok(())
+}
+
+#[test]
+fn first_completion_uses_one_snapshot_then_breaks_ties_by_id() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path());
+    let oak = member(&service, "oak", Role::Machine);
+    for id in ["z", "a"] {
+        submit(&service, id);
+    }
+    let first = || -> Result<Option<String>> {
+        let req = Request::First(vec!["z".into(), "a".into()]);
+        let Reply::First(id) = service.clone().answer(&oak, req, &[])?.0 else { panic!() };
+        Ok(id)
+    };
+    assert_eq!(first()?, None);
+    service.server.lock().cancel("z")?;
+    assert_eq!(first()?.as_deref(), Some("z"));
+    service.server.lock().cancel("a")?;
+    service.server.lock().store().0.execute("UPDATE finished SET at=1", [])?;
+    assert_eq!(first()?.as_deref(), Some("a"));
+    service.server.lock().store().0.execute("UPDATE finished SET at=2 WHERE job='a'", [])?;
+    assert_eq!(first()?.as_deref(), Some("z"));
     Ok(())
 }

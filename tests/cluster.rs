@@ -84,6 +84,8 @@ exec {podman} \"$@\"
         command
             .env("PODLY_STATE_DIR", self.path(machine))
             .env("PATH", format!("{}:{path}", self.path("bin").display()))
+            .env("PODLY_CONFIG_DIR", self.path(machine).join("config"))
+            .env_remove("PODLY_CLUSTER_DIR")
             .env_remove("PODLY_CRASH");
         // Fixed test IDs stand in for the tokens in unanswered submissions.
         for (index, arg) in args.iter().enumerate() {
@@ -947,6 +949,8 @@ fn long_logs_keep_the_error_at_the_end_without_inserting_text() {
     );
     assert_eq!(lab.collect("s1", "noisy", "out").status.code(), Some(1));
     assert!(lab.status("s1", "noisy").unwrap().reason.contains("stdout: omitted 8 bytes"));
+    let row: serde_json::Value = serde_json::from_str(&lab.run("s1", &["cluster", "status", &id, "--json"])).unwrap();
+    assert_eq!(row["exit_code"], 1);
     let saved = lab.ask("s1", &["cluster", "logs", &id]);
     assert!(saved.status.success());
     assert_eq!(saved.stdout.len(), 64 << 20);
