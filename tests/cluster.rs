@@ -1098,6 +1098,10 @@ fn build_once_pass_selected_results_to_multiple_workers_and_block_on_failure() {
     let build = lab.id("build");
     lab.run("s1",&["cluster","submit","--force", "--id",&build,"--worker","oak","--cmd",
         "mkdir output/assets; echo hello >output/assets/a; printf '#!/bin/sh\ncat input/data/a\n' >output/app; chmod +x output/app"]);
+    let missing = lab.run(
+        "s1",
+        &["cluster", "submit", "--force", "--after", &format!("{build}/absent"), "--cmd", "echo unexpected"],
+    );
     let app = format!("{build}/app:runner");
     let data = format!("{build}/assets:data");
     for name in ["one", "two"] {
@@ -1140,6 +1144,11 @@ fn build_once_pass_selected_results_to_multiple_workers_and_block_on_failure() {
         assert!(lab.collect("s1", name, name).status.success());
         assert_eq!(fs::read_to_string(lab.path(name).join("result")).unwrap(), "hello\n");
     }
+    let finished = lab.ask("s1", &["cluster", "wait", &missing, "--timeout", "10s"]);
+    assert_eq!(finished.status.code(), Some(1), "{finished:?}");
+    let why = lab.run("s1", &["cluster", "status", &missing]);
+    assert!(why.contains("failed") && why.contains("no output absent"), "{why}");
+    assert_eq!(lab.run("s1", &["cluster", "logs", "-f", &missing]), "");
     lab.run("s1", &["cluster", "cleanup", &build]);
     assert_eq!(lab.status("s1", "blocked").unwrap().state, "blocked");
 }

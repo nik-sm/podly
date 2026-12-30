@@ -1133,7 +1133,11 @@ impl Client {
                 bail!("job {id} is blocked by {by}");
             }
             let outcome = job.end.as_ref().map(|end| end.outcome);
-            ensure!(outcome != Some(Outcome::NotStarted), "job {id} never started");
+            if let Some(end) = &job.end
+                && end.outcome == Outcome::NotStarted
+            {
+                bail!("job {id} never started. {}", end.reason);
+            }
             if let (Some(outcome), Some(results)) = (outcome, &results) {
                 break (outcome, results.clone());
             }
@@ -1247,6 +1251,9 @@ impl Client {
             (Some(end), _) => match end.outcome {
                 Outcome::Succeeded => ("succeeded", end.reason.clone()),
                 Outcome::Failed => ("failed", end.reason.clone()),
+                Outcome::NotStarted if end.reason.starts_with(super::transfer::DEPENDENCY_ERROR) => {
+                    ("failed", end.reason.clone())
+                }
                 Outcome::NotStarted => ("not started", end.reason.clone()),
             },
             (None, Some(worker)) if worker.online => ("running", String::new()),

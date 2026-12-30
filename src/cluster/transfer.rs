@@ -21,6 +21,10 @@ use super::{
     step,
 };
 
+// The journal records proof that no command started. Clients distinguish
+// this failed dependency from a cancellation or an operator refusal.
+pub(super) const DEPENDENCY_ERROR: &str = "cannot supply dependency output";
+
 /// Get all files of a job and put them into its folder.
 pub fn stage(
     containers: &Containers,
@@ -66,6 +70,7 @@ pub fn stage(
                 Ok(prepared) => return Ok(prepared),
                 Err(error) => error,
             },
+            Err(error) if error.to_string() == DEPENDENCY_ERROR => return Err(error),
             // The job stays with this worker, so wait for the server.
             Err(error) if error.is::<Away>() => {
                 thread::sleep(Duration::from_secs(1));
@@ -117,7 +122,7 @@ fn fetch(
     get(files.missing(spec.input.iter().chain(&sources))?)?;
     let mut tree = spec.input.as_ref().map(|c| files.tree(c)).transpose()?.unwrap_or_default();
     for (dep, source) in needs.iter().zip(sources) {
-        dep.select(&files.tree(&source)?, &mut tree)?;
+        dep.select(&files.tree(&source)?, &mut tree).context(DEPENDENCY_ERROR)?;
     }
     tree.check()?;
     get(files.missing(tree.contents())?)?;

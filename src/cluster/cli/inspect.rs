@@ -164,6 +164,7 @@ impl Client {
             out.flush()?;
             ensure!(from > 0 || state != Some("lost"), "the output of job {id} is not on this server");
             if !follow
+                || (line.state == "failed" && line.results.is_none())
                 || matches!(line.state, "blocked" | "not started" | "lost")
                 || matches!(state, Some("ready" | "deleted" | "lost"))
             {
