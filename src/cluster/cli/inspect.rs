@@ -129,21 +129,17 @@ impl Client {
         let deadline = timeout.map(|s| Instant::now() + Duration::from_secs(s.into()));
         let expired = || deadline.is_some_and(|end| Instant::now() >= end);
         let mut no_worker = HashMap::new();
-        let mut lines = Vec::new();
+        let mut lines: Vec<_> = jobs.iter().map(|id| Line::error(id, "wait timed out".into())).collect();
         let code = loop {
-            for (i, id) in jobs.iter().enumerate() {
+            for (i, (id, existing)) in jobs.iter().zip(&mut lines).enumerate() {
                 // Refresh finished jobs too. A replacement can arrive while other jobs run.
-                if expired() && i < lines.len() {
+                if expired() {
                     break;
                 }
-                let mut line = if expired() {
-                    Line::error(id, "wait timed out".into())
-                } else {
-                    match self.lookup_until(id, deadline) {
-                        Ok((line, _)) => line,
-                        Err(_) if expired() => Line::error(id, "wait timed out".into()),
-                        Err(e) => Line::error(id, format!("{e:#}")),
-                    }
+                let mut line = match self.lookup_until(id, deadline) {
+                    Ok((line, _)) => line,
+                    Err(_) if expired() => break,
+                    Err(e) => Line::error(id, format!("{e:#}")),
                 };
                 if line.state == "queued" && line.reason.starts_with("no ") {
                     no_worker.entry(i).or_insert_with(Instant::now);
@@ -151,11 +147,7 @@ impl Client {
                     no_worker.remove(&i);
                 }
                 line.details = None;
-                if i == lines.len() {
-                    lines.push(line);
-                } else {
-                    lines[i] = line;
-                }
+                *existing = line;
             }
             if expired() {
                 break 124;
@@ -164,11 +156,13 @@ impl Client {
                 break 3;
             }
             if any
-                && let Some((index, code)) = lines
+                && let Some((_, _, index, code)) = lines
                     .iter()
                     .enumerate()
-                    .filter_map(|(index, line)| Some((index, line.code()?)))
-                    .min_by_key(|(i, _)| (lines[*i].finished_at.unwrap_or(i64::MAX), &lines[*i].id))
+                    .filter_map(|(index, line)| {
+                        Some((line.finished_at.unwrap_or(i64::MAX), &line.id, index, line.code()?))
+                    })
+                    .min()
             {
                 for (i, line) in lines.iter_mut().enumerate() {
                     line.selected = Some(i == index);

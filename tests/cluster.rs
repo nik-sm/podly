@@ -1428,7 +1428,7 @@ fn resubmit_redirects_waiters_and_takes_a_complete_new_job() {
     let spec = &spec["details"];
     assert!(spec["input"].is_null());
     assert_eq!(spec["resources"]["cpus"], 1);
-    assert_eq!(spec["env"], serde_json::json!({}));
+    assert!(spec["env"].as_object().unwrap().is_empty());
     assert_eq!(lab.status("s1", "first").unwrap().reason, "replaced");
     assert!(!lab.ask("s1", &["cluster", "resubmit", &first, "--cmd", "true", "--force"]).status.success());
     lab.work("oak", 2, "");
