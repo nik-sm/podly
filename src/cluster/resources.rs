@@ -5,12 +5,23 @@ use anyhow::{Context, Result, ensure};
 
 use super::placement::{Capacity, Gpu};
 
+#[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum OciRuntime {
+    Runc,
+    Crun,
+    Default,
+}
+
 #[derive(Debug, Default, PartialEq, clap::Args, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Offer {
     /// Local image for the worker startup check. The server pins each job image.
     #[arg(long)]
     image: Option<String>,
+    /// Choose the OCI runtime Podman uses for jobs and worker checks. Use default to restore Podman’s choice.
+    #[arg(long, value_enum)]
+    runtime: Option<OciRuntime>,
     /// CPUs available to jobs (default all but one)
     #[arg(long)]
     cpus: Option<u32>,
@@ -45,6 +56,7 @@ impl Offer {
         if !self.reset && path.try_exists()? {
             let base: Self = serde_json::from_slice(&fs::read(path)?)?;
             self.image = self.image.or(base.image);
+            self.runtime = self.runtime.or(base.runtime);
             self.cpus = self.cpus.or(base.cpus);
             self.ram_gb = self.ram_gb.or(base.ram_gb);
             self.scratch_gb = self.scratch_gb.or(base.scratch_gb);
@@ -68,6 +80,14 @@ impl Offer {
 
     pub fn image(&self) -> String {
         self.image.clone().unwrap_or_else(|| "localhost/podly-base".into())
+    }
+
+    pub fn runtime(&self) -> Option<&'static str> {
+        match self.runtime? {
+            OciRuntime::Runc => Some("runc"),
+            OciRuntime::Crun => Some("crun"),
+            OciRuntime::Default => None,
+        }
     }
 
     pub fn capacity(&self) -> Result<Capacity> {
@@ -135,6 +155,24 @@ fn devices(select: &str) -> Result<BTreeMap<u32, Gpu>> {
             Ok((index, all.remove(&index).with_context(|| format!("unknown or repeated GPU {index}"))?))
         })
         .collect()
+}
+
+#[test]
+fn the_worker_can_restore_podmans_runtime_without_resetting_capacity() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    let saved = || Offer::default().resolve(dir);
+    assert_eq!(saved()?.runtime(), None);
+    Offer { runtime: Some(OciRuntime::Runc), cpus: Some(3), ..Default::default() }.save(dir)?;
+    let with = |runtime| Offer { runtime: Some(runtime), ..Default::default() }.resolve(dir);
+    assert_eq!(with(OciRuntime::Crun)?.runtime(), Some("crun"));
+    assert_eq!(with(OciRuntime::Default)?.runtime(), None);
+    assert_eq!(Offer { reset: true, ..Default::default() }.resolve(dir)?.runtime(), None);
+    assert_eq!(saved()?.runtime(), Some("runc"));
+    with(OciRuntime::Default)?.save(dir)?;
+    assert_eq!(saved()?.runtime(), None);
+    assert_eq!(saved()?.cpus, Some(3));
+    Ok(())
 }
 
 #[test]

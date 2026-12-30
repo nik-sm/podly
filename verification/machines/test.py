@@ -302,9 +302,9 @@ def services(podly):
                 assert "sudo loginctl enable-linger" in message
                 oak.machine.do("loginctl enable-linger dev")
             invite = oak.do("podly cluster invite")
-            code, text = elm.machine.ask("podly cluster join --install-services --cpus 2", user="dev")
+            code, text = elm.machine.ask("podly cluster join --install-services --runtime runc", user="dev")
             assert code and "--save" in text, text
-            print(elm.do("podly cluster join --install-services --cpus 2 --ram-gb 8 --save",
+            print(elm.do("podly cluster join --install-services --cpus 2 --ram-gb 8 --runtime runc --save",
                          text=invite + "\n"), flush=True)
             def ready():
                 return oak.machine.ask("podly cluster workers | grep -q online", user="dev")[0] == 0
@@ -313,6 +313,8 @@ def services(podly):
             for host, role in ((oak, "cluster"), (elm, "worker")):
                 checks = json.loads(host.do(f"podly {role} doctor --json"))
                 assert all(item["ok"] for item in checks), checks
+                if role == "worker":
+                    assert any("runtime runc" in item["detail"] for item in checks), checks
             first = oak.submit("before", 0)
             assert oak.results(first) == [first, first]
             for host in (oak, elm):
@@ -320,6 +322,13 @@ def services(podly):
                 host.machine.cut_power()
                 host.machine.switch_on().wait()
             wait("boot without a login", ready)
+            # The service must use the saved runtime after reboot, even though Podman defaults to crun.
+            assert elm.do("podman info --format '{{.Host.OCIRuntime.Name}}'") == "crun"
+            job = oak.do("podly cluster submit --cmd 'while [ ! -e /witness/release ]; do sleep 0.1; done'")
+            wait("container starts", lambda: elm.machine.ask(f"podman container exists podlyjob-{job}", user="dev")[0] == 0)
+            assert elm.do(f"podman inspect --format '{{{{.OCIRuntime}}}}' podlyjob-{job}") == "runc"
+            elm.do("touch witness/release")
+            oak.do(f"podly cluster wait {job} --timeout 20s")
             second = oak.submit("after", 0)
             assert oak.results(second) == [second, second]
             elm.do("podly worker stop --drain --wait")
@@ -327,8 +336,9 @@ def services(podly):
             elm.machine.switch_on().wait()
             time.sleep(2)
             assert "2/2" not in oak.do("podly cluster workers")
-            elm.do("podly worker start")
+            elm.do("podly worker start --runtime default --save")
             wait("ready after start",lambda: "2/2" in oak.do("podly cluster workers"))
+            assert "runtime default" in elm.do("podly worker doctor")
             for host in (elm, oak):
                 host.do("podly cluster uninstall-services")
                 assert host.do("cat .config/systemd/user/other.service") == "untouched"

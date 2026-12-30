@@ -6,7 +6,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         linux-image-cloud-amd64 initramfs-tools systemd systemd-sysv systemd-resolved dbus dbus-user-session libpam-systemd \
         python3-minimal e2fsprogs iproute2 procps kmod \
-        podman catatonit crun uidmap passt netavark aardvark-dns nftables \
+        podman catatonit crun runc uidmap passt netavark aardvark-dns nftables \
         nfs-kernel-server nfs-common sshfs openssh-server openssh-client \
     && rm -rf /var/lib/apt/lists/*
 COPY agent.py /usr/local/lib/agent.py

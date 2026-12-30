@@ -302,6 +302,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let containers = Containers {
             enforced: false,
+            oci_runtime: None,
             volume: None,
             folder: dir.path().into(),
             image: String::new(),

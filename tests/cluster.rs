@@ -606,6 +606,41 @@ fn a_worker_takes_no_jobs_if_podman_does_not_isolate_them() {
 }
 
 #[test]
+fn worker_checks_use_the_selected_runtime_and_a_failed_start_preserves_saved_settings() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    let settings = lab.path("oak/cluster/worker/settings.json");
+    fs::write(&settings, r#"{"runtime":"runc","accounting_only":true}"#).unwrap();
+    // Simulate a missing runtime. Keep the arguments in the diagnostic.
+    program::write_program(
+        &lab.path("bin/podman"),
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+    image) echo {} ;;
+    run) echo "could not launch $*" >&2; exit 125 ;;
+    container) exit 1 ;;
+esac
+"#,
+            "a".repeat(64)
+        ),
+    );
+    let failed = |args: &[&str]| {
+        let out = lab.ask("oak", args);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success() && text.contains("could not launch run"), "{text}");
+        text
+    };
+    assert!(failed(&["worker", "start", "--runtime", "crun", "--save"]).contains("--runtime=crun"));
+    assert!(!failed(&["worker", "start", "--runtime", "default"]).contains("--runtime="));
+    assert!(failed(&["worker", "doctor", "--json"]).contains("--runtime=runc"));
+    assert!(failed(&["worker", "start"]).contains("--runtime=runc"));
+    assert_eq!(lab.run("s1", &["cluster", "workers", "--json"]), "[]");
+}
+
+#[test]
 #[ignore = "requires rootless Podman and the podly base image"]
 fn a_listed_but_unusable_gpu_blocks_start_and_fails_doctor() {
     let mut lab = Lab::new();

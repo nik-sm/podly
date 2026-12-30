@@ -178,7 +178,7 @@ fn is_running(child: &mut Child) -> bool {
 }
 
 impl Worker {
-    pub fn open(folder: &Path, image: String, podly: PathBuf, offer: &super::resources::Offer) -> Result<Self> {
+    pub fn open(folder: &Path, podly: PathBuf, offer: &super::resources::Offer) -> Result<Self> {
         let journal = Journal::open(&folder.join("journal.db"))?;
         // Commit one generation per start. Within a generation the worker
         // increments the second number without writing to disk.
@@ -201,7 +201,14 @@ impl Worker {
         fs::create_dir_all(folder.join("jobs"))?;
         let volume = Volume::load(&folder.join(format!("volume-{}.json", server.id())))?;
         let capacity = offer.capacity()?;
-        let containers = Containers { enforced: capacity.enforced, volume, folder: folder.join("jobs"), image, podly };
+        let containers = Containers {
+            enforced: capacity.enforced,
+            volume,
+            folder: folder.join("jobs"),
+            image: offer.image(),
+            oci_runtime: offer.runtime(),
+            podly,
+        };
         // A folder without a journal entry is from a job that never started here.
         for entry in fs::read_dir(&containers.folder)? {
             let path = entry?.path();
@@ -253,9 +260,10 @@ impl Worker {
 
     pub fn run(&mut self, dir: &Path, stop: &AtomicBool) -> Result<()> {
         println!(
-            "ready for jobs with {} and {} GB RAM",
+            "ready for jobs with {} and {} GB RAM, runtime {}",
             crate::output::counted(self.capacity.cpus, "CPU"),
-            self.capacity.ram_gb
+            self.capacity.ram_gb,
+            self.containers.oci_runtime.unwrap_or("default")
         );
         let (mut looked, mut synced) = (None::<Instant>, None::<Instant>);
         let due = |last: Option<Instant>, pause| last.is_none_or(|last| last.elapsed() >= pause);

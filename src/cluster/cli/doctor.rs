@@ -107,6 +107,7 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
                 let check = container::Containers {
                     folder: temp.path().into(),
                     image,
+                    oci_runtime: offer.runtime(),
                     enforced,
                     volume: None,
                     podly: std::env::current_exe()?,
@@ -114,8 +115,9 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
                 check.check(devices.iter().copied())?;
                 let limits = if enforced { "with" } else { "without" };
                 Ok(format!(
-                    "offline test passed {limits} CPU and RAM limits, {} checked",
-                    counted(devices.len(), "GPU")
+                    "offline test passed {limits} CPU and RAM limits, {} checked, runtime {}",
+                    counted(devices.len(), "GPU"),
+                    offer.runtime().unwrap_or("default")
                 ))
             })(),
         );

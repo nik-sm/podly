@@ -473,7 +473,7 @@ pub enum ConfigCommand {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum WorkerCommand {
-    /// Check the operator’s host, connectivity, storage, Podman, images and services
+    /// Test the saved worker settings, including the runtime and GPUs. Check storage, server and service.
     Doctor {
         /// Print JSON
         #[arg(long)]
@@ -621,7 +621,7 @@ fn run_worker(state: &Path, offer: super::resources::Offer, save: bool, explicit
     let dir = folder(state, "worker")?;
     let _running = super::work::running(&dir, explicit)?;
     let offer = offer.resolve(&dir)?;
-    let mut worker = super::work::Worker::open(&dir, offer.image(), program, &offer)?;
+    let mut worker = super::work::Worker::open(&dir, program, &offer)?;
     worker.check()?;
     if save {
         offer.save(&dir)?;

@@ -87,6 +87,7 @@ pub struct Containers {
     /// - `stopped`: why the worker ended the job
     pub folder: PathBuf,
     pub image: String,
+    pub oci_runtime: Option<&'static str>,
     pub enforced: bool,
     pub volume: Option<Volume>,
     /// This program, for the helper.
@@ -181,6 +182,9 @@ impl Containers {
             format!("--env=PODLY_CPUS={}", r.cpus),
             format!("--env=PODLY_RAM_GB={}", r.ram_gb),
         ];
+        if let Some(runtime) = self.oci_runtime {
+            options.push(format!("--runtime={runtime}"));
+        }
         if spec.incremental.is_some() {
             options.push(format!("--env=PODLY_INCREMENTAL={}", if reused { "reused" } else { "fresh" }));
         }
@@ -268,12 +272,14 @@ impl Containers {
     /// Run a tiny job, to see whether Podman does on this machine what this
     /// file expects. A new version of Podman or the kernel could change that.
     pub fn check(&self, devices: impl Iterator<Item = u32>) -> Result<()> {
-        self.probe(None).context("worker isolation check failed")?;
+        self.probe(None).with_context(|| {
+            format!("worker isolation check failed with runtime {}", self.oci_runtime.unwrap_or("default"))
+        })?;
         for id in devices {
             self.probe(Some(id)).with_context(|| {
                 format!(
                     "GPU {id} failed the read-only container check. Check NVIDIA CDI and the OCI runtime. \
-                 If nvidia-cdi-hook fails, use crun 1.26 or later with the read-only hook fix. \
+                 If nvidia-cdi-hook fails, try --runtime runc or use crun 1.26 or later. \
                  Use --gpus none to start without GPUs"
                 )
             })?;
@@ -564,6 +570,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let containers = Containers {
             enforced: false,
+            oci_runtime: None,
             volume: None,
             folder: dir.path().into(),
             image: String::new(),
