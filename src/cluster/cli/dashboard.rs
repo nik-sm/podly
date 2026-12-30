@@ -83,6 +83,9 @@ fn job_view(client: &mut Client, id: &str, view: &View) -> Result<Vec<String>> {
         0 => {
             let job = client.status_line(id, None)?;
             rows.push(summary(&job));
+            if job.invalidated {
+                rows.push(job.warning().into());
+            }
             rows.extend(job.detail_rows()?);
             if let Some(result) = job.results {
                 rows.push(format!("Results   {} {}", result.state, result.text()));

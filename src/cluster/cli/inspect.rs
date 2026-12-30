@@ -316,19 +316,21 @@ impl Client {
                 out.write_all(last_lines(&buffered, n))?;
             }
             out.flush()?;
-            if follow {
-                if let Some(result) = &line.results
-                    && result.state == "deleted"
-                    && result.problem == crate::cluster::server::INCOMPLETE_LOGS
-                {
-                    bail!("job {id}: {}", result.problem);
-                }
-                ensure!(
-                    line.state != "lost" && state != Some("lost"),
-                    "the log of job {id} may be incomplete. The remaining output is not on this server"
-                );
+            let incomplete = if line.state == "lost" || state == Some("lost") {
+                Some("log delivery is incomplete or unconfirmed. The results are not on this server")
+            } else if line
+                .results
+                .as_ref()
+                .is_some_and(|r| r.state == "deleted" && r.problem == crate::cluster::server::INCOMPLETE_LOGS)
+            {
+                Some(crate::cluster::server::INCOMPLETE_LOGS)
+            } else {
+                None
+            };
+            if let Some(problem) = incomplete {
+                eprintln!("podly: job {id}: {problem}");
+                return Ok(i32::from(follow || (from == 0 && state == Some("lost"))));
             }
-            ensure!(from > 0 || state != Some("lost"), "the output of job {id} is not on this server");
             if follow && line.state == "blocked" {
                 eprintln!("podly: job {id} {}", line.reason);
                 return Ok(5);

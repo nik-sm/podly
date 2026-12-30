@@ -2558,6 +2558,36 @@ sleep .1"#,
         &["cluster", "submit", "--worktree", repo.to_str().unwrap(), "--cmd", "test ! -f worktree/generated"],
     );
     lab.run("s1", &["cluster", "wait", &clean]);
+
+    // Removing a stopped worker keeps already delivered files for inspection.
+    // A rejoin with the same token must start the next build from scratch.
+    lab.kill("oak");
+    lab.remove_offline("s1", "oak");
+    assert!(lab.collect("s1", "safe", "saved").status.success());
+    assert_eq!(fs::read(lab.path("saved/result")).unwrap(), b"fresh empty ok\n");
+    let old = lab.id("safe");
+    let blocked = lab.ask(
+        "s1",
+        &[
+            "cluster",
+            "submit",
+            "--force",
+            "--after",
+            &format!("{old}/result"),
+            "--cmd",
+            "true",
+            "--wait",
+            "--timeout",
+            "3s",
+        ],
+    );
+    assert_eq!(blocked.status.code(), Some(5), "{blocked:?}");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    submit(&lab, "fresh", "game");
+    assert_eq!(result(&lab, "fresh"), "fresh empty ok\n");
+    submit(&lab, "again", "game");
+    assert_eq!(result(&lab, "again"), "reused ok ok\n");
 }
 
 #[test]
@@ -3855,6 +3885,9 @@ fn interrupted_delivery(lab: &mut Lab, consumers: bool) -> (String, Vec<String>,
     let prefix = lab.ask("s1", &["cluster", "logs", &id]).stdout;
     assert!(prefix.starts_with(b"start\0") && prefix.len() < 6291467);
     lab.remove_offline("s1", "oak");
+    let snapshot = lab.ask("s1", &["cluster", "logs", &id]);
+    assert!(snapshot.status.success() && String::from_utf8_lossy(&snapshot.stderr).contains("incomplete"));
+    assert_eq!(snapshot.stdout, prefix);
     for stderr in [false, true] {
         let mut cmd = lab.command("s1", &["cluster", "logs", "--follow", &id]);
         if stderr {
