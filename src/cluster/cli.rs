@@ -645,8 +645,15 @@ fn start_server(
     let pin = super::images::local(image)?;
     let here = listener.local_addr()?;
     // The user of this machine can do everything.
-    let local =
-        Membership { token: secret()?, server: key.id.clone(), addresses: format!("127.0.0.1:{}", here.port()) };
+    let mut admin = here;
+    if here.ip().is_unspecified() {
+        admin.set_ip(if here.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let local = Membership { token: secret()?, server: key.id.clone(), addresses: admin.to_string() };
     server.set_admin(&local.id())?;
     save(client, &local)?;
     let addresses = if here.ip().is_unspecified() {
@@ -717,25 +724,28 @@ fn join(worker: &Path, client: &Path, name: &str, shared: Option<&Path>) -> Resu
         Some(path) => Some(Volume::open(path)?),
         None => Volume::load(&file)?,
     };
-    match ask(
+    let registered = match ask(
         &mut member,
         &Request::Join { secret, name: name.into(), volume: volume.as_ref().map(|v| v.id.clone()) },
         &[],
     )?
     .0
     {
-        Reply::Done => {}
+        Reply::Joined(registered) => registered,
         Reply::Refused(why) => bail!("{why}"),
         _ => bail!("unexpected answer"),
-    }
+    };
     Volume::save(&file, &volume)?;
     journal.joined(&member)?;
     Volume::save(&worker.join("current-volume.json"), &volume)?;
     // On the server's own machine, the user can do more than this member.
-    if !Client::open(client).is_ok_and(|known| known.0.server == server) {
+    if !Client::open(client).is_ok_and(|known| known.0.server == server && known.0.token != member.token) {
         save(client, &member)?;
     }
-    println!("{name} joined");
+    if registered != name {
+        eprintln!("This worker already belongs to the cluster as {registered}. Rejoining keeps the registered name.");
+    }
+    println!("{registered} joined");
     Ok(())
 }
 

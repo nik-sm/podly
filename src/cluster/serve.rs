@@ -197,6 +197,7 @@ pub enum Reply {
         shared: bool,
     },
     Done,
+    Joined(String),
     Refused(String),
     /// The secret of an invitation, and where the server is.
     Invitation {
@@ -405,7 +406,7 @@ impl Service {
         let (request, bytes) = caller.request(member.is_some())?;
         let (reply, bytes) = match member {
             Some(member) => self.clone().answer(&member, request, &bytes),
-            None => self.join(&caller.token, request).map(|()| (Reply::Done, Vec::new())),
+            None => self.join(&caller.token, request).map(|name| (Reply::Joined(name), Vec::new())),
         }
         .unwrap_or_else(|error| (Reply::Refused(format!("{error:#}")), Vec::new()));
         caller.answer(&reply, &bytes)
@@ -420,7 +421,7 @@ impl Service {
         })
     }
 
-    fn join(&self, token: &str, request: Request) -> Result<()> {
+    fn join(&self, token: &str, request: Request) -> Result<String> {
         let Request::Join { secret, name, volume } = request else {
             bail!("this server does not know you. Ask for an invitation and join it")
         };
@@ -428,7 +429,7 @@ impl Service {
         self.check_volume(volume.as_deref())?;
         let member = self.server.lock().admit(&secret, &digest(token.as_bytes()), &name)?;
         println!("{} joined", member.name);
-        Ok(())
+        Ok(member.name)
     }
 
     fn shared_output_gb(&self, server: &Server) -> Result<Option<u32>> {
@@ -553,7 +554,7 @@ impl Service {
             // The first answer got lost.
             Request::Join { volume, .. } => {
                 self.check_volume(volume.as_deref())?;
-                Reply::Done
+                Reply::Joined(member.name.clone())
             }
             Request::Sources { job } => {
                 let server = self.server.lock();

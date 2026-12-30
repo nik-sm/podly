@@ -1981,3 +1981,29 @@ fn overview_fetches_every_row_when_long_commands_need_multiple_pages() {
     let overview = lab.run("s1", &["cluster", "status", "--json"]);
     assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&overview).unwrap().len(), 20);
 }
+
+#[test]
+fn admin_and_rejoining_workers_use_the_new_listener_address() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    for address in ["127.0.0.2:0", "[::1]:0"] {
+        if std::net::TcpListener::bind(address).is_err() {
+            continue;
+        }
+        lab.kill("s1");
+        let client = lab.path("s1/cluster/client/server.json");
+        fs::remove_file(&client).unwrap();
+        lab.start("s1", &["cluster", "init", "--listen", address], "");
+        wait("admin configuration", || client.exists().then_some(()));
+        assert!(!lab.ask("s1", &["cluster", "remove", "local"]).status.success());
+        let invite = lab.run("s1", &["cluster", "invite"]);
+        let mut command = lab.command("oak", &["cluster", "join", "--no-start", "--name", "pine"]);
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "{invite}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success() && String::from_utf8(output.stdout).unwrap().contains("oak"));
+        lab.run("oak", &["cluster", "workers"]);
+    }
+}
