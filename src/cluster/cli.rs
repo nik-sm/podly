@@ -77,7 +77,8 @@ pub enum ClusterCommand {
     #[command(after_help = "On this server in a second terminal:
   podly cluster invite | podly cluster join --name oak")]
     Init {
-        /// Install the server as a systemd user service and enable linger for this account
+        /// Install the server as a systemd user service and enable linger for this account.
+        /// Stop a foreground server with Ctrl-C first.
         #[arg(long)]
         install_services: bool,
         /// Local image to pin for jobs without --image
@@ -575,21 +576,34 @@ fn run_cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
             let server = folder(state, "server")?;
             if install_services {
                 super::store::local(&server)?;
+                // A former server can have a worker credential for an unreachable cluster.
+                let worker = Client::open(&state.join("cluster/worker")).ok();
+                let ready = || {
+                    Client::open(&client).is_ok_and(|mut c| {
+                        worker.as_ref().is_none_or(|w| w.0.token != c.0.token)
+                            && doctor::local_server(&mut c, &server).is_ok()
+                    })
+                };
+                ensure!(
+                    !ready() || services::server_active(state)?,
+                    "a local server is already running. Press Ctrl-C in the foreground server terminal, then repeat podly cluster init --install-services"
+                );
                 super::images::local(&image)?;
                 Volume::server(&server, shared_data.as_deref())?;
-                services::install(
+                let message = services::install(
                     state,
                     services::SERVER,
                     &["cluster", "init", "--listen", &listen, "--image", &image],
                 )?;
                 let began = Instant::now();
-                while !Client::open(&client).is_ok_and(|mut c| doctor::local_server(&mut c, &server).is_ok()) {
+                while !ready() {
                     ensure!(
                         began.elapsed() < Duration::from_secs(15),
                         "server did not start. Check journalctl --user -u podly-server"
                     );
                     thread::sleep(Duration::from_millis(100));
                 }
+                println!("{message}");
             } else {
                 start_server(&server, &client, &listen, env, shared_data.as_deref(), &image)?
             }
@@ -619,7 +633,7 @@ fn run_cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
                     let lock = super::work::running(&dir, true)?;
                     ensure!(super::work::activate(&dir)?, "worker start canceled by stop");
                     drop(lock);
-                    services::install(state, services::WORKER, &["worker", "service"])?;
+                    println!("{}", services::install(state, services::WORKER, &["worker", "service"])?);
                 }
             }
         }

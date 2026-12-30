@@ -873,6 +873,35 @@ fn cluster_doctor_requires_the_local_server_even_after_a_worker_joins() {
 }
 
 #[test]
+fn a_foreground_server_cannot_confirm_a_service_installation() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("oak", "");
+    let admin = lab.path("oak/cluster/client/server.json");
+    let original = fs::read(&admin).unwrap();
+    let shared = lab.path("shared");
+    fs::create_dir(&shared).unwrap();
+    // The manager accepts start even if the new server exits immediately.
+    program::write_program(&lab.path("bin/systemctl"), "#!/bin/sh\ntouch \"$PODLY_STATE_DIR/called\"\n");
+    program::write_program(&lab.path("bin/loginctl"), "#!/bin/sh\necho yes\n");
+    let out = lab
+        .command("oak", &["cluster", "init", "--install-services", "--listen", "127.0.0.1:0", "--shared-data"])
+        .arg(&shared)
+        .env("XDG_CONFIG_HOME", lab.path("xdg"))
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && error.contains("foreground") && error.contains("Ctrl-C"), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(!lab.path("oak/called").exists());
+    assert!(!lab.path("xdg/systemd/user/podly-server.service").exists());
+    assert!(!lab.path("oak/cluster/server/volume.json").exists());
+    assert_eq!(fs::read_dir(shared).unwrap().count(), 0);
+    assert_eq!(fs::read(admin).unwrap(), original);
+    lab.run("oak", &["cluster", "status"]);
+}
+
+#[test]
 #[ignore = "waits for the server startup timeout"]
 fn a_remote_worker_registration_cannot_confirm_a_local_server_installation() {
     let mut lab = Lab::new();
@@ -890,6 +919,7 @@ fn a_remote_worker_registration_cannot_confirm_a_local_server_installation() {
         .output()
         .unwrap();
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("server did not start"), "{out:?}");
+    assert!(out.stdout.is_empty());
     assert!(lab.path("xdg/systemd/user/podly-server.service").is_file());
     lab.run("oak", &["cluster", "workers"]);
 }

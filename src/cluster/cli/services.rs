@@ -106,7 +106,11 @@ fn enable_linger(state: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn install(state: &Path, unit: &str, args: &[&str]) -> Result<()> {
+pub(super) fn server_active(state: &Path) -> Result<bool> {
+    Ok(installed(state, SERVER)? && ctl(&["is-active", SERVER]).is_ok())
+}
+
+pub(super) fn install(state: &Path, unit: &str, args: &[&str]) -> Result<String> {
     let path = unit_path(unit)?;
     let text = contents(state, unit, args)?;
     let exists = installed(state, unit)?;
@@ -156,8 +160,7 @@ pub(super) fn install(state: &Path, unit: &str, args: &[&str]) -> Result<()> {
             "Warning: {e:#}. Boot and logout operation may be unavailable. Ask an administrator to run loginctl enable-linger for your account, for example sudo loginctl enable-linger \"$USER\"."
         );
     }
-    println!("Installed {unit}. Read logs with journalctl --user -u {unit}");
-    Ok(())
+    Ok(format!("Installed {unit}. Read logs with journalctl --user -u {unit}"))
 }
 
 pub(super) fn start() -> Result<()> {

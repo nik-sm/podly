@@ -101,7 +101,7 @@ The worker tests each selected GPU in a read-only container at startup. If `nvid
 
 ## Install or remove services
 
-For automatic startup, install the server and print an invitation on the server machine.
+For automatic startup, install the server and print an invitation on the server machine. If the server runs in the foreground, press Ctrl-C in the server terminal first. Keep the same `PODLY_STATE_DIR` and repeat any `--listen` and `--image` options.
 
 ```sh
 podly cluster init --install-services

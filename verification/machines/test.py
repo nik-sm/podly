@@ -291,16 +291,30 @@ def services(podly):
         for host in (oak, elm):
             host.set_up()
             host.do("mkdir -p .config/systemd/user && echo untouched >.config/systemd/user/other.service")
-        oak.machine.do("loginctl disable-linger dev")
         try:
             oak.do(f"podman tag {IMAGE} localhost/podly-base")
-            message = oak.do("podly cluster init --install-services")
+            install = "podly cluster init --install-services"
+            pid = oak.do("setsid podly cluster init >server.log 2>&1 </dev/null & echo $!")
+            wait("foreground server", lambda: oak.machine.ask("podly cluster status", user="dev")[0] == 0)
+            code, text = oak.machine.ask(install, user="dev")
+            assert code and "Ctrl-C" in text, text
+            oak.do("test ! -e .config/systemd/user/podly-server.service && podly cluster status")
+            oak.do(f"kill -TERM {pid}")
+            wait("foreground server stops", lambda: oak.machine.ask("podly cluster status", user="dev")[0] != 0)
+
+            oak.machine.do("loginctl disable-linger dev")
+            message = oak.do(install)
             print(message, flush=True)
             changed = oak.machine.do("loginctl show-user dev --property=Linger --value") == "yes"
             assert "Enabling linger" in message
             if not changed:
                 assert "sudo loginctl enable-linger" in message
                 oak.machine.do("loginctl enable-linger dev")
+            server_pid = "systemctl --user show podly-server --property=MainPID --value"
+            pid = oak.do(server_pid)
+            assert int(pid) > 0
+            oak.do(install)
+            assert oak.do(server_pid) == pid
             invite = oak.do("podly cluster invite")
             code, text = elm.machine.ask("podly cluster join --install-services --runtime runc", user="dev")
             assert code and "--save" in text, text
