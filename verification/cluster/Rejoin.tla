@@ -10,11 +10,17 @@ Init ==
 \* A successor may have only a pre-assignment copy from another worker.
 \* The real assignment to Oak remains valid even if the successor cannot see it.
 LoseContact ==
-    /\ oak = "online" /\ oak' \in {"offline","unknown"}
+    /\ oak \in {"online","startup"} /\ oak' \in {"offline","unknown"}
     /\ UNCHANGED <<a,b,canceled,received,startedLate>>
-\* A missing report permits removal. Oak may still be running A.
+\* Each accepted report starts a new interval. LoseContact waits out
+\* that interval (or moves to a successor without Oak's registration).
+Report ==
+    /\ oak \in {"startup","offline"} /\ oak' = "online"
+    /\ UNCHANGED <<a,b,canceled,received,startedLate>>
+\* Oak may still be running A even after the interval expires.
 Remove ==
     /\ oak = "offline" \/ (Fault = "online" /\ oak = "online")
+                       \/ (Fault = "restart" /\ oak = "startup")
     /\ oak' = "removed"
     /\ UNCHANGED <<a,b,canceled,received,startedLate>>
 Replace ==
@@ -48,11 +54,13 @@ StopA ==
     /\ UNCHANGED <<oak,b,canceled,received,startedLate>>
 Restart ==
     /\ canceled' = IF Fault = "forget" THEN FALSE ELSE canceled
-    /\ UNCHANGED <<oak,a,b,received,startedLate>>
-Next == Remove \/ LoseContact \/ Replace \/ StartB \/ Rejoin \/ Sync \/ StartA \/ FinishA \/ StopA \/ Restart
+    \* A restart loses report times but preserves existing registrations.
+    /\ oak' = IF oak \in {"online","offline"} THEN "startup" ELSE oak
+    /\ UNCHANGED <<a,b,received,startedLate>>
+Next == Report \/ Remove \/ LoseContact \/ Replace \/ StartB \/ Rejoin \/ Sync \/ StartA \/ FinishA \/ StopA \/ Restart
 Spec == Init /\ [][Next]_vars
 Fair == Spec /\ WF_vars(Sync) /\ WF_vars(StopA)
-OnlyOffline == [][oak = "online" => oak' # "removed"]_vars
+OnlyOffline == [][(oak \in {"online","startup"}) => oak' # "removed"]_vars
 Safe == ~startedLate /\ (b # "absent" => canceled)
 Settles == (oak = "joined") ~> (a \in {"refused","finished","stopped"})
 =============================================================================
