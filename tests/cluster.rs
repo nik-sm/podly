@@ -1339,6 +1339,17 @@ fn build_once_pass_selected_results_to_multiple_workers_and_block_on_failure() {
     assert!(preview.contains(&format!("Blocked by job {fail}")) && preview.contains("3 GB scratch"), "{preview}");
     let json: serde_json::Value = serde_json::from_str(&lab.run("s1", &[&args[..], &["--json"]].concat())).unwrap();
     assert_eq!(json["pending"]["Blocked"], fail);
+    let folder = lab.path("blocked-results");
+    let blocked = lab.ask(
+        "s1",
+        &["cluster", "submit", "--after", &fail, "--cmd", "true", "--collect", folder.to_str().unwrap(), "--json"],
+    );
+    assert_eq!(blocked.status.code(), Some(5), "{blocked:?}");
+    let json: serde_json::Value = serde_json::from_slice(&blocked.stdout).unwrap();
+    assert_eq!(json["state"], "blocked");
+    assert!(json["reason"].as_str().unwrap().contains(&fail));
+    lab.run("s1", &["cluster", "status", json["id"].as_str().unwrap()]);
+    assert!(!folder.exists());
 }
 
 #[test]

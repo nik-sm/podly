@@ -22,19 +22,19 @@ impl Client {
         json: bool,
     ) -> Result<i32> {
         let deadline = timeout.map(|s| Instant::now() + Duration::from_secs(s.into()));
-        match self.collect_until(id, folder, only, deadline, json) {
-            Err(_) if deadline.is_some_and(|end| Instant::now() >= end) => {
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&Response { id: id.into(), error: Some("collection timed out".into()) })?
-                    );
-                }
-                eprintln!("Collection timed out. The job is unchanged.");
-                Ok(124)
-            }
-            result => result,
+        let error = match self.collect_until(id, folder, only, deadline, json) {
+            Ok(code) => return Ok(code),
+            Err(error) => error,
+        };
+        let timed_out = deadline.is_some_and(|end| Instant::now() >= end);
+        let message =
+            if timed_out { "Collection timed out. The job is unchanged.".to_owned() } else { format!("{error:#}") };
+        if json {
+            print_lines(&[Line::error(id, message)], true, true)?;
+        } else {
+            eprintln!("podly: {message}");
         }
+        Ok(if timed_out { 124 } else { 1 })
     }
 
     fn collect_until(
@@ -46,30 +46,25 @@ impl Client {
         json: bool,
     ) -> Result<i32> {
         let mut told = String::new();
-        let (outcome, results, line) = loop {
-            let Reply::List { jobs, results, workers, names, pending, mut history, .. } =
-                self.read_until(Request::Look { job: id.into() }, deadline)?.0
-            else {
-                bail!("unexpected answer")
-            };
-            let (job, results) = (jobs.into_iter().next().context("unexpected answer")?, results.into_iter().next());
-            if let Some(crate::cluster::after::Pending::Blocked(by)) = pending.get(id) {
-                bail!("job {id} is blocked by {by}");
-            }
-            let outcome = job.end.as_ref().map(|end| end.outcome);
-            if let Some(end) = &job.end
-                && end.outcome == Outcome::NotStarted
+        let (results, line) = loop {
+            let (mut line, results) = self.lookup_until(id, deadline)?;
+            line.details = None;
+            if matches!(line.state, "blocked" | "lost" | "not started")
+                || (line.state == "failed" && line.results.is_none())
             {
-                bail!("job {id} never started. {}", end.reason);
+                let code = if line.state == "blocked" { 5 } else { 1 };
+                if json {
+                    print_lines(&[line], true, true)?;
+                } else {
+                    eprintln!("podly: job {id} {}. {}", line.state, line.reason);
+                }
+                return Ok(code);
             }
-            if let (Some(outcome), Some(results)) = (outcome, &results) {
-                let mut line = self.describe(job, Some(results.clone()), &workers, &names);
-                line.history(&mut history);
-                line.details = None;
-                break (outcome, results.clone(), line);
+            if line.results.is_some()
+                && let Some(results) = results
+            {
+                break (results, line);
             }
-            let line = self.describe(job, results, &workers, &names);
-            ensure!(line.state != "lost", "job {id} is lost, {}", line.reason);
             let state = line.results.as_ref().map(|results| results.state);
             ensure!(state != Some("lost"), "the results of job {id} are not on this server");
             // Only what is new, and no more than one line for each state.
@@ -90,16 +85,17 @@ impl Client {
         );
         let list = results.list.with_context(|| format!("the files of job {id} are deleted"))?;
         self.fetch(&list, folder, only, deadline)?;
+        let failed = line.state != "succeeded";
         if json {
             print_lines(&[line], true, true)?;
         }
         if !results.problem.is_empty() {
             notice(format_args!("job {id}: {}", results.problem));
         }
-        if outcome != Outcome::Succeeded {
+        if failed {
             notice(format_args!("job {id} did not succeed"));
         }
-        Ok(i32::from(outcome != Outcome::Succeeded))
+        Ok(i32::from(failed))
     }
 
     /// Get files from the server into a new folder, which appears when it is complete.
