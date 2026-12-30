@@ -738,7 +738,11 @@ fn names_cannot_transfer_an_old_workers_jobs() -> Result<()> {
     s.was(&pine, "former")?;
     assert!(s.had(&pine, ID)?);
     assert!(!s.lost(&old)?);
-    s.add("admin", "local", Role::Admin)?;
+    s.set_admin("old-admin")?;
+    s.set_admin("admin")?;
+    assert!(s.member("old-admin")?.is_none());
+    assert_eq!(s.member("admin")?.unwrap().role, Role::Admin);
+    assert!(s.member("current")?.is_some());
     assert!(s.remove("local").is_err());
     assert!(s.member("admin")?.is_some());
     Ok(())
@@ -760,6 +764,7 @@ fn recovered_workspaces_are_occupied_until_the_original_build_ends() -> Result<(
     s.store.put(&old)?;
     let ids = vec![oak.id, "former".into()];
     s.held(&ids, &[ID.into()])?;
+    assert!(s.previous_build("another-workspace")?.is_none());
     s.submit(SERVERS[1], "new", &spec)?;
     let next = s.latest("new")?;
     assert!(!s.assign_build(&next, "current", vec![], &key)?);
