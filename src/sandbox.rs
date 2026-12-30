@@ -213,7 +213,11 @@ impl PodmanOptArgs {
 
 #[derive(Debug, Args, Default, PartialEq)]
 pub struct SandboxLaunchArgs {
-    /// Allow this sandbox to submit and manage this project's jobs on the local server
+    /// Build images and manage this project's jobs on the local server
+    ///
+    /// Podly mounts a project socket and enables rootless Podman inside the
+    /// sandbox with SETUID, SETGID and SYS_CHROOT. Image builds use the sandbox
+    /// network allowlist. Submitted jobs run offline in separate containers.
     #[cfg(target_os = "linux")]
     #[arg(long, help_heading = "Sandbox Options")]
     pub cluster: bool,

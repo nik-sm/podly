@@ -1,17 +1,25 @@
-Examples:
-  podly cluster serve                    Run the server. Leave this open
-  podly cluster invite                   Print an invitation for the other machines
-  podly cluster join                     Paste it, on each other machine
-  podly cluster submit --cmd 'echo hi'   Queue a command, and print the ID of the job
-  podly cluster workers                  Show capacity and limits on each worker
-  podly cluster wait ID --timeout 30s    Wait up to 30 seconds without canceling the job
-  podly cluster status                   Show active and recent jobs
-  podly cluster logs ID                  Print the output of a job
-  podly cluster collect ID               Wait for a job, and get the files from its output/
-  podly cluster cleanup ID               Delete the files of a finished job on the server
+Start a cluster
+  podly build                               Build the default image on the server
+  podly cluster init                        Run the server in the foreground
+  podly cluster invite                      Print a private ten-minute invitation
+  podly cluster join                        Paste the invitation on each worker
+  podly cluster invite | podly cluster join --name oak
 
-  podly cluster submit --worktree . --collect results --cmd 'cd worktree && make && cp app ../output/'
+The last command starts a worker on the server in a second terminal.
+Workers connect to one server port over TLS (default 7312).
+Use --install-services with init or join for startup at boot.
 
-Only the machine of the server can submit and cancel jobs. Every machine that
-has joined can look at them, and run some with `podly worker run`.
-Only the server needs a port that the other machines can reach.
+Run jobs
+  podly cluster workers                     Show capacity and enforcement
+  podly cluster submit --cmd 'echo hi'      Queue a job and print the job ID
+  podly cluster wait ID --timeout 30s       Wait without canceling the job
+  podly cluster status                      Show active and recent jobs
+  podly cluster logs ID                     Print stdout
+  podly cluster collect ID                  Copy results to a new directory
+  podly cluster cleanup ID --dry-run        Preview removal of inputs and results
+  podly cluster dashboard                   Open the read-only dashboard
+
+Submit on the server or inside podly run --cluster. Agent access covers one
+project. Joined hosts can inspect all jobs. Each job runs offline and reserves
+1 CPU and 4 GB RAM by default. See podly cluster submit --help for examples.
+Plan periodic cleanup. The server keeps files until explicit cleanup.

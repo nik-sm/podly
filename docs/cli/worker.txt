@@ -1,9 +1,13 @@
-Join a cluster first with podly cluster join.
+Run podly cluster join once on this worker. Paste the invitation from the
+server. The worker starts in the foreground unless you use --no-start or
+--install-services. Use --save to keep worker settings.
 
-  podly worker start                 Run the worker in the foreground
-  podly worker run --cpus 4 --save   Offer four CPUs and save the settings
-  podly worker stop --drain --wait   Finish assigned jobs, return results and exit
+  podly worker start                 Start the service or a foreground worker
+  podly worker run --cpus 2 --save   Offer two CPUs and save the settings
+  podly worker doctor --json         Check saved settings and connectivity
+  podly worker stop --drain --wait   Finish assigned jobs and stop
   podly worker stop                  Cancel assigned jobs and stop
 
-Each job runs without network access in a private container. A terminal
-interrupt leaves running jobs alone. The next worker run finds those jobs.
+A terminal interrupt leaves running jobs alone. The next worker start resumes
+supervision. On hosts without CPU and RAM enforcement, --accounting-only
+permits jobs to exceed their reservations. Add --save to remember permission.

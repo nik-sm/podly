@@ -8,11 +8,12 @@ Sandbox:
   podly build, images      Rebuild images, or copy them to an offline host
 
 Jobs (Linux):
-  podly cluster serve      Run the server of a cluster
-  podly cluster join       Join it from another machine
-  podly worker run         Let this machine run jobs
+  podly cluster init       Start the server in the foreground
+  podly cluster join       Register and start a worker
+  podly worker start       Restart a registered worker
+  podly run --cluster      Give an agent access to project jobs
   podly cluster submit     Queue a command
-  podly cluster status     Show jobs and how they ended
+  podly cluster dashboard  Inspect workers and jobs
 
 More information:
   podly COMMAND --help     Options and examples of one command

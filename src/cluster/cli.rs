@@ -42,9 +42,9 @@ pub enum ClusterCommand {
     /// leaves the previous name unchanged. Only the build can use the sandbox
     /// network allowlist. Jobs run offline.
     #[command(after_help = "Examples inside the sandbox:
-  image_id=$(podly cluster build --image game .podly)
-  podly cluster submit --image \"$image_id\" ./run.sh
-  podly cluster build --target tools --output type=local,dest=./tools .")]
+  image_id=$(podly cluster build --image game game-image)
+  podly cluster submit --image \"$image_id\" --image-entrypoint --wait
+  podly cluster build --target files --output type=local,dest=./export game-image")]
     Build {
         /// Project-local name for the new image
         #[arg(long, required_unless_present = "output")]
@@ -65,10 +65,12 @@ pub enum ClusterCommand {
         #[arg(value_name = "DIR")]
         context: PathBuf,
     },
-    /// Run the server of a cluster here, until you stop it
+    /// Start the server in the foreground or install a user service
     ///
-    /// In another terminal run podly cluster invite. Paste the invitation at
-    /// the prompt on each worker, or pipe it to a local worker.
+    /// Run podly build once for the default image. Workers connect to this
+    /// server over TLS on TCP port 7312 by default. Workers need no incoming
+    /// Podly ports. Use --listen 127.0.0.1:7312 for local use or SSH forwarding.
+    /// Run podly cluster invite in another terminal to add workers.
     #[command(
         visible_alias = "serve",
         after_help = "On this server in a second terminal:
@@ -93,7 +95,7 @@ pub enum ClusterCommand {
     Config(ConfigCommand),
     /// Print an invitation for all machines that join in the next ten minutes
     Invite,
-    /// Register this machine and start a foreground worker
+    /// Register this machine and start a worker in the foreground by default
     ///
     /// Paste the line from podly cluster invite at the prompt. The invitation
     /// works for ten minutes on any number of machines. Podly saves a separate
@@ -118,6 +120,9 @@ pub enum ClusterCommand {
         shared_data: Option<PathBuf>,
     },
     /// Stop and remove both local Podly services. Keep job records and worker settings.
+    ///
+    /// Run podly worker stop --drain --wait first to let assigned jobs finish.
+    /// Podly leaves linger enabled unless the operator requests --disable-linger.
     UninstallServices {
         /// Undo linger if Podly enabled it. This affects every user service on this account.
         #[arg(long)]
@@ -130,16 +135,21 @@ pub enum ClusterCommand {
     },
     /// Queue a command or script and print the job ID
     ///
-    /// The command runs in a folder of its own, with your files in `input/` and
-    /// `worktree/`. What it writes to `output/` comes back to the server.
-    /// Each job reserves 1 CPU and 4 GB RAM by default. Use --cpus and
-    /// --ram-gb for parallel builds and larger computations.
+    /// Each job runs offline in a private container. The worker puts submitted
+    /// files in input/ and worktree/ under /job. The worker sends output/ after
+    /// the job ends, including after failure. Plan periodic cleanup.
+    ///
+    /// A job reserves 1 CPU, 4 GB RAM, 1 GB scratch space and no GPU by default.
+    /// Use --cpus and --ram-gb for parallel builds. A busy worker can accept a
+    /// queued job. With no matching online worker, submission requires --force.
     #[command(group(clap::ArgGroup::new("source").required(true).args(["script","cmd","entrypoint","image_entrypoint"])))]
     #[command(after_help = "Examples:
   podly cluster submit --cmd 'echo hello'
-  podly cluster submit --input data.csv ./run.py
+  podly cluster submit ./run.py
+  podly cluster submit --input ./run.py --cmd './input/run.py'
+  podly cluster submit --after ID/app:runner --cmd './input/runner'
   podly cluster submit --entrypoint /usr/bin/printf -- '%s' hello
-  podly cluster submit --image-entrypoint -- --version
+  podly cluster submit --image game --image-entrypoint --wait
   printf 'echo hello\\n' | podly cluster submit -
 
 Podly sends ./run.py as input/run.py and runs ./input/run.py in the job container.
@@ -148,6 +158,10 @@ For --cmd or -, the image needs Bash. Podly uses set -euo pipefail. A failed
 pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     Submit(Box<Submission>),
     /// Replace a queued, unsuccessful or lost job. Downstream jobs follow the replacement.
+    ///
+    /// Podly prints a new ID and keeps unchanged settings, images and inputs.
+    /// A queued job keeps its place. Supply missing inputs again after disk loss.
+    /// Check a lost worker before resubmitting. The original job might still run.
     Resubmit {
         /// Job to replace
         #[arg(value_name = "ID")]
@@ -171,6 +185,10 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         json: bool,
     },
     /// Wait for all named jobs. A client timeout leaves the jobs alone.
+    ///
+    /// Exit codes are 0 for success, 1 for failure, 2 for canceled, lost or
+    /// unstarted jobs, 3 for lookup errors, 4 for no matching worker for 60
+    /// seconds, 5 for blocked dependencies and 124 for a client timeout.
     Wait {
         /// Job IDs
         #[arg(required = true, value_name = "ID")]
@@ -206,10 +224,10 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         #[arg(long)]
         json: bool,
     },
-    /// Wait for the end of a job, and get what it wrote to `output/`
+    /// Wait for results and copy output/ into a new directory
     ///
-    /// Exit code 1 means that the job did not succeed. You still get the files
-    /// that it left.
+    /// The client never overwrites a directory. The client copies available
+    /// files even after job failure and exits 1 for an unsuccessful job.
     Collect {
         /// ID of the job
         #[arg(value_name = "ID")]
@@ -223,7 +241,9 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     },
     /// Delete the inputs and results of jobs that are over, to free disk space
     ///
-    /// Podly keeps job records. Podly keeps logs unless you specify --logs.
+    /// The server keeps job records. Use --logs to delete logs and
+    /// --clean-shared-output to delete shared output. Preview either operation
+    /// with --dry-run. Unfinished consumers protect required server files.
     Cleanup {
         /// Select jobs that finished at least this long ago, such as 7d or 24h
         #[arg(long,value_name="AGE",value_parser=seconds,conflicts_with="jobs")]
@@ -247,7 +267,9 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         #[arg(required_unless_present = "older_than", value_name = "ID")]
         jobs: Vec<String>,
     },
-    /// Print the output of a job
+    /// Print raw stdout or stderr
+    ///
+    /// Podly retains up to 64 MiB per stream, keeping both ends of long logs.
     Logs {
         /// ID of the job
         #[arg(value_name = "ID")]
@@ -323,7 +345,11 @@ impl ResourceOptions {
 
 #[derive(Debug, clap::Args)]
 pub struct Submission {
-    /// Reuse a private build workspace for this --worktree. Builds are fresh by default.
+    /// Reuse a private workspace for this --worktree. Builds start clean by default.
+    ///
+    /// Builds with the same project, worktree and name run in sequence.
+    /// Podly updates the sources. The build tool manages generated files.
+    /// Podly can wait up to 30 seconds for the previous worker.
     #[arg(long, value_name = "NAME")]
     incremental: Option<String>,
     /// Project image name or immutable sha256:ID (default: the cluster image)
@@ -382,10 +408,10 @@ pub struct Submission {
     /// Shell command or script text
     #[arg(long, value_name = "COMMAND", allow_hyphen_values = true)]
     cmd: Option<String>,
-    /// Send a file or folder. The job finds it in `input/` (repeatable)
+    /// Copy a file or directory into input/, following links (repeatable)
     #[arg(long, value_name = "PATH")]
     input: Vec<PathBuf>,
-    /// Send a git folder as it is on disk, without what git ignores, to `worktree/`
+    /// Copy tracked and unignored files from a Git worktree into worktree/
     #[arg(long, value_name = "DIR")]
     worktree: Option<PathBuf>,
     /// Leave out a file or folder of the worktree (repeatable)
@@ -444,7 +470,10 @@ pub enum WorkerCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Start this worker in the foreground. A terminal interrupt leaves jobs running.
+    /// Start the installed worker service or run the worker in the foreground
+    ///
+    /// A terminal interrupt leaves jobs running. The worker resumes supervision
+    /// on the next start. New service settings require --save.
     #[command(visible_alias = "start")]
     Run {
         #[command(flatten)]
