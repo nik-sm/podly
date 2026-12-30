@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{IsTerminal, Write, stderr, stdin, stdout},
     net::{IpAddr, TcpListener, UdpSocket},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -477,7 +477,15 @@ pub enum WorkerCommand {
 }
 
 fn folder(state: &Path, name: &str) -> Result<PathBuf> {
-    let folder = state.join("cluster").join(name);
+    fs::create_dir_all(state)?;
+    let root = state.join("cluster");
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(&root)?;
+    let metadata = root.symlink_metadata()?;
+    ensure!(metadata.is_dir(), "{} must be a private directory", root.display());
+    if metadata.permissions().mode() & 0o777 != 0o700 {
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    }
+    let folder = root.join(name);
     fs::create_dir_all(&folder)?;
     Ok(folder)
 }
@@ -578,6 +586,7 @@ fn run_cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
 pub fn worker(command: WorkerCommand, state: &Path) -> Result<()> {
     match command {
         WorkerCommand::Doctor { json } => {
+            folder(state, "worker")?;
             ensure!(doctor::run(state, true, json)? == 0, "worker checks failed");
             Ok(())
         }

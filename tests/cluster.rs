@@ -2875,3 +2875,31 @@ fn a_job_helper_spawn_failure_does_not_stop_other_jobs() {
     assert_eq!(status["state"], "failed");
     assert!(status["reason"].as_str().unwrap().contains("cannot start the job helper"));
 }
+
+#[test]
+fn cluster_state_is_private_on_creation_and_restart() {
+    use std::os::unix::fs::PermissionsExt;
+    let lab = Lab::new();
+    for mask in ["022", "077"] {
+        let state = lab.path(mask);
+        let root = state.join("cluster");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..2 {
+            let status = Command::new("sh")
+                .args(["-c", r#"umask "$1"; exec "$2" cluster status"#, "test", mask, env!("CARGO_BIN_EXE_podly")])
+                .env("PODLY_STATE_DIR", &state)
+                .env_remove("PODLY_CLUSTER_DIR")
+                .output()
+                .unwrap();
+            assert!(!status.status.success());
+            assert_eq!(state.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+            assert_eq!(root.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let result = lab.ask("fresh", &["worker", "doctor", "--json"]);
+    assert!(!result.status.success());
+    assert!(lab.path("fresh/cluster/worker").is_dir());
+    let _: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+}
