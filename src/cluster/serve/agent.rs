@@ -23,7 +23,7 @@ impl Service {
 
     pub(super) fn check_agent(&self, project: &str, request: &Request) -> Result<()> {
         let owns = |id: &str| -> Result<()> {
-            ensure!(self.server.lock().owns(project, id)?, "no such job in this project");
+            ensure!(self.server.lock().owns(project, id)?, "no job {id} in this project");
             Ok(())
         };
         match request {

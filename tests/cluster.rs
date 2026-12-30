@@ -1831,6 +1831,22 @@ fn build_once_pass_selected_results_to_multiple_workers_and_block_on_failure() {
     lab.run("s1", &["cluster", "cleanup", &build]);
     assert_eq!(lab.status("s1", "blocked").unwrap().state, "blocked");
     let args = ["cluster", "submit", "--dry-run", "--after", &fail, "--scratch-gb", "3", "--cmd", "true"];
+    for json in [false, true] {
+        let mut command = lab.command("s1", &["cluster", "submit", "--after", &fail, "--cmd", "true"]);
+        if json {
+            command.arg("--json");
+        }
+        let accepted = command.output().unwrap();
+        assert!(accepted.status.success(), "{accepted:?}");
+        assert!(String::from_utf8_lossy(&accepted.stderr).contains(&format!("blocked by {fail}")), "{accepted:?}");
+        let id = if json {
+            let row: serde_json::Value = serde_json::from_slice(&accepted.stdout).unwrap();
+            row["id"].as_str().unwrap().to_owned()
+        } else {
+            String::from_utf8(accepted.stdout).unwrap().trim().to_owned()
+        };
+        assert!(lab.run("s1", &["cluster", "status", &id]).contains("blocked"));
+    }
     let preview = lab.run("s1", &args);
     assert!(preview.contains(&format!("Blocked by job {fail}")) && preview.contains("3 GB scratch"), "{preview}");
     let json: serde_json::Value = serde_json::from_str(&lab.run("s1", &[&args[..], &["--json"]].concat())).unwrap();
@@ -1941,6 +1957,15 @@ fn resubmit_redirects_waiters_and_takes_a_complete_new_job() {
         serde_json::from_str(&lab.run("s1", &["cluster", "status", &test, "--json"])).unwrap();
     assert_eq!(consumer["details"]["after"][0], format!("{first}/app:renamed"));
     assert_eq!(consumer["resolved_after"][0], format!("{fixed}/app:renamed"));
+    let input = format!("{first}/app:renamed");
+    let preview = ["cluster", "submit", "--dry-run", "--after", &first, "--after", &input, "--cmd", "true"];
+    let text = lab.run("s1", &preview);
+    assert!(text.contains(&format!("After {first} (resolved to {fixed})")), "{text}");
+    assert!(text.contains(&format!("resolved to {fixed}/app:renamed")), "{text}");
+    let report: serde_json::Value =
+        serde_json::from_str(&lab.run("s1", &[&preview[..], &["--json"]].concat())).unwrap();
+    assert_eq!(report["after"], serde_json::json!([first, input]));
+    assert_eq!(report["resolved_after"], serde_json::json!([fixed, format!("{fixed}/app:renamed")]));
     let out = lab.ask("s1", &["cluster", "wait", &missing, "--json", "--timeout", "8s"]);
     let row: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let reason = row["reason"].as_str().unwrap();
@@ -2251,6 +2276,8 @@ fn two_real_sandboxes_only_control_their_own_jobs() {
         podly cluster submit --force --id {id}@"$(cat /run/podly-cluster/server)" --input file --collect result --cmd 'cat input/file >output/from-agent'
         test "$(cat result/from-agent)" = private
         podly cluster status {id}
+        if podly cluster submit --after {id} --after unknown-id --cmd true --force 2>why; then exit 1; fi
+        grep -q 'unknown-id' why
     "#
         ),
     );

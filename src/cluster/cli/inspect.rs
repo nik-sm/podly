@@ -1,6 +1,6 @@
 //! Inspect the server's current records. Waiting never modifies the job.
 use super::*;
-use crate::cluster::after::Pending;
+use crate::cluster::after::{After, Pending};
 
 impl crate::cluster::placement::Capacity {
     pub(super) fn display_tags(&self) -> String {
@@ -28,6 +28,15 @@ impl Spec {
         } else {
             Ok(self.script.clone())
         }
+    }
+}
+
+fn dependency(requested: &After, resolved: &After) -> String {
+    let original = String::from(requested.clone());
+    if requested == resolved {
+        format!("After {original}")
+    } else {
+        format!("After {original} (resolved to {})", String::from(resolved.clone()))
     }
 }
 
@@ -85,24 +94,9 @@ impl Line {
         if let Some(next) = &self.replaced_by {
             rows.push(format!("Replaced by {next}"));
         }
-        rows.extend(self.dependencies(spec));
+        rows.extend(spec.after.iter().zip(&self.resolved_after).map(|(a, b)| dependency(a, b)));
         rows.push(format!("Command {}", spec.command_text()?));
         Ok(rows)
-    }
-
-    fn dependencies(&self, spec: &Spec) -> Vec<String> {
-        spec.after
-            .iter()
-            .zip(&self.resolved_after)
-            .map(|(requested, resolved)| {
-                let original = String::from(requested.clone());
-                if requested == resolved {
-                    format!("After {original}")
-                } else {
-                    format!("After {original} (resolved to {})", String::from(resolved.clone()))
-                }
-            })
-            .collect()
     }
 
     pub(super) fn explain(&mut self, pending: Option<Pending>, workers: &[Worker]) {
@@ -429,7 +423,8 @@ pub(super) struct Preview<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) error: Option<String>,
     pub(super) pending: Option<Pending>,
-    pub(super) after: Vec<crate::cluster::after::After>,
+    pub(super) after: Vec<After>,
+    pub(super) resolved_after: Vec<After>,
     resources: &'a crate::cluster::placement::Request,
     files: usize,
     bytes: u64,
@@ -449,6 +444,7 @@ impl<'a> Preview<'a> {
         let mut info = Self {
             pending: None,
             after: Vec::new(),
+            resolved_after: Vec::new(),
             error: None,
             resources,
             files: tree.files().count(),
@@ -515,12 +511,12 @@ impl<'a> Preview<'a> {
                 self.resources.scratch_gb,
                 counted(self.resources.gpus, "GPU")
             );
-            for dependency in &self.after {
-                let source = String::from(dependency.clone());
-                if let Some(name) = dependency.target() {
-                    println!("After {source} → input/{name}");
+            for (requested, resolved) in self.after.iter().zip(&self.resolved_after) {
+                let source = dependency(requested, resolved);
+                if let Some(name) = requested.target() {
+                    println!("{source} → input/{name}");
                 } else {
-                    println!("After {source} succeeds");
+                    println!("{source} succeeds");
                 }
             }
             match &self.pending {

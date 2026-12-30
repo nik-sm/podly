@@ -187,7 +187,11 @@ pub struct Moving {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
     First(Option<String>),
-    Preview(Option<super::after::Pending>),
+    Preview {
+        pending: Option<super::after::Pending>,
+        resolved_after: Vec<super::after::After>,
+    },
+    Submitted(Option<super::after::Pending>),
     Previous(Option<String>),
     Image(super::images::Image),
     ImageId(String),
@@ -723,7 +727,11 @@ impl Service {
                 settings.image = settings.image.or(prior.image);
                 settings.shared_output_gb = prior.shared_output_gb;
                 ensure!(original.spec == serde_json::to_string(&settings)?, "there is another job {job}");
-                return Ok(if preview { Reply::Preview(None) } else { Reply::Done });
+                if preview {
+                    let resolved_after = owner.resolved_after(&original, &settings.after);
+                    return Ok(Reply::Preview { pending: None, resolved_after });
+                }
+                return Ok(Reply::Submitted(None));
             }
         }
         if settings.image.is_none() && !self.default_image.is_empty() {
@@ -789,7 +797,10 @@ impl Service {
             if let Some(old) = &settings.replaces {
                 owner.replaceable(old, &settings)?;
             }
-            return Ok(Reply::Preview(pending));
+            for dep in &mut settings.after {
+                dep.job = owner.latest(&dep.job)?.id;
+            }
+            return Ok(Reply::Preview { pending, resolved_after: settings.after });
         }
         if let Some(old) = &settings.replaces {
             owner.replace(&server, &job, old, &settings)?;
@@ -797,7 +808,7 @@ impl Service {
             owner.submit(&server, &job, &serde_json::to_string(&settings)?)?;
         }
         step("submitted");
-        Ok(Reply::Done)
+        Ok(Reply::Submitted(pending))
     }
 
     fn clean(self: &Arc<Self>, job: String, dry_run: bool, shared: bool, remove_logs: bool) -> Result<Reply> {
@@ -1255,14 +1266,7 @@ impl Service {
             })?;
             info.recovered = job.end.is_none() && job.server != server.id() && !server.lost(job)?;
             let spec = if job.spec.is_empty() { Spec::default() } else { serde_json::from_str(&job.spec)? };
-            for (index, requested) in spec.after.iter().enumerate() {
-                let mut dep = requested.clone();
-                // A replacement server can have an incomplete copy of the history.
-                if let Ok(id) = server.producer(job, index, &dep.job) {
-                    dep.job = id;
-                }
-                info.resolved_after.push(dep);
-            }
+            info.resolved_after = server.resolved_after(job, &spec.after);
             history.insert(job.id.clone(), info);
             if server.waits(job) && !job.spec.is_empty() {
                 let key = spec.workspace()?;
@@ -1283,6 +1287,19 @@ impl Service {
             results.extend(server.results(&job.id)?);
         }
         Ok(Reply::List { jobs, results, seen, workers, pending, history, names: server.names()? })
+    }
+}
+
+impl Server {
+    fn resolved_after(&self, job: &Job, requested: &[super::after::After]) -> Vec<super::after::After> {
+        let mut resolved = requested.to_vec();
+        for (index, dep) in resolved.iter_mut().enumerate() {
+            // A replacement server can have an incomplete copy of the history.
+            if let Ok(id) = self.producer(job, index, &dep.job) {
+                dep.job = id;
+            }
+        }
+        resolved
     }
 }
 

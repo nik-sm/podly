@@ -475,8 +475,8 @@ fn files_stay_as_long_as_a_job_needs_them() {
         ask(&admin, Request::Submit { preview: false, server: id.clone(), job: "a".into(), spec: "?".into() }).is_err()
     );
     let (first, second) = (store(&service, &[("x", "shared"), ("y", "first")]), store(&service, &[("x", "shared")]));
-    assert!(matches!(submit("a", Some(first.clone())), Reply::Done));
-    assert!(matches!(submit("b", Some(second.clone())), Reply::Done));
+    assert!(matches!(submit("a", Some(first.clone())), Reply::Submitted(None)));
+    assert!(matches!(submit("b", Some(second.clone())), Reply::Submitted(None)));
 
     // Results count when everything is here, and only from the worker that had the job.
     let deliver = |who: &Member, list: &Content, problem: &str| {

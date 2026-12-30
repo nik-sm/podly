@@ -157,12 +157,12 @@ impl Client {
             }
             if options.dry_run {
                 info.after = spec.after.clone();
-                info.pending = self.submit(&id, spec, capture, true)?;
+                self.submit(&id, spec, capture, Some(&mut info))?;
                 info.show(options.json)?;
                 return Ok(i32::from(info.error.is_some()));
             }
         }
-        self.submit(&id, spec, capture, false)?;
+        self.submit(&id, spec, capture, None)?;
         drop(command);
         if options.wait || options.collect.is_some() && options.json {
             if options.quiet {
@@ -193,15 +193,18 @@ impl Client {
         id: &str,
         mut spec: Spec,
         mut capture: Capture,
-        preview: bool,
-    ) -> Result<Option<crate::cluster::after::Pending>> {
+        preview: Option<&mut inspect::Preview<'_>>,
+    ) -> Result<()> {
         let list = (!capture.tree.0.is_empty()).then(tempfile::NamedTempFile::new).transpose()?;
         spec.input = list.as_ref().map(|file| capture.save(file.path())).transpose()?;
         let spec = serde_json::to_string(&spec)?;
-        let request = Request::Submit { preview, server: self.0.server.clone(), job: id.into(), spec };
-        if preview {
-            let Reply::Preview(pending) = self.ask(&request)?.0 else { bail!("unexpected answer") };
-            return Ok(pending);
+        let request =
+            Request::Submit { preview: preview.is_some(), server: self.0.server.clone(), job: id.into(), spec };
+        if let Some(info) = preview {
+            let Reply::Preview { pending, resolved_after } = self.ask(&request)?.0 else { bail!("unexpected answer") };
+            info.pending = pending;
+            info.resolved_after = resolved_after;
+            return Ok(());
         }
         let mut upload = Upload::new(capture);
         for attempt in 0..=5 {
@@ -214,7 +217,12 @@ impl Client {
                 }
                 Err(e) => return Err(e),
                 Ok((Reply::Refused(why), _)) => bail!("{why}"),
-                Ok((Reply::Done, _)) => return Ok(None),
+                Ok((Reply::Submitted(pending), _)) => {
+                    if let Some(reason) = pending.and_then(|p| p.blocker()) {
+                        notice(format_args!("job {id} is {reason}"));
+                    }
+                    return Ok(());
+                }
                 Ok((Reply::Missing, _)) if attempt < 5 => self.send(&mut upload)?,
                 Ok((Reply::Missing, _)) => break,
                 _ => bail!("unexpected answer"),

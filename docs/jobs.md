@@ -29,7 +29,7 @@ podly cluster submit --cpus 2 --ram-gb 6 --time-limit 30m --wait \
 
 Use `--gpus` for whole GPUs, `--gpu-model` for a model such as L4 and `--gpu-memory-gb` for minimum memory per GPU. Use `--worker` or repeated `--tag` options to select workers. Use `--exclusive` to run alone on a worker. Use `--scratch-gb` to reserve local space on workers with a scratch budget. A scratch reservation affects scheduling. A job can exceed the reservation.
 
-A busy worker counts as a match. When no online worker can run the job, submission and resubmission fail. Use `--dry-run` to check permissions, dependencies, local inputs and worker offers without uploading files. The preview counts local files and bytes separately from dependencies. The preview lists matching workers and names any known failed dependency. A preview reserves no capacity. Use `--force` to queue despite the warning. Forced jobs can wait indefinitely.
+A busy worker counts as a match. When no online worker can run the job, submission and resubmission fail. Use `--dry-run` to check permissions, dependencies, local inputs and worker offers without uploading files. The preview counts local files and bytes separately from dependencies. The preview lists matching workers and shows the current producer for each dependency. If a dependency blocks an accepted job, Podly names the blocker on stderr. A preview reserves no capacity. Use `--force` to queue despite the warning. Forced jobs can wait indefinitely.
 
 ## Scripts and files
 
@@ -138,7 +138,7 @@ Give each ID only once to `wait`, `cancel` and `cleanup`. Podly rejects a duplic
 
 **Run `resubmit ID` in the original project and supply the complete new job.** Repeat the command, inputs, dependencies, image and resource options that the new job needs. Podly applies the same defaults as `submit`. For example, omitting `--worker` removes the worker restriction. Omitting `--image` selects the current cluster default. A queued replacement keeps the original queue position.
 
-The replacement gets a new ID. Waiting consumers of the original job follow the replacement. Consumer status shows the original and current producer IDs. JSON includes `resolved_after`, `replaced_by` and the finish time `finished_at` in Unix seconds. For a running job, wait or cancel first. To repeat a successful job, submit a new job. Replacing a lost job requests cancellation of the original. The original worker can keep running the job until the worker reconnects. Both jobs can run at the same time during a disconnection. Check the original worker first if overlap would cause problems.
+The replacement gets a new ID. Waiting consumers of the original job follow the replacement. Consumer status and submission previews show the original and current producer IDs. JSON includes `resolved_after`, `replaced_by` and the finish time `finished_at` in Unix seconds. For a running job, wait or cancel first. To repeat a successful job, submit a new job. Replacing a lost job requests cancellation of the original. The original worker can keep running the job until the worker reconnects. Both jobs can run at the same time during a disconnection. Check the original worker first if overlap would cause problems.
 
 If a submission loses the reply, check the job ID with `podly cluster status JOB_ID`. To repeat the same submission, copy the entire `--id JOB_ID@SERVER_ID` option from the error. Use the original files and settings. Podly rejects a retry on a different server. A fresh submission creates a separate job.
 
