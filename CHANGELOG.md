@@ -6,7 +6,7 @@
 ## Unreleased
 
 - **Cluster setup.** A central server with local SQLite storage replaces the shared mailbox. Workers connect over TLS on port 7312. `podly cluster init` and `podly cluster join` run in the foreground by default. Add `--install-services` to start at boot. See the [operator guide](docs/cluster-operations.md).
-- **Jobs.** Each job runs offline in a private container. The default request is 1 CPU, 4 GB RAM, 1 GB scratch space and no GPU. Set `--cpus` and `--ram-gb` for larger builds. Jobs have no default time limit. Workers need explicit `--accounting-only` consent when CPU and RAM enforcement is unavailable.
+- **Jobs.** Each job runs offline in a private container. The default request is 1 CPU, 4 GB RAM, 1 GB scratch space and no GPU. Set `--cpus` and `--ram-gb` for larger builds. Jobs have no default time limit. Workers need explicit `--no-enforce-resource-limits` consent when CPU and RAM enforcement is unavailable.
 - **Builds.** Agents in `podly run --cluster` can build project images, submit commands and scripts, reuse named incremental workspaces and pass results to other jobs with `--after`. The server pins the image ID at submission. See the [job guide](docs/jobs.md).
 - **Files.** Podly transfers missing file contents, streams logs and returns results after success or failure. The server keeps files until explicit cleanup. The optional shared volume exposes datasets and live output across projects.
 - **Operations.** The read-only dashboard shows workers, queue reasons, logs and transfers. Podly supports explicit resubmission, draining, startup checks, saved worker settings and cleanup previews.

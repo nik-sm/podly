@@ -46,7 +46,7 @@ with start("server", "--loopback") as server:
         data.extend(read(server, b"\n"))
     invitation = re.search(rb'podly:[^\s]+', data)[0]
     os.write(server, b"\x1b[2;5~")
-    with start("worker", "--accounting-only") as worker:
+    with start("worker", "--no-enforce-resource-limits") as worker:
         read(worker, b"press Enter: ")
         os.write(worker, invitation + b"\n")
         body = read(worker, b"PASS worker")

@@ -9,5 +9,5 @@ server. The worker starts in the foreground unless you use --no-start or
   podly worker stop                  Cancel assigned jobs and stop
 
 A terminal interrupt leaves running jobs alone. The next worker start resumes
-supervision. On hosts without CPU and RAM enforcement, --accounting-only
+supervision. On hosts without CPU and RAM enforcement, --no-enforce-resource-limits
 permits jobs to exceed their reservations. Add --save to remember permission.

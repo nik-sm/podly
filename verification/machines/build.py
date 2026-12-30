@@ -89,10 +89,10 @@ podly cluster build --image network online'""", seconds=120), flush=True)
 
     start_worker("podly cluster invite | podly cluster join --name oak")
     oak.do("podly worker stop --drain --wait")
-    start_worker("podly worker start --accounting-only")
+    start_worker("podly worker start --no-enforce-resource-limits")
     assert "accounting" in oak.do("podly cluster workers")
     oak.do("podly worker stop --drain --wait")
-    start_worker("podly worker start --cpus 2 --ram-gb 8 --scratch-gb 10 --tag build --save")
+    start_worker("podly worker start --enforce-resource-limits --cpus 2 --ram-gb 8 --scratch-gb 10 --tag build --save")
     assert "enforced" in oak.do("podly cluster workers")
     oak.do("podly cluster wait --timeout 60 test-build")
     assert oak.do("podly cluster logs --follow test-build") == "hello"

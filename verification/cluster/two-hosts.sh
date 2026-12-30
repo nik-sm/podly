@@ -6,7 +6,7 @@ bin=$(realpath "$0")
 bin=$(realpath "${PODLY_BIN:-$(dirname "$bin")/podly}")
 role=${1:-}
 if [[ "$role" != server && "$role" != worker ]]; then
-    echo "Usage: $0 server [--loopback] | worker [--accounting-only]" >&2
+    echo "Usage: $0 server [--loopback] | worker [--no-enforce-resource-limits]" >&2
     exit 2
 fi
 shift

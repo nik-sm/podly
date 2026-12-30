@@ -154,7 +154,7 @@ exec {podman} \"$@\"
         let image = std::env::var("PODLY_TEST_IMAGE").unwrap_or_else(|_| "localhost/podly-base".into());
         self.start(
             machine,
-            &["worker", "start", "--accounting-only", "--cpus", &slots.to_string(), "--image", &image],
+            &["worker", "start", "--no-enforce-resource-limits", "--cpus", &slots.to_string(), "--image", &image],
             crash,
         );
         wait("the worker is ready", || (self.log(machine).matches("ready for").count() > before).then_some(()));
@@ -585,7 +585,7 @@ fn a_worker_takes_no_jobs_if_podman_does_not_isolate_them() {
     lab.join("s1", "oak");
     let image = std::env::var("PODLY_TEST_IMAGE").unwrap_or_else(|_| "localhost/podly-base".into());
     let refused = |without: &str, image: &str| -> String {
-        let mut worker = lab.command("oak", &["worker", "start", "--accounting-only", "--image", image]);
+        let mut worker = lab.command("oak", &["worker", "start", "--no-enforce-resource-limits", "--image", image]);
         let worker = worker.env("WITHOUT", without).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         let mut worker = worker.spawn().unwrap();
         let ended = wait_or_kill(&mut worker);
@@ -1121,7 +1121,7 @@ fn saved_worker_resources_and_job_requests_control_real_jobs() {
         &[
             "worker",
             "start",
-            "--accounting-only",
+            "--no-enforce-resource-limits",
             "--save",
             "--tag",
             "build",
@@ -1164,6 +1164,37 @@ fn saved_worker_resources_and_job_requests_control_real_jobs() {
     assert_eq!(fs::read_to_string(lab.path("first/resources")).unwrap(), "1 4\n");
     assert_eq!(fs::read_to_string(lab.path("second/resources")).unwrap(), "1 3\n");
     assert_eq!(lab.status("s1", "large").unwrap().state, "queued");
+    lab.run("oak", &["worker", "stop", "--drain", "--wait"]);
+    lab.kill("oak");
+    let saved = lab.path("oak/cluster/worker/settings.json");
+    let before = fs::read(&saved).unwrap();
+    assert!(!lab.ask("oak", &["worker", "start", "--tag", "", "--save"]).status.success());
+    for (index, save) in [false, true].into_iter().enumerate() {
+        let mut options = vec![
+            "worker",
+            "start",
+            "--reset",
+            "--image",
+            &image,
+            "--cpus",
+            "2",
+            "--ram-gb",
+            "8",
+            "--no-enforce-resource-limits",
+        ];
+        if save {
+            options.push("--save");
+        }
+        lab.start("oak", &options, "");
+        wait("worker reset", || {
+            (lab.log("oak").matches("ready for jobs with 2 CPUs and 8 GB").count() == index + 1).then_some(())
+        });
+        lab.run("oak", &["worker", "stop", "--drain", "--wait"]);
+        lab.kill("oak");
+        assert_eq!(fs::read(&saved).unwrap() != before, save);
+    }
+    let data: serde_json::Value = serde_json::from_slice(&fs::read(saved).unwrap()).unwrap();
+    assert!(data["scratch_gb"].is_null() && data["tags"] == serde_json::json!([]));
 }
 
 #[test]
@@ -1674,7 +1705,10 @@ fn on_the_server_join_runs_a_worker_without_replacing_the_admin() {
     wait("the server answers", || lab.ask("s1", &["cluster", "status"]).status.success().then_some(()));
     let invite = lab.run("s1", &["cluster", "invite"]);
     let mut worker = lab
-        .command("s1", &["cluster", "join", "--name", "local-oak", "--accounting-only", "--cpus", "2", "--save"])
+        .command(
+            "s1",
+            &["cluster", "join", "--name", "local-oak", "--no-enforce-resource-limits", "--cpus", "2", "--save"],
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()

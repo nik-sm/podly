@@ -66,7 +66,7 @@ Use `--gpus auto` or a comma-separated list of NVIDIA device indices. Podly need
 The worker tests CPU and memory enforcement in a real container. Hosts without delegated cgroups v2 support, including many AlmaLinux 8 installations, need explicit consent for accounting alone. The next command allows jobs to exceed reservations for this run. Add `--save` to remember that choice.
 
 ```sh
-podly worker start --accounting-only
+podly worker start --no-enforce-resource-limits
 ```
 
 ## Install or remove services

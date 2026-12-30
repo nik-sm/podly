@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory() as root:
     try:
         processes.append(subprocess.Popen([binary, "cluster", "init", "--listen", "127.0.0.1:0"]))
         until(lambda: cluster("invite"))
-        worker = subprocess.Popen([binary, "cluster", "join", "--name", "oak", "--accounting-only"],
+        worker = subprocess.Popen([binary, "cluster", "join", "--name", "oak", "--no-enforce-resource-limits"],
                                   stdin=subprocess.PIPE)
         processes.append(worker)
         worker.stdin.write((cluster("invite") + "\n").encode())

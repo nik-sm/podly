@@ -27,18 +27,22 @@ pub struct Offer {
     #[arg(long = "tag")]
     tags: Vec<String>,
     /// Allow jobs to exceed CPU and memory reservations. Use --save to remember this choice.
-    #[arg(long)]
+    #[arg(long = "no-enforce-resource-limits")]
     accounting_only: bool,
     /// Require CPU and RAM limits again. Use --save to revoke saved accounting-only consent.
-    #[arg(long, conflicts_with = "accounting_only")]
+    #[arg(long = "enforce-resource-limits", conflicts_with = "accounting_only")]
     #[serde(skip)]
     enforce: bool,
+    /// Start from defaults, then apply the supplied options. Add --save to replace saved settings.
+    #[arg(long)]
+    #[serde(skip)]
+    reset: bool,
 }
 
 impl Offer {
     pub fn resolve(mut self, folder: &Path) -> Result<Self> {
         let path = folder.join("settings.json");
-        if path.try_exists()? {
+        if !self.reset && path.try_exists()? {
             let base: Self = serde_json::from_slice(&fs::read(path)?)?;
             self.image = self.image.or(base.image);
             self.cpus = self.cpus.or(base.cpus);
@@ -95,7 +99,7 @@ impl Offer {
         if enforced {
             ensure!(
                 Path::new("/sys/fs/cgroup/cgroup.controllers").exists(),
-                "rootless CPU and RAM limits require cgroups v2. Use --accounting-only to allow jobs to exceed reservations"
+                "rootless CPU and RAM limits require cgroups v2. Use --no-enforce-resource-limits to allow jobs to exceed reservations"
             );
         } else {
             eprintln!("Warning: CPU and RAM reservations are not enforced. Jobs can exhaust this machine.");
@@ -144,5 +148,10 @@ fn enforcing_again_only_changes_saved_settings_with_save() -> Result<()> {
     enforced.save(dir)?;
     assert!(!Offer::default().resolve(dir)?.accounting_only);
     assert_eq!(Offer::default().resolve(dir)?.cpus, Some(3));
+    let reset = Offer { reset: true, ..Default::default() }.resolve(dir)?;
+    assert_eq!(reset.cpus, None);
+    assert_eq!(Offer::default().resolve(dir)?.cpus, Some(3));
+    reset.save(dir)?;
+    assert_eq!(Offer::default().resolve(dir)?, Offer::default());
     Ok(())
 }

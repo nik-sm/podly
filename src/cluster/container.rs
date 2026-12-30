@@ -347,7 +347,7 @@ impl Containers {
 const LIMIT_CHECK: &str = r#"
 read -r quota period </sys/fs/cgroup/cpu.max && [ "$quota" = "$period" ] &&
 read -r memory </sys/fs/cgroup/memory.max && [ "$memory" -le 1000065536 ] && [ "$memory" -ge 999934464 ] ||
-{ echo 'CPU or memory limit missing. Use --accounting-only to accept unenforced reservations.' >&2; exit 1; }
+{ echo 'CPU or memory limit missing. Use --no-enforce-resource-limits to accept unenforced reservations.' >&2; exit 1; }
 "#;
 
 // Some CDI configurations expose the device without installing nvidia-smi.
