@@ -350,7 +350,11 @@ impl Ui {
     fn draw(&self, width: usize, height: usize) -> Vec<String> {
         let now = Instant::now();
         let mut out = vec![
-            format!("PODLY   {} workers   jobs from {}   read only", self.data.workers.len(), self.view.page + 1),
+            format!(
+                "PODLY   {}   jobs from {}   read only",
+                crate::output::counted(self.data.workers.len(), "worker"),
+                self.view.page + 1
+            ),
             self.data.storage.clone(),
         ];
         let mut body = vec![];

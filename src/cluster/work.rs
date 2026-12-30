@@ -252,7 +252,11 @@ impl Worker {
     }
 
     pub fn run(&mut self, dir: &Path, stop: &AtomicBool) -> Result<()> {
-        println!("ready for jobs with {} CPUs and {} GB RAM", self.capacity.cpus, self.capacity.ram_gb);
+        println!(
+            "ready for jobs with {} and {} GB RAM",
+            crate::output::counted(self.capacity.cpus, "CPU"),
+            self.capacity.ram_gb
+        );
         let (mut looked, mut synced) = (None::<Instant>, None::<Instant>);
         let due = |last: Option<Instant>, pause| last.is_none_or(|last| last.elapsed() >= pause);
         while !stop.load(Ordering::Relaxed) {

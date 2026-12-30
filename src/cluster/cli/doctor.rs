@@ -36,7 +36,11 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
             let workers = c.workers()?;
             let online = workers.iter().filter(|w| w.online).count();
             let accepting = workers.iter().filter(|w| w.online && w.capacity.is_some()).count();
-            Ok(format!("{} reachable, {online} workers in contact, {accepting} accepting jobs", c.0.server))
+            Ok(format!(
+                "{} reachable, {} in contact, {accepting} accepting jobs",
+                c.0.server,
+                counted(online, "worker")
+            ))
         })(),
     );
     let default = (|| {
@@ -76,11 +80,11 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
             "saved settings",
             capacity.map(|c| {
                 format!(
-                    "{} CPUs, {} GB RAM, {} scratch, {} GPUs, tags {}, {}",
-                    c.cpus,
+                    "{}, {} GB RAM, {} scratch, {}, tags {}, {}",
+                    counted(c.cpus, "CPU"),
                     c.ram_gb,
                     c.scratch_gb.map_or_else(|| "unbudgeted".to_owned(), |gb| format!("{gb} GB")),
-                    c.devices.len(),
+                    counted(c.devices.len(), "GPU"),
                     c.tags.into_iter().collect::<Vec<_>>().join(","),
                     if c.enforced {
                         "CPU and RAM enforcement requested"
@@ -109,7 +113,10 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
                 };
                 check.check(devices.iter().copied())?;
                 let limits = if enforced { "with" } else { "without" };
-                Ok(format!("offline test passed {limits} CPU and RAM limits, {} GPUs checked", devices.len()))
+                Ok(format!(
+                    "offline test passed {limits} CPU and RAM limits, {} checked",
+                    counted(devices.len(), "GPU")
+                ))
             })(),
         );
     } else {

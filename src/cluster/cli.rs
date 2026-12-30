@@ -24,7 +24,7 @@ use super::{
     volume::Volume,
 };
 use crate::{
-    output::{bytes as size, notice, print_table},
+    output::{bytes as size, counted, notice, print_table},
     runner::HostEnv,
 };
 
@@ -794,8 +794,7 @@ impl ResultsLine {
         let size = size(self.bytes.unwrap_or_default());
         let text = match self.state {
             "ready" if self.files == Some(0) => String::new(),
-            "ready" if self.files == Some(1) => format!("1 file, {size}"),
-            "ready" => format!("{} files, {size}", self.files.unwrap_or_default()),
+            "ready" => format!("{}, {size}", counted(self.files.unwrap_or_default(), "file")),
             "moving" if self.bytes.is_none() => "results are on their way".into(),
             "moving" => {
                 let part = self.sent.unwrap_or_default() as f64 / self.bytes.unwrap_or_default().max(1) as f64;

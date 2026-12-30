@@ -259,7 +259,13 @@ pub(super) fn print_lines(lines: &[Line], single: bool, json: bool) -> Result<()
         && let Some(spec) = &line.details
     {
         let r = &spec.resources;
-        println!("{} CPUs, {} GB RAM, {} GPUs, {} GB scratch", r.cpus, r.ram_gb, r.gpus, r.scratch_gb);
+        println!(
+            "{}, {} GB RAM, {}, {} GB scratch",
+            counted(r.cpus, "CPU"),
+            r.ram_gb,
+            counted(r.gpus, "GPU"),
+            r.scratch_gb
+        );
         if let Some(image) = &spec.image {
             println!("Image {image}");
         }
@@ -357,7 +363,7 @@ impl<'a> Preview<'a> {
                     } else if let Some(tag) = resources.tags.iter().find(|t| !c.tags.contains(*t)) {
                         format!("missing tag {tag}")
                     } else if c.cpus < resources.cpus {
-                        format!("offers {} CPUs, need {}", c.cpus, resources.cpus)
+                        format!("offers {}, need {}", counted(c.cpus, "CPU"), resources.cpus)
                     } else if c.ram_gb < resources.ram_gb {
                         format!("offers {} GB RAM, need {}", c.ram_gb, resources.ram_gb)
                     } else if c.scratch_gb.is_some_and(|gb| gb < resources.scratch_gb) {
@@ -395,12 +401,12 @@ impl<'a> Preview<'a> {
             println!("{}", serde_json::to_string(self)?);
         } else {
             println!(
-                "{} files, {}. {} CPUs, {} GB RAM, {} GPUs.",
-                self.files,
+                "{}, {}. {}, {} GB RAM, {}.",
+                counted(self.files, "file"),
                 size(self.bytes),
-                self.resources.cpus,
+                counted(self.resources.cpus, "CPU"),
                 self.resources.ram_gb,
-                self.resources.gpus
+                counted(self.resources.gpus, "GPU")
             );
             println!("Matching workers: {}", self.matching_workers.join(", "));
             println!("Available workers: {}", self.available_workers.join(", "));

@@ -80,7 +80,7 @@ impl Offer {
         let total = u32::try_from(kib * 1024 / 1_000_000_000)?;
         let cpus = self.cpus.unwrap_or_else(|| available.saturating_sub(1).max(1));
         let ram_gb = self.ram_gb.unwrap_or_else(|| (total * 95 / 100).min(total.saturating_sub(2)).max(1));
-        ensure!((1..=available).contains(&cpus), "this worker has {available} CPUs");
+        ensure!((1..=available).contains(&cpus), "this worker has {}", crate::output::counted(available, "CPU"));
         ensure!((1..=total).contains(&ram_gb), "this worker has {total} GB of RAM");
         let devices = devices(self.gpus.as_deref().unwrap_or("none"))?;
         let mut tags: std::collections::BTreeSet<_> = self.tags.iter().cloned().collect();

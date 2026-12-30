@@ -100,8 +100,16 @@ pub(crate) fn print_table<const N: usize>(headers: [&str; N], rows: &[[String; N
     print!("{}", table(headers, rows, screen().map_or(usize::MAX, |(columns, _)| columns)));
 }
 
+pub(crate) fn counted(n: impl Display + PartialEq + From<u8>, unit: &str) -> String {
+    let suffix = if n == 1.into() { "" } else { "s" };
+    format!("{n} {unit}{suffix}")
+}
+
 /// A size for people, such as `1.2 GB`.
 pub(crate) fn bytes(count: u64) -> String {
+    if count == 1 {
+        return "1 byte".into();
+    }
     let units = ["bytes", "KB", "MB", "GB", "TB"];
     let mut size = count as f64;
     let mut unit = 0;
@@ -191,4 +199,12 @@ fn names_cannot_break_the_layout() {
     assert_eq!(out.lines().nth(1), Some("a [31m b  1"));
     assert_eq!(plain("a\u{202e}b\u{2066}é"), "a b é");
     assert_eq!(plain_lines("a\tb\nc"), "a b\nc");
+}
+
+#[test]
+fn human_counts_use_the_singular_only_for_one() {
+    assert_eq!(counted(0u32, "GPU"), "0 GPUs");
+    assert_eq!(counted(1usize, "worker"), "1 worker");
+    assert_eq!(counted(2u64, "CPU"), "2 CPUs");
+    assert_eq!(bytes(1), "1 byte");
 }
