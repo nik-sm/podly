@@ -1062,7 +1062,7 @@ impl Client {
             ClusterCommand::Workers { json } => print_workers(self.workers()?, json)?,
             ClusterCommand::Status { json, job, all } => {
                 if let Some(id) = job {
-                    let line = match self.lookup(&id) {
+                    let line = match self.status_line(&id, None) {
                         Ok(line) => line,
                         Err(e) => {
                             if json {
@@ -1124,10 +1124,7 @@ impl Client {
                     .into_iter()
                     .map(|job| {
                         let results = delivered.remove(&job.id);
-                        let reason = waits.remove(&job.id);
-                        let mut line = self.describe(job, results, &workers, &names);
-                        line.history(&mut histories);
-                        line.explain(reason, &workers);
+                        let mut line = self.describe(job, results, &workers, &names, &mut waits, &mut histories);
                         line.details = None;
                         line
                     })
@@ -1137,7 +1134,15 @@ impl Client {
         }
     }
 
-    fn describe(&self, job: Job, results: Option<Results>, workers: &[Worker], names: &[(String, String)]) -> Line {
+    fn describe(
+        &self,
+        job: Job,
+        results: Option<Results>,
+        workers: &[Worker],
+        names: &[(String, String)],
+        pending: &mut HashMap<String, super::after::Pending>,
+        history: &mut HashMap<String, super::serve::History>,
+    ) -> Line {
         let own = job.server == self.0.server;
         let holder = workers.iter().find(|worker| worker.open.contains(&job.id));
         let granted = names.iter().find(|(id, _)| Some(id) == job.worker.as_ref()).map(|(_, name)| name.clone());
@@ -1171,19 +1176,11 @@ impl Client {
         let exit_code = reason
             .strip_prefix("exit code ")
             .and_then(|s| s.split_whitespace().next()?.trim_end_matches(',').parse().ok());
-        Line {
-            id: job.id,
-            state,
-            worker,
-            reason,
-            results,
-            name,
-            exit_code,
-            details,
-            finished_at: None,
-            replaced_by: None,
-            ..Default::default()
-        }
+        let mut line =
+            Line { id: job.id, state, worker, reason, results, name, exit_code, details, ..Default::default() };
+        line.history(history);
+        line.explain(pending.remove(&line.id), workers);
+        line
     }
 }
 

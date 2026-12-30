@@ -176,10 +176,22 @@ impl Client {
         };
         let job = jobs.into_iter().next().context("unknown job")?;
         let result = results.into_iter().next();
-        let mut line = self.describe(job, result.clone(), &workers, &names);
-        line.history(&mut history);
-        line.explain(pending.remove(id), &workers);
+        let line = self.describe(job, result.clone(), &workers, &names, &mut pending, &mut history);
         Ok((line, result))
+    }
+
+    pub(super) fn status_line(&mut self, id: &str, deadline: Option<Instant>) -> Result<Line> {
+        let (mut line, _) = self.lookup_until(id, deadline)?;
+        // A dependency can be the job that no worker can run. A
+        // running producer or a pending results upload has no such limit.
+        if let Some(by) = &line.waiting_for
+            && let Ok((producer, _)) = self.lookup_until(by, deadline)
+            && producer.unmatched
+        {
+            line.unmatched = true;
+            line.reason.push_str(&format!(" ({})", producer.reason));
+        }
+        Ok(line)
     }
 
     pub(super) fn wait(
@@ -200,20 +212,11 @@ impl Client {
                 if expired() {
                     break;
                 }
-                let mut line = match self.lookup_until(id, deadline) {
-                    Ok((line, _)) => line,
+                let mut line = match self.status_line(id, deadline) {
+                    Ok(line) => line,
                     Err(_) if expired() => break,
                     Err(e) => Line::error(id, format!("{e:#}")),
                 };
-                // A dependency can be the job that no worker can run. A
-                // running producer or a pending results upload has no such limit.
-                if let Some(by) = &line.waiting_for
-                    && let Ok((producer, _)) = self.lookup_until(by, deadline)
-                    && producer.unmatched
-                {
-                    line.unmatched = true;
-                    line.reason.push_str(&format!(" ({})", producer.reason));
-                }
                 if line.unmatched {
                     no_worker.entry(i).or_insert_with(Instant::now);
                 } else {

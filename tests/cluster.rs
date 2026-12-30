@@ -3793,6 +3793,9 @@ fn a_forced_job_shows_all_matching_constraints_and_unknown_images_explain_the_de
     ] {
         assert!(status.contains(what), "{status}");
     }
+    let consumer = lab.run("s1", &["cluster", "submit", "--force", "--after", &id, "--cmd", "true"]);
+    let waiting = lab.run("s1", &["cluster", "status", &consumer]);
+    assert!(waiting.contains(&format!("waiting for {id} (no worker online (requested worker oak))")), "{waiting}");
     let bad = lab.ask("s1", &["cluster", "submit", "--force", "--cmd", "true", "--image", "missing"]);
     let why = String::from_utf8_lossy(&bad.stderr);
     assert!(why.contains("cluster sandbox") && why.contains("cluster default"), "{why}");

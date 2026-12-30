@@ -63,10 +63,7 @@ fn server_data(client: &mut Client, view: View) -> Result<Data> {
     let mut lines = Vec::new();
     for job in jobs {
         let found = results.iter().find(|r| r.job == job.id).cloned();
-        let mut line = client.describe(job, found, &workers, &names);
-        line.history(&mut history);
-        line.explain(pending.remove(&line.id), &workers);
-        lines.push(line);
+        lines.push(client.describe(job, found, &workers, &names, &mut pending, &mut history));
     }
     let mut details = Vec::new();
     if let Some(Item::Job(id)) = &view.opened {
@@ -84,7 +81,7 @@ fn job_view(client: &mut Client, id: &str, view: &View) -> Result<Vec<String>> {
     let mut rows = vec![];
     match view.tab {
         0 => {
-            let job = client.lookup(id)?;
+            let job = client.status_line(id, None)?;
             rows.push(summary(&job));
             rows.extend(job.detail_rows()?);
             if let Some(result) = job.results {
