@@ -17,7 +17,7 @@ Workers use TLS 1.3 on one server port. An invitation identifies the server by a
 
 The operator grants an agent a project socket with `podly run --cluster`. The server identifies the project by the socket. The server keeps host credentials and the host Podman socket outside the sandbox. The sandbox runs a separate rootless image builder. The sandbox network policy governs build downloads. Workers use the immutable image ID recorded at submission.
 
-Podly assumes cooperative agents and trusted machines. Project scopes prevent accidental cross-project operations. All projects share worker capacity. Every job can read the optional shared volume, including live output from other projects.
+Podly assumes cooperative agents and trusted machines. Project scopes prevent accidental cross-project operations. All projects share worker capacity. A job submitted while sharing is enabled can read the shared volume, including live output from other projects. The server records the output limit at submission. A job with no recorded limit gets no shared mounts, even if the operator enables sharing before launch.
 
 ## Scheduling
 

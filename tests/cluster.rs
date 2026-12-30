@@ -1782,6 +1782,48 @@ fn shared_output_is_live_and_only_its_owner_can_write() {
 
 #[test]
 #[ignore = "requires rootless Podman and the podly base image"]
+fn enabling_shared_storage_applies_only_to_new_jobs() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    let submit = |lab: &Lab, prefix: &str, command: &str| {
+        let script = lab.path("check");
+        program::write_program(&script, &format!("#!/bin/sh\n{command}\n"));
+        let script_id = lab.id(&format!("{prefix}-script"));
+        let direct_id = lab.id(&format!("{prefix}-direct"));
+        lab.run("s1", &["cluster", "submit", "--force", "--id", &script_id, script.to_str().unwrap()]);
+        lab.run(
+            "s1",
+            &["cluster", "submit", "--force", "--id", &direct_id, "--entrypoint", "/bin/sh", "--", "-c", command],
+        );
+    };
+    submit(
+        &lab,
+        "old",
+        "for path in /shared/data /shared/output /shared-output /job/.shared-owner; do test ! -e \"$path\" || exit 1; done",
+    );
+    lab.kill("s1");
+    let share = lab.shared();
+    lab.run("s1", &["cluster", "config", "set", "shared-output-gb", "1"]);
+    submit(
+        &lab,
+        "new",
+        "test -d /shared/data && test -d /shared/output && truncate -s 1000000001 /shared-output/large",
+    );
+    lab.work("oak", 2, "");
+    for job in ["old-script", "old-direct"] {
+        let result = lab.collect("s1", job, job);
+        assert!(result.status.success(), "{result:?}");
+        assert!(!share.join("output").join(lab.id(job)).exists());
+    }
+    for job in ["new-script", "new-direct"] {
+        assert_eq!(lab.collect("s1", job, job).status.code(), Some(1));
+        assert_eq!(lab.status("s1", job).unwrap().reason, "shared output exceeded its limit");
+        assert_eq!(share.join("output").join(lab.id(job)).join("large").metadata().unwrap().len(), 1_000_000_001);
+    }
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
 fn shared_output_limits_apply_to_new_jobs_even_after_a_server_restart() {
     let mut lab = Lab::new();
     lab.shared();

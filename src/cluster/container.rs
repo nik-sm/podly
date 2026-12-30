@@ -67,7 +67,7 @@ pub struct Spec {
     pub resources: super::placement::Request,
     /// In seconds.
     pub timeout: Option<u32>,
-    /// The server records the operator's limit when accepting the job.
+    /// The server records the limit at submission. Without a limit the job has no shared mounts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_output_gb: Option<u32>,
     /// The list of the files that the job needs.
@@ -159,7 +159,12 @@ impl Containers {
         }
         spec.runtime.check()?;
         fs::create_dir_all(folder.join("files/input"))?;
-        let mut guard = self.volume.as_ref().map(|v| v.prepare(&job.id, &job.server)).transpose()?.unwrap_or_default();
+        let volume = if spec.shared_output_gb.is_some() {
+            Some(self.volume.as_ref().context("this job requires a shared volume")?)
+        } else {
+            None
+        };
+        let mut guard = volume.map(|v| v.prepare(&job.id, &job.server)).transpose()?.unwrap_or_default();
         for (key, value) in &spec.env {
             check_variable(key)?;
             guard.push_str(&format!("export {key}='{}'\n", value.replace('\'', "'\\''")));
@@ -195,9 +200,9 @@ impl Containers {
         for id in &job.devices {
             options.push(format!("--device=nvidia.com/gpu={id}"));
         }
-        options.extend(spec.runtime.options(&folder, self.volume.as_ref(), &job.id)?);
+        options.extend(spec.runtime.options(&folder, volume, &job.id)?);
         let image = spec.image.as_deref().map(super::images::hash).transpose()?.unwrap_or(&self.image);
-        let mut args = run_args(&job.id, &folder, image, self.volume.as_ref(), spec.runtime.direct.as_ref())?;
+        let mut args = run_args(&job.id, &folder, image, volume, spec.runtime.direct.as_ref())?;
         // Shell jobs export overrides in /job/script. A direct program gets
         // its environment from Podman, with exactly one value for HOME.
         if spec.runtime.direct.is_none() || !spec.env.contains_key("HOME") {
@@ -322,9 +327,7 @@ impl Containers {
             worker: None,
             end: None,
         };
-        // The startup test uses only local storage, even if the share is offline.
-        let local = Self { volume: None, ..self.clone() };
-        let mut helper = local.launch(Permit { job: id.clone() }, local.prepare(&job, None)?)?;
+        let mut helper = self.launch(Permit { job: id.clone() }, self.prepare(&job, None)?)?;
         let end = loop {
             thread::sleep(Duration::from_millis(20));
             if let Some(gone) = self.look(&id)? {
@@ -604,28 +607,61 @@ fn save(mut from: impl Read, path: &Path, limit: usize) -> Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_an_explicit_time_limit_ends_a_long_job() -> Result<()> {
-        let dir = tempfile::tempdir()?;
+    fn test_job(folder: &Path) -> (Containers, Job) {
         let containers = Containers {
             enforced: false,
             oci_runtime: None,
             volume: None,
-            folder: dir.path().into(),
+            folder: folder.into(),
             image: String::new(),
             podly: PathBuf::new(),
         };
-        let mut job = Job {
+        let job = Job {
             project: String::new(),
             producers: vec![],
             devices: vec![],
-            id: "long".into(),
+            id: "job".into(),
             server: String::new(),
-            spec: r#"{"script":"sleep 200000","timeout":null}"#.into(),
+            spec: String::new(),
             canceled: false,
             worker: None,
             end: None,
         };
+        (containers, job)
+    }
+
+    #[test]
+    fn shared_mounts_require_both_a_limit_and_a_volume() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut containers, mut job) = test_job(dir.path());
+        let mut spec = Spec { shared_output_gb: Some(1), ..Default::default() };
+        job.spec = serde_json::to_string(&spec)?;
+        assert!(containers.prepare(&job, None).is_err());
+
+        let share = tempfile::tempdir()?;
+        containers.volume = Volume::server(dir.path(), Some(share.path()))?;
+        spec.shared_output_gb = None;
+        job.spec = serde_json::to_string(&spec)?;
+        let args = containers.prepare(&job, None)?.args;
+        assert!(!args.iter().any(|arg| arg.contains(share.path().to_str().unwrap())));
+        assert!(!share.path().join("output/job").exists());
+
+        spec.runtime.mounts.push("shared/data:/sample".into());
+        job.spec = serde_json::to_string(&spec)?;
+        assert!(containers.prepare(&job, None).is_err());
+        spec.shared_output_gb = Some(1);
+        job.spec = serde_json::to_string(&spec)?;
+        let args = containers.prepare(&job, None)?.args;
+        assert!(args.iter().any(|arg| arg.ends_with("/data:/sample:ro")));
+        assert!(share.path().join("output/job").is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_explicit_time_limit_ends_a_long_job() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (containers, mut job) = test_job(dir.path());
+        job.spec = r#"{"script":"sleep 200000","timeout":null}"#.into();
         fs::create_dir(containers.job(&job.id))?;
         fs::write(containers.job(&job.id).join("lock"), (uptime()? - 100_000.0).to_string())?;
         assert!(!containers.overdue(&job)?);

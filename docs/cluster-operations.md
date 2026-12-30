@@ -153,6 +153,8 @@ Mount the same shared filesystem on every machine. Pass `--shared-data DIR` to t
 
 The server reads the shared folder setting at startup. To add shared storage to a running server service, run `systemctl --user stop podly-server.service` first. Repeat `podly cluster init --install-services` with the original `--listen` and `--image` settings and add `--shared-data DIR`. Podly checks the unit settings and the user service manager before saving the folder. The saved setting remains in effect if the service fails to start.
 
+Only jobs submitted after the server enables sharing get the following mounts. Jobs already in the queue keep their original settings.
+
 | Job path | Access | Source |
 |---|---|---|
 | `/shared/data` | Read only | Operator datasets |
