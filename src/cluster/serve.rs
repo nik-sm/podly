@@ -103,7 +103,12 @@ pub enum Request {
         job: String,
     },
     /// Delete the inputs and results of a job that is over.
+    OlderThan {
+        age: u32,
+        after: String,
+    },
     Clean {
+        logs: bool,
         job: String,
         dry_run: bool,
         shared: bool,
@@ -158,7 +163,9 @@ pub enum Reply {
     Image(super::images::Image),
     ImageId(String),
     Workers(Vec<Worker>),
+    Ids(Vec<String>),
     Cleaned {
+        logs: bool,
         server: bool,
         shared: bool,
     },
@@ -262,6 +269,7 @@ struct Waiting {
 
 struct Service {
     default_image: String,
+    sweeping: Mutex<Option<HashSet<Content>>>,
     exporting: Mutex<()>,
     sockets: Mutex<HashSet<String>>,
     waiting: Mutex<HashMap<String, Waiting>>,
@@ -313,6 +321,7 @@ pub fn serve(
     let using = RwLock::default();
     let service = Arc::new(Service {
         default_image,
+        sweeping: Mutex::default(),
         exporting: Mutex::new(()),
         sockets: Mutex::default(),
         waiting: Mutex::default(),
@@ -408,6 +417,7 @@ impl Service {
                 Request::Access { .. }
                 | Request::Submit { .. }
                 | Request::Cancel { .. }
+                | Request::OlderThan { .. }
                 | Request::Clean { .. }
                 | Request::SetLimit { .. }
                 | Request::Invite
@@ -576,7 +586,8 @@ impl Service {
                 step("submitted");
                 Reply::Done
             }
-            Request::Clean { job, dry_run, shared } => {
+            Request::OlderThan { age, after } => Reply::Ids(self.server.lock().older_than(age, &after, project)?),
+            Request::Clean { job, dry_run, shared, logs } => {
                 let known = self.server.lock().store().get(&job)?.with_context(|| format!("there is no job {job}"))?;
                 ensure!(known.end.is_some(), "job {job} is not over. Cancel it first");
                 self.server.lock().check_cleanup(&job)?;
@@ -585,6 +596,19 @@ impl Service {
                     && self.volume.as_ref().context("this cluster has no shared volume")?.clean(&known, dry_run)?;
                 let mut server = self.server.lock();
                 server.check_cleanup(&job)?;
+                let logs = logs && !server.logs_deleted(&job)?;
+                if logs && !dry_run {
+                    // Hold the same lock as log uploads. A delivery in progress must
+                    // still complete after cleanup, without recreating the logs.
+                    for stream in [Stream::Stdout, Stream::Stderr] {
+                        match fs::remove_file(self.outputs.join(format!("{}.{}", known.id, stream.file()))) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    server.store().0.execute("UPDATE finished SET logs_deleted=1 WHERE job=?", [&job])?;
+                }
                 let lists = server.lists(&known)?;
                 let present = !lists.is_empty() || server.results(&job)?.is_none();
                 if !dry_run && present {
@@ -592,7 +616,7 @@ impl Service {
                     drop(server);
                     self.clone().sweep(lists.into_iter().collect());
                 }
-                Reply::Cleaned { server: present, shared }
+                Reply::Cleaned { server: present, shared, logs }
             }
             Request::Cancel { job } => {
                 ensure!(
@@ -790,6 +814,9 @@ impl Service {
         let path = self.output(job, stream)?;
         let server = self.server.lock();
         ensure!(server.had(member, job)?, "job {job} belongs to another worker");
+        if server.logs_deleted(job)? {
+            return Ok(LONGEST_OUTPUT as u64);
+        }
         let mut file = File::options().create(true).append(true).open(path)?;
         let have = file.metadata()?.len();
         if from != have {
@@ -801,6 +828,7 @@ impl Service {
     }
 
     fn read(&self, job: &str, stream: Stream, from: u64) -> Result<Vec<u8>> {
+        ensure!(!self.server.lock().logs_deleted(job)?, "the logs of job {job} were deleted");
         let mut bytes = Vec::new();
         if let Ok(mut file) = File::open(self.output(job, stream)?) {
             file.seek(SeekFrom::Start(from))?;
@@ -830,10 +858,28 @@ impl Service {
     /// these lists go at once. Others could belong to a job that is just being
     /// submitted, so they stay for a day.
     fn sweep(self: Arc<Self>, old: HashSet<Content>) {
+        // Batch concurrent cleanup requests. A thousand finished jobs should
+        // not cause a thousand disk walks or a thousand threads.
+        let mut next = self.sweeping.lock();
+        if let Some(waiting) = next.as_mut() {
+            waiting.extend(old);
+            return;
+        }
+        *next = Some(old);
+        drop(next);
         thread::spawn(move || {
-            let _using = self.using.write();
-            if let Err(error) = self.sweep_now(&old) {
-                eprintln!("podly server: cannot delete old files: {error:#}");
+            loop {
+                thread::sleep(Duration::from_millis(100));
+                let Some(old) = self.sweeping.lock().as_mut().map(std::mem::take) else { return };
+                let _using = self.using.write();
+                if let Err(error) = self.sweep_now(&old) {
+                    eprintln!("podly server: cannot delete old files: {error:#}");
+                }
+                let mut next = self.sweeping.lock();
+                if next.as_ref().is_none_or(HashSet::is_empty) {
+                    *next = None;
+                    break;
+                }
             }
         });
     }
@@ -927,6 +973,7 @@ mod tests {
         let (files, using) = (Files::open(&folder.join("files"), true).unwrap(), RwLock::default());
         Arc::new(Service {
             default_image: String::new(),
+            sweeping: Mutex::default(),
             exporting: Mutex::new(()),
             sockets: Mutex::default(),
             waiting: Mutex::default(),
@@ -1004,7 +1051,7 @@ mod tests {
             (3, &|| Request::Put(vec![])),
             (3, &|| Request::Get(vec![])),
             (1, &|| Request::Deliver { job: "job".into(), list: none(), problem: text() }),
-            (2, &|| Request::Clean { dry_run: false, shared: false, job: "job".into() }),
+            (2, &|| Request::Clean { logs: false, dry_run: false, shared: false, job: "job".into() }),
         ];
         for (bit, role) in [(1, Role::Machine), (2, Role::Admin)] {
             let member = member(&service, &format!("{role:?}"), role);
@@ -1245,7 +1292,7 @@ mod tests {
         let sweep =
             |lists: &[&Content]| service.sweep_now(&lists.iter().map(|list| (*list).clone()).collect()).unwrap();
         assert!(
-            ask(&admin, Request::Clean { dry_run: false, shared: false, job: "b".into() })
+            ask(&admin, Request::Clean { logs: false, dry_run: false, shared: false, job: "b".into() })
                 .unwrap_err()
                 .to_string()
                 .contains("not over")
@@ -1253,8 +1300,8 @@ mod tests {
         sweep(&[&first, &second, &made]);
         assert!(is_there(&first) && is_there(&second) && is_there(&made));
         assert!(matches!(
-            ask(&admin, Request::Clean { dry_run: false, shared: false, job: "a".into() }).unwrap(),
-            Reply::Cleaned { server: true, shared: false }
+            ask(&admin, Request::Clean { logs: false, dry_run: false, shared: false, job: "a".into() }).unwrap(),
+            Reply::Cleaned { logs: false, server: true, shared: false }
         ));
         let start = Instant::now();
         while service.using.try_write().is_none() || service.files.have(&made).unwrap() > 0 {

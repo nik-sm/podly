@@ -49,6 +49,15 @@ CREATE TABLE IF NOT EXISTS former (id TEXT PRIMARY KEY, name TEXT NOT NULL) STRI
 CREATE TABLE IF NOT EXISTS results (
     job TEXT PRIMARY KEY, list TEXT, files INTEGER NOT NULL, bytes INTEGER NOT NULL, problem TEXT NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS finished (job TEXT PRIMARY KEY, at INTEGER NOT NULL, logs_deleted INTEGER NOT NULL DEFAULT 0) STRICT;
+CREATE TRIGGER IF NOT EXISTS finish_update AFTER UPDATE OF \"end\" ON jobs
+WHEN OLD.\"end\" IS NULL AND NEW.\"end\" IS NOT NULL BEGIN
+    INSERT OR IGNORE INTO finished(job,at) VALUES(NEW.id,unixepoch());
+END;
+CREATE TRIGGER IF NOT EXISTS finish_insert AFTER INSERT ON jobs
+WHEN NEW.\"end\" IS NOT NULL BEGIN
+    INSERT OR IGNORE INTO finished(job,at) VALUES(NEW.id,unixepoch());
+END;
 CREATE TABLE IF NOT EXISTS workspaces (key TEXT PRIMARY KEY,job TEXT UNIQUE NOT NULL,previous TEXT) STRICT;
 CREATE TABLE IF NOT EXISTS images (id TEXT PRIMARY KEY, description TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS project_images (project TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(project,id)) STRICT;
@@ -74,6 +83,13 @@ impl Server {
     pub fn open(path: &Path) -> Result<(Self, Key)> {
         let store = Store::open(path)?;
         store.0.execute_batch(SCHEMA)?;
+        // The old database has no finish times. Give existing results the
+        // full retention interval starting at the upgrade.
+        store.0.execute(
+            r#"INSERT OR IGNORE INTO finished(job,at)
+            SELECT id,unixepoch() FROM jobs WHERE "end" IS NOT NULL AND id NOT IN (SELECT job FROM finished)"#,
+            [],
+        )?;
         let saved = || store.0.query_row("SELECT key FROM server", [], |row| row.get::<_, Vec<u8>>(0)).optional();
         if saved()?.is_none() {
             store.0.execute("INSERT INTO server (key) VALUES (?)", [Key::generate()?])?;
@@ -240,6 +256,23 @@ impl Server {
         Ok(Some(Results { job: job.into(), list, files, bytes, problem }))
     }
 
+    pub fn older_than(&self, age: u32, after: &str, project: Option<&str>) -> Result<Vec<String>> {
+        let mut query = self.store.0.prepare_cached(
+            "SELECT job FROM finished JOIN jobs ON job=jobs.id
+             WHERE job>?1 AND at<=unixepoch()-?2
+             AND (?3 IS NULL OR (spec<>'' AND json_extract(spec,'$.project')=?3))
+             ORDER BY job LIMIT 500",
+        )?;
+        Ok(query.query_map(params![after, age, project], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    pub fn logs_deleted(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .store
+            .0
+            .query_row("SELECT EXISTS(SELECT 1 FROM finished WHERE job=? AND logs_deleted)", [id], |r| r.get(0))?)
+    }
+
     /// Nobody needs the files of a job any more. Its record stays.
     pub fn clean(&mut self, job: &str) -> Result<()> {
         ensure!(self.is_over(job)?, "job {job} is not over. Cancel it first");
@@ -326,4 +359,28 @@ fn to_text(role: Role) -> Result<String> {
 
 fn now() -> Result<i64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH).context("the clock is wrong")?.as_secs().try_into()?)
+}
+
+#[test]
+fn the_finish_time_survives_repeated_reports_and_database_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("db");
+    let (mut server, _) = Server::open(&db)?;
+    let id = server.id().to_owned();
+    for job in ["a", "b", "open"] {
+        let spec = Spec { project: job.into(), ..Default::default() };
+        server.submit(&id, job, &serde_json::to_string(&spec)?)?;
+    }
+    server.cancel("a")?;
+    server.cancel("b")?;
+    assert_eq!(server.older_than(0, "", None)?, ["a", "b"]);
+    assert_eq!(server.older_than(0, "a", None)?, ["b"]);
+    assert_eq!(server.older_than(0, "", Some("a"))?, ["a"]);
+    server.store.0.execute("UPDATE finished SET at=1 WHERE job='a'", [])?;
+    server.store.put(&server.store.get("a")?.unwrap())?;
+    drop(server);
+    let (server, _) = Server::open(&db)?;
+    assert_eq!(server.older_than(3600, "", None)?, ["a"]);
+    assert!(!server.logs_deleted("a")?);
+    Ok(())
 }

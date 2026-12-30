@@ -30,6 +30,7 @@ impl Service {
             Request::DefaultImage
             | Request::Resolve { .. }
             | Request::Publish { .. }
+            | Request::OlderThan { .. }
             | Request::Overview
             | Request::Workers
             | Request::List { .. }

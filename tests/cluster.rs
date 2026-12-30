@@ -1407,6 +1407,7 @@ fn two_real_sandboxes_only_control_their_own_jobs() {
         &format!(
             r#"
         test "$(podly cluster status --all --json)" = '[]'
+        test "$(podly cluster cleanup --older-than 0s --yes --logs --json)" = '[]'
         for command in 'invite' 'remove oak' 'status {id}' 'cancel {id}' 'logs {id}' 'resubmit {id}' 'cleanup {id}' 'collect {id}' 'submit --force --cmd true --after {id}'; do
             if podly cluster $command; then echo "allowed $command"; exit 1; fi
         done
@@ -1510,4 +1511,34 @@ fn on_the_server_join_runs_a_worker_without_replacing_the_admin() {
     let data: serde_json::Value = serde_json::from_str(&config).unwrap();
     assert_eq!(data["cpus"], 2);
     assert_eq!(data["accounting_only"], true);
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn cleanup_requires_confirmation_and_preserves_logs_by_default() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let id = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "echo visible; echo data >output/data"]);
+    lab.run("s1", &["cluster", "wait", &id]);
+    let bulk = |options: &[&str]| lab.ask("s1", &[&["cluster", "cleanup", "--older-than", "0s"][..], options].concat());
+    assert!(!bulk(&[]).status.success());
+    let preview = bulk(&["--dry-run", "--logs", "--json"]);
+    assert!(preview.status.success(), "{preview:?}");
+    let report: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(report[0]["id"], id);
+    assert_eq!(report[0]["dry_run"], true);
+    assert_eq!(report[0]["logs"], true);
+    lab.run("s1", &["cluster", "collect", &id, lab.path("result").to_str().unwrap()]);
+    assert_eq!(lab.run("s1", &["cluster", "cleanup", "--older-than", "1d", "--dry-run", "--json"]), "[]");
+    assert!(bulk(&["--yes"]).status.success());
+    assert_eq!(lab.run("s1", &["cluster", "logs", &id]), "visible");
+    assert!(!lab.ask("s1", &["cluster", "collect", &id, lab.path("removed").to_str().unwrap()]).status.success());
+    let deleted = lab.ask("s1", &["cluster", "cleanup", "--logs", "no-such-job", &id, "--json"]);
+    assert!(!deleted.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&deleted.stdout).unwrap();
+    assert!(report[0]["error"].is_string());
+    assert_eq!(report[1]["logs"], true);
+    assert!(!lab.ask("s1", &["cluster", "logs", &id]).status.success());
 }

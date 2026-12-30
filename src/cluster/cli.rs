@@ -214,8 +214,20 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     },
     /// Delete the inputs and results of jobs that are over, to free disk space
     ///
-    /// The list of jobs and their output on the terminal stay.
+    /// Podly keeps job records. Podly keeps logs unless you specify --logs.
     Cleanup {
+        /// Select jobs that finished at least this long ago, such as 7d or 24h
+        #[arg(long,value_name="AGE",value_parser=seconds,conflicts_with="jobs")]
+        older_than: Option<u32>,
+        /// Confirm deletion with --older-than
+        #[arg(long, requires = "older_than")]
+        yes: bool,
+        /// Also delete stdout and stderr
+        #[arg(long)]
+        logs: bool,
+        /// Report each job as JSON
+        #[arg(long)]
+        json: bool,
         /// Preview changes without removing files
         #[arg(long)]
         dry_run: bool,
@@ -223,7 +235,7 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         #[arg(long)]
         clean_shared_output: bool,
         /// IDs of the jobs
-        #[arg(required = true, value_name = "ID")]
+        #[arg(required_unless_present = "older_than", value_name = "ID")]
         jobs: Vec<String>,
     },
     /// Print the output of a job
@@ -752,21 +764,65 @@ impl Client {
                 is_new(&folder)?;
                 return self.collect(&job, &folder, &only);
             }
-            ClusterCommand::Cleanup { jobs, dry_run, clean_shared_output } => {
-                for job in jobs {
-                    let request = Request::Clean { job: job.clone(), dry_run, shared: clean_shared_output };
-                    let Reply::Cleaned { server, shared } = self.ask(&request)?.0 else { bail!("unexpected answer") };
-                    let action = if dry_run { "would remove" } else { "removed" };
-                    if server {
-                        println!("{job}: {action} server inputs and results");
-                    }
-                    if shared {
-                        println!("{job}: {action} /shared/output/{job}");
-                    }
-                    if !server && !shared {
-                        println!("{job}: nothing to remove");
+            ClusterCommand::Cleanup { mut jobs, dry_run, clean_shared_output, logs, json, yes, older_than } => {
+                if let Some(age) = older_than {
+                    ensure!(yes || dry_run, "preview --older-than with --dry-run or confirm deletion with --yes");
+                    loop {
+                        let after = jobs.last().cloned().unwrap_or_default();
+                        let Reply::Ids(page) = self.ask(&Request::OlderThan { age, after })?.0 else {
+                            bail!("unexpected answer")
+                        };
+                        if page.is_empty() {
+                            break;
+                        }
+                        jobs.extend(page);
                     }
                 }
+                let mut reports = Vec::new();
+                let mut failed = false;
+                for job in jobs {
+                    let request = Request::Clean { job: job.clone(), dry_run, shared: clean_shared_output, logs };
+                    let (server, shared, logs, error) = match self.ask(&request) {
+                        Ok((Reply::Cleaned { server, shared, logs }, _)) => (server, shared, logs, None),
+                        Err(e) => {
+                            failed = true;
+                            (false, false, false, Some(e.to_string()))
+                        }
+                        _ => bail!("unexpected answer"),
+                    };
+                    if json {
+                        #[derive(Serialize)]
+                        struct CleanupReport {
+                            id: String,
+                            server: bool,
+                            shared: bool,
+                            logs: bool,
+                            dry_run: bool,
+                            error: Option<String>,
+                        }
+                        reports.push(CleanupReport { id: job, server, shared, logs, dry_run, error });
+                    } else if let Some(e) = error {
+                        eprintln!("{job}: {e}");
+                    } else {
+                        let action = if dry_run { "would remove" } else { "removed" };
+                        if server {
+                            println!("{job}: {action} server inputs and results");
+                        }
+                        if shared {
+                            println!("{job}: {action} /shared/output/{job}");
+                        }
+                        if logs {
+                            println!("{job}: {action} logs");
+                        }
+                        if !server && !shared && !logs && older_than.is_none() {
+                            println!("{job}: nothing to remove");
+                        }
+                    }
+                }
+                if json {
+                    println!("{}", serde_json::to_string(&reports)?);
+                }
+                return Ok(i32::from(failed));
             }
             ClusterCommand::Cancel { jobs, json } => {
                 let mut results = Vec::new();
