@@ -247,7 +247,7 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         /// Job IDs
         #[arg(required = true, value_name = "ID")]
         jobs: Vec<String>,
-        /// Print JSON
+        /// Report each ID in argument order, including errors
         #[arg(long)]
         json: bool,
     },
@@ -294,7 +294,7 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         /// Also delete stdout and stderr
         #[arg(long)]
         logs: bool,
-        /// Report each job as JSON
+        /// Report each job as JSON. For named jobs, preserve argument order even on error.
         #[arg(long)]
         json: bool,
         /// Preview changes without removing files
@@ -514,32 +514,33 @@ fn folder(state: &Path, name: &str) -> Result<PathBuf> {
     Ok(folder)
 }
 
-pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Result<i32> {
-    let json =
-        matches!(&command, ClusterCommand::Submit(options) | ClusterCommand::Resubmit { options, .. } if options.json);
-    // Keep the usual JSON shape even if the client cannot open the local registration.
-    let lookups = match &command {
-        ClusterCommand::Wait { jobs, any, json: true, .. } => Some((jobs.clone(), !any && jobs.len() == 1)),
-        ClusterCommand::Collect { job, json: true, .. } | ClusterCommand::Status { job: Some(job), json: true, .. } => {
-            Some((vec![job.clone()], true))
+// Only use skipped cleanup reports before sending any requests. A lost
+// reply means that the client cannot say which files the server removed.
+fn rejected(command: &ClusterCommand, message: &str) -> Result<()> {
+    match command {
+        ClusterCommand::Wait { jobs, any, json: true, .. } => {
+            let lines: Vec<_> = jobs.iter().map(|id| Line::error(id, message.into())).collect();
+            print_lines(&lines, !any && jobs.len() == 1, true)?;
         }
-        _ => None,
-    };
-    let error = match run_cluster(command, state, env) {
-        Ok(code) => return Ok(code),
-        Err(error) => error,
-    };
-    if json {
-        let report = Response { id: None, error: Some(format!("{error:#}")) };
-        writeln!(stdout().lock(), "{}", serde_json::to_string(&report)?)?;
-    } else if let Some((jobs, single)) = lookups {
-        let lines: Vec<_> = jobs.iter().map(|id| Line::error(id, format!("{error:#}"))).collect();
-        print_lines(&lines, single, true)?;
+        ClusterCommand::Collect { job, json: true, .. } | ClusterCommand::Status { job: Some(job), json: true, .. } => {
+            print_lines(&[Line::error(job, message.into())], true, true)?;
+        }
+        ClusterCommand::Cancel { jobs, json: true } => {
+            let rows: Vec<_> =
+                jobs.iter().map(|id| Response { id: Some(id.clone()), error: Some(message.into()) }).collect();
+            writeln!(stdout().lock(), "{}", serde_json::to_string(&rows)?)?;
+        }
+        ClusterCommand::Cleanup { jobs, json: true, dry_run, .. } if !jobs.is_empty() => {
+            let rows: Vec<_> =
+                jobs.iter().map(|id| CleanupReport::skipped(id.clone(), *dry_run, Some(message.into()))).collect();
+            writeln!(stdout().lock(), "{}", serde_json::to_string(&rows)?)?;
+        }
+        _ => {}
     }
-    Err(error)
+    Ok(())
 }
 
-fn run_cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Result<i32> {
+pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Result<i32> {
     if let ClusterCommand::Wait { jobs, .. }
     | ClusterCommand::Cancel { jobs, .. }
     | ClusterCommand::Cleanup { jobs, .. } = &command
@@ -547,31 +548,17 @@ fn run_cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
         let mut unique = std::collections::HashSet::new();
         if jobs.iter().any(|job| !unique.insert(job)) {
             let message = "specify each job only once";
-            match &command {
-                ClusterCommand::Cancel { json: true, .. } => {
-                    let rows: Vec<_> =
-                        jobs.iter().map(|id| Response { id: Some(id.clone()), error: Some(message.into()) }).collect();
-                    println!("{}", serde_json::to_string(&rows)?);
-                }
-                ClusterCommand::Cleanup { json: true, dry_run, .. } => {
-                    let rows: Vec<_> = jobs
-                        .iter()
-                        .map(|id| CleanupReport::skipped(id.clone(), *dry_run, Some(message.into())))
-                        .collect();
-                    println!("{}", serde_json::to_string(&rows)?);
-                }
-                _ => {}
-            }
+            rejected(&command, message)?;
             bail!("{message}");
         }
     }
     if let Some(directory) = std::env::var_os("PODLY_CLUSTER_DIR") {
-        let dir = PathBuf::from(directory);
-        let server = fs::read_to_string(dir.join("server"))?;
-        let socket = dir.join("socket").to_str().context("invalid cluster directory")?.to_owned();
-        return Client(Membership { token: String::new(), server, addresses: format!("unix:{socket}") }).run(command);
+        return run_client(command, Client::sandbox(Path::new(&directory)));
     }
-    let client = folder(state, "client")?;
+    let client = match folder(state, "client") {
+        Ok(dir) => dir,
+        Err(error) => return run_client(command, Err(error)),
+    };
     match command {
         ClusterCommand::Doctor { json } => return doctor::run(state, false, json),
         ClusterCommand::UninstallServices { disable_linger } => services::uninstall(state, disable_linger)?,
@@ -647,9 +634,30 @@ fn run_cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
                 }
             }
         }
-        command => return Client::open(&client)?.run(command),
+        command => return run_client(command, Client::open(&client)),
     }
     Ok(0)
+}
+
+fn run_client(command: ClusterCommand, client: Result<Client>) -> Result<i32> {
+    let json =
+        matches!(&command, ClusterCommand::Submit(options) | ClusterCommand::Resubmit { options, .. } if options.json);
+    let result = match client {
+        Ok(mut client) => client.run(command),
+        Err(error) => {
+            rejected(&command, &format!("{error:#}"))?;
+            if matches!(command, ClusterCommand::Wait { .. }) {
+                crate::output::error(format_args!("{error:#}"));
+                return Ok(3);
+            }
+            Err(error)
+        }
+    };
+    if json && let Err(error) = &result {
+        let report = Response { id: None, error: Some(format!("{error:#}")) };
+        writeln!(stdout().lock(), "{}", serde_json::to_string(&report)?)?;
+    }
+    result
 }
 
 pub fn worker(command: WorkerCommand, state: &Path) -> Result<()> {
@@ -963,6 +971,12 @@ impl ResultsLine {
 }
 
 impl Client {
+    fn sandbox(dir: &Path) -> Result<Self> {
+        let server = fs::read_to_string(dir.join("server")).context("cannot open the sandbox cluster registration")?;
+        let socket = dir.join("socket").to_str().context("invalid cluster directory")?.to_owned();
+        Ok(Self(Membership { token: String::new(), server, addresses: format!("unix:{socket}") }))
+    }
+
     fn open(folder: &Path) -> Result<Self> {
         let text = fs::read(folder.join("server.json")).context("this machine is not part of a cluster. Start one with `podly cluster init`, or join with `podly cluster join`")?;
         Ok(Self(serde_json::from_slice(&text)?))

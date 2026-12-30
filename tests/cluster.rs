@@ -3744,30 +3744,49 @@ fn closing_the_cleanup_pipe_cannot_interrupt_the_batch() {
 
 #[test]
 fn json_lookup_errors_keep_the_command_shape_before_contacting_the_server() {
-    let mut lab = Lab::new();
-    lab.fake_default_image();
-    let check = |out: Output, count: usize| {
-        assert!(!out.status.success(), "{out:?}");
-        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        let lines = if count == 0 {
-            std::slice::from_ref(&report)
-        } else {
-            let lines = report.as_array().unwrap();
-            assert_eq!(lines.len(), count);
-            lines.as_slice()
+    let lab = Lab::new();
+    for sandbox in [false, true] {
+        let run = |args: &[&str]| {
+            let mut cmd = lab.command("s1", &["cluster"]);
+            if sandbox {
+                cmd.env("PODLY_CLUSTER_DIR", lab.path("missing"));
+            }
+            cmd.args(args).output().unwrap()
         };
-        for line in lines {
+        for command in ["collect", "status", "wait"] {
+            let out = run(&[command, "--json", "example"]);
+            assert_eq!(out.status.code(), Some(if command == "wait" { 3 } else { 1 }), "{out:?}");
+            let line: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
             assert_eq!(line["id"], "example");
             assert_eq!(line["state"], "error");
             assert!(String::from_utf8_lossy(&out.stderr).contains(line["error"].as_str().unwrap()));
         }
-    };
-    for command in ["collect", "status", "wait"] {
-        check(lab.ask("s1", &["cluster", command, "--json", "example"]), 0);
+        let plain = run(&["wait", "example"]);
+        assert_eq!(plain.status.code(), Some(3), "{plain:?}");
+        assert!(plain.stdout.is_empty() && !plain.stderr.is_empty());
+        let any = run(&["wait", "--any", "example", "--json"]);
+        assert_eq!(any.status.code(), Some(3), "{any:?}");
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&any.stdout).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "example");
+        assert_eq!(rows[0]["state"], "error");
+        assert!(String::from_utf8_lossy(&any.stderr).contains(rows[0]["error"].as_str().unwrap()));
+        for command in ["wait", "cancel", "cleanup"] {
+            let out = run(&[command, "--json", "z", "a"]);
+            assert_eq!(out.status.code(), Some(if command == "wait" { 3 } else { 1 }), "{out:?}");
+            let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(rows.len(), 2);
+            for (row, id) in rows.iter().zip(["z", "a"]) {
+                assert_eq!(row["id"], id);
+                assert!(String::from_utf8_lossy(&out.stderr).contains(row["error"].as_str().unwrap()));
+                if command == "cleanup" {
+                    for field in ["server", "shared", "logs", "dry_run"] {
+                        assert_eq!(row[field], false);
+                    }
+                }
+            }
+        }
     }
-    check(lab.ask("s1", &["cluster", "wait", "--json", "--any", "example"]), 1);
-    lab.serve("s1", "");
-    check(lab.ask("s1", &["cluster", "wait", "--json", "example", "example"]), 2);
 }
 
 #[test]
@@ -4163,16 +4182,21 @@ fn repeated_job_ids_reject_the_whole_batch_and_blocked_follow_reports_the_produc
             lab.run("s1", &["cluster", "cancel", &a, &b]);
         }
         let plain = lab.ask("s1", &["cluster", action, &a, &b, &b]);
-        assert!(!plain.status.success() && plain.stdout.is_empty(), "{plain:?}");
+        assert_eq!(plain.status.code(), Some(1), "{plain:?}");
+        assert!(plain.stdout.is_empty());
         assert!(String::from_utf8_lossy(&plain.stderr).contains("only once"), "{plain:?}");
         let out = lab.ask("s1", &["cluster", action, &a, &b, &b, "--json"]);
-        assert!(!out.status.success());
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("only once"), "{out:?}");
         let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(rows.len(), 3);
         for (row, id) in rows.iter().zip([&a, &b, &b]) {
             assert_eq!(row["id"], *id);
-            assert!(row["error"].as_str().unwrap().contains("only once"));
+            let message = row["error"].as_str().unwrap();
+            assert!(message.contains("only once") && String::from_utf8_lossy(&out.stderr).contains(message));
+            if action == "wait" {
+                assert_eq!(row["state"], "error");
+            }
             if action == "cleanup" {
                 for key in ["server", "shared", "logs", "dry_run"] {
                     assert_eq!(row[key], false);
