@@ -28,23 +28,18 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
             Ok(format!("{} is writable and has enough space", local.display()))
         })(),
     );
-    let mut client = Client::open(&root.join("client"));
-    report(
-        "server",
-        (|| {
-            let c = client.as_mut().map_err(|e| anyhow::anyhow!("{e:#}"))?;
-            let workers = c.workers()?;
-            let online = workers.iter().filter(|w| w.online).count();
-            let accepting = workers.iter().filter(|w| w.online && w.capacity.is_some()).count();
-            Ok(format!(
-                "{} reachable, {} in contact, {accepting} accepting jobs",
-                c.0.server,
-                counted(online, "worker")
-            ))
-        })(),
-    );
+    let mut client = if worker { Client::open(&dir) } else { Client::open(&root.join("client")) };
+    let server = (|| {
+        let c = client.as_mut().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        let workers = c.workers()?;
+        let online = workers.iter().filter(|w| w.online).count();
+        let accepting = workers.iter().filter(|w| w.online && w.capacity.is_some()).count();
+        Ok(format!("{} reachable, {} in contact, {accepting} accepting jobs", c.0.server, counted(online, "worker")))
+    })();
+    let reachable = server.is_ok();
+    report("server", server);
     let mut pinned = None;
-    if let Ok(c) = client.as_mut() {
+    if reachable && let Ok(c) = client.as_mut() {
         let default = c.ask(&Request::DefaultImage).and_then(|(reply, _)| match reply {
             Reply::ImageId(id) => Ok(id),
             _ => bail!("unexpected answer"),
@@ -58,7 +53,12 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
     report(
         "shared volume",
         (|| {
-            let config = if worker { dir.join("current-volume.json") } else { dir.join("volume.json") };
+            let config = if worker {
+                let member = &client.as_ref().ok().context("no worker registration")?.0;
+                dir.join(format!("volume-{}.json", member.id()))
+            } else {
+                dir.join("volume.json")
+            };
             let Some(volume) = Volume::load(&config)? else {
                 return Ok("disabled".into());
             };
@@ -69,7 +69,7 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
     if worker {
         report(
             "local registration",
-            if dir.join("journal.db").is_file() && dir.join("current-volume.json").is_file() {
+            if dir.join("journal.db").is_file() && client.is_ok() {
                 Ok("worker has joined a cluster".into())
             } else {
                 Err(anyhow::anyhow!("this machine has no worker registration. Run podly cluster join"))

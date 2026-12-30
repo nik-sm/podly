@@ -530,13 +530,18 @@ fn run_cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
                 let mode = if install_services { "--install-services" } else { "--no-start" };
                 bail!("{mode} requires --save when you specify worker settings. Repeat podly cluster join with --save");
             }
+            let offer = if install_services || (no_start && save) {
+                let offer = offer.resolve(&dir)?;
+                offer.capacity()?;
+                offer
+            } else {
+                offer
+            };
             join(&dir, &client, &name.unwrap_or_else(|| env.hostname()), shared_data.as_deref())?;
             if !no_start && !install_services {
                 worker(WorkerCommand::Start { offer, save }, state)
                     .context("worker registration succeeded. Correct the problem and run podly worker start with the desired settings")?;
-            } else if save || install_services {
-                let offer = offer.resolve(&dir)?;
-                offer.capacity()?;
+            } else {
                 if save {
                     offer.save(&dir)?;
                 }
@@ -697,7 +702,9 @@ fn join(worker: &Path, client: &Path, name: &str, shared: Option<&Path>) -> Resu
     if interactive {
         eprintln!("Connecting to {} …", crate::output::plain(&addresses));
     }
-    let mut journal = Journal::open(&worker.join("journal.db"))?;
+    let mut journal = Journal::open(&worker.join("journal.db")).context(
+        "cannot open the worker journal. If the worker is running, use podly worker stop --drain --wait first",
+    )?;
     let mut member = journal.join(&server, &addresses)?;
     let file = worker.join(format!("volume-{}.json", member.id()));
     let volume = match shared {
@@ -717,7 +724,8 @@ fn join(worker: &Path, client: &Path, name: &str, shared: Option<&Path>) -> Resu
     };
     Volume::save(&file, &volume)?;
     journal.joined(&member)?;
-    Volume::save(&worker.join("current-volume.json"), &volume)?;
+    // Doctor needs the worker credentials even when the local client is an admin.
+    save(worker, &member)?;
     // On the server's own machine, the user can do more than this member.
     if !Client::open(client).is_ok_and(|known| known.0.server == server && known.0.token != member.token) {
         save(client, &member)?;

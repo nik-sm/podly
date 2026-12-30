@@ -120,7 +120,7 @@ podly worker doctor --json
 podly cluster dashboard
 ```
 
-Run each doctor on the corresponding machine. The worker check uses saved settings. The dashboard shows live capacity and utilization. Use the arrow keys and Enter for details, Tab for job views, Space for charts, Esc to go back and q to quit. A chart gap indicates a missing measurement.
+Run each doctor on the corresponding machine. The worker check uses the saved worker settings and the worker’s own registration, even on the server machine. The dashboard shows live capacity and utilization. Use the arrow keys and Enter for details, Tab for job views, Space for charts, Esc to go back and q to quit. A chart gap indicates a missing measurement.
 
 ```sh
 podly worker stop --drain --wait

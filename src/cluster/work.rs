@@ -107,13 +107,13 @@ fn is_running(child: &mut Child) -> bool {
 impl Worker {
     pub fn open(folder: &Path, podly: PathBuf, offer: &super::resources::Offer) -> Result<Self> {
         let journal = Journal::open(&folder.join("journal.db"))?;
+        let mut memberships = journal.memberships()?.into_iter();
+        let server =
+            memberships.next().context("this machine is not part of a cluster. Join one with `podly cluster join`")?;
         // Commit one generation per start. Within a generation the worker
         // increments the second number without writing to disk.
         let generation = control::next_generation(&journal)?;
         let copies = Store::open(&folder.join("copies.db"))?;
-        let mut memberships = journal.memberships()?.into_iter();
-        let server =
-            memberships.next().context("this machine is not part of a cluster. Join one with `podly cluster join`")?;
         let former = memberships.map(|old| old.token).collect();
         // The server may be a new one, or may have missed something.
         let own = journal.store().jobs()?;

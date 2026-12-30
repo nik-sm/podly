@@ -66,7 +66,7 @@ fn lock_file(dir: &Path) -> Result<File> {
 pub(crate) fn running(dir: &Path, explicit: bool) -> Result<Option<File>> {
     let lock = lock_file(dir)?;
     let mode = update(dir, |state| {
-        lock.try_lock().context("a worker is already running")?;
+        lock.try_lock().context("a worker is already running. Use podly worker stop --drain --wait first")?;
         state.starting = explicit;
         Ok(())
     })?;

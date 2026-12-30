@@ -736,6 +736,14 @@ fn join_explains_why_worker_options_need_save_before_registration() {
         let out = lab.ask("oak", &["cluster", "join", mode, "--runtime", "runc"]);
         let message = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && message.contains(mode) && message.contains("--save"), "{message}");
+        let out = lab.ask("oak", &["cluster", "join", mode, "--save", "--cpus", "0"]);
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("use --cpus 1"));
+    }
+    assert!(!lab.path("oak/cluster/worker/journal.db").exists());
+    let out = lab.ask("oak", &["worker", "start", "--no-enforce-resource-limits"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("podly cluster join"));
+    for mode in ["--wait", "--drain"] {
+        lab.run("oak", &["worker", "stop", mode]);
     }
 }
 
@@ -1956,6 +1964,13 @@ fn on_the_server_join_runs_a_worker_without_replacing_the_admin() {
     let data: serde_json::Value = serde_json::from_str(&config).unwrap();
     assert_eq!(data["cpus"], 2);
     assert_eq!(data["accounting_only"], true);
+    lab.run("s1", &["worker", "doctor"]);
+    lab.run("s1", &["cluster", "remove", "local-oak"]);
+    let out = lab.ask("s1", &["worker", "doctor", "--json"]);
+    assert!(!out.status.success());
+    let checks: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(checks.iter().any(|c| c["name"] == "server" && c["ok"] == false));
+    lab.run("s1", &["cluster", "invite"]);
 }
 
 #[test]
