@@ -1069,6 +1069,9 @@ fn launch_fresh_session(
     #[cfg(target_os = "linux")]
     if req.cluster {
         let directory = crate::cluster::cli::access(&paths.state_dir, &loc.ws)?;
+        // Only the agent sandbox gets these capabilities. Jobs remain
+        // separate containers with no capabilities or Podman socket.
+        args.extend_str(["--cap-add=SETUID", "--cap-add=SETGID", "--cap-add=SYS_CHROOT"]);
         args.vol(&directory, "/run/podly-cluster", "ro")
             .vol(&std::env::current_exe()?, "/usr/local/bin/podly", "ro")
             .env("PODLY_CLUSTER_DIR=/run/podly-cluster");

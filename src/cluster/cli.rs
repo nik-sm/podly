@@ -30,6 +30,35 @@ use crate::{
 
 #[derive(Debug, clap::Subcommand)]
 pub enum ClusterCommand {
+    /// Build an image inside podly run --cluster. Workers fetch missing layers on demand.
+    ///
+    /// Podly prints the immutable ID after a successful upload. A failed build
+    /// leaves the previous name unchanged. Only the build can use the sandbox
+    /// network allowlist. Jobs run offline.
+    #[command(after_help = "Examples inside the sandbox:
+  image_id=$(podly cluster build --image game .podly)
+  podly cluster submit --image \"$image_id\" ./run.sh
+  podly cluster build --target tools --output type=local,dest=./tools .")]
+    Build {
+        /// Project-local name for the new image
+        #[arg(long, required_unless_present = "output")]
+        image: Option<String>,
+        /// Build only up to this Containerfile stage
+        #[arg(long)]
+        target: Option<String>,
+        /// Export the selected stage to a local folder inside the sandbox
+        #[arg(long, value_name = "type=local,dest=DIR")]
+        output: Option<String>,
+        /// Containerfile relative to the build context
+        #[arg(long, short = 'f', value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// Set a build argument (repeatable)
+        #[arg(long = "build-arg", value_name = "NAME=VALUE")]
+        arguments: Vec<String>,
+        /// Build context containing the Containerfile
+        #[arg(value_name = "DIR")]
+        context: PathBuf,
+    },
     /// Run the server of a cluster here, until you stop it
     Serve {
         /// Local image to pin for jobs without --image
@@ -600,6 +629,9 @@ impl Client {
 
     fn run(&mut self, command: ClusterCommand) -> Result<i32> {
         match command {
+            ClusterCommand::Build { image, target, output, file, arguments, context } => {
+                self.build_image(image, target, output, file, arguments, context)?;
+            }
             ClusterCommand::Submit(options) => return self.queue(None, *options),
             ClusterCommand::Resubmit { old, options } => return self.queue(Some(old), *options),
             ClusterCommand::Collect { job, folder, only } => {
@@ -871,20 +903,25 @@ impl Client {
                 Reply::Missing => {}
                 _ => bail!("unexpected answer"),
             }
-            upload.compare(|files| have(&mut self.0, files))?;
-            let mut progress = Progress::new("sending", upload.missing());
-            while !upload.is_done() {
-                upload.step(|parts, bytes| match call(&mut self.0, &Request::Put(parts), bytes)?.0 {
+            self.send(&mut upload)?;
+        }
+        bail!("the server keeps losing the files of this job")
+    }
+
+    fn send(&mut self, upload: &mut Upload) -> Result<()> {
+        upload.compare(|files| have(&mut self.0, files))?;
+        let mut progress = Progress::new("sending", upload.missing());
+        while !upload.is_done() {
+            upload.step(|parts, bytes| match call(&mut self.0, &Request::Put(parts), bytes)?.0 {
                     Reply::Have(sizes) => Ok(sizes),
                     Reply::Full => bail!(
                         "the disk of the server is almost full. Free some space, for example with `podly cluster cleanup ID`"
                     ),
                     _ => bail!("unexpected answer"),
                 })?;
-                progress.left(upload.missing());
-            }
+            progress.left(upload.missing());
         }
-        bail!("the server keeps losing the files of this job")
+        Ok(())
     }
 
     /// Returns the exit code of the program.
@@ -1040,6 +1077,7 @@ impl Client {
     }
 }
 
+mod build;
 mod inspect;
 use inspect::{print_lines, print_workers};
 

@@ -28,10 +28,24 @@ RUN groupadd --gid 1000 dev \
         ca-certificates curl git less locales procps psmisc file jq tree ncurses-term \
         bat eza fd-find fzf nano ripgrep tmux/trixie-backports \
         bc bsdextrautils bzip2 lsof make patch rsync sqlite3 unzip wget xxd xz-utils zip zstd \
-        python3 python3-pip python3-venv python3-yaml \
+        podman crun uidmap passt catatonit python3 python3-pip python3-venv python3-yaml \
         zsh zsh-autosuggestions zsh-syntax-highlighting \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+
+# Rootless image builds inside agent sandboxes launched with --cluster.
+RUN chmod u-s /usr/bin/newuidmap /usr/bin/newgidmap \
+    && echo 'dev:1001:64536' > /etc/subuid \
+    && echo 'dev:1001:64536' > /etc/subgid \
+    && mkdir -p /home/dev/.local/share/containers && chown -R dev:dev /home/dev/.local
+# Builds use the outer sandbox's network and proxy. Podly passes --network
+# explicitly when it launches an offline sandbox.
+RUN printf '%s\n' '[storage]' 'driver="overlay"' > /etc/containers/storage.conf \
+    && printf '%s\n' '[engine]' 'cgroup_manager="cgroupfs"' 'events_logger="file"' \
+        '[containers]' 'cgroups="disabled"' 'netns="host"' 'utsns="host"' \
+        'volumes=["/proc:/proc"]' 'default_sysctls=[]' 'keyring=false' \
+        > /etc/containers/containers.conf
+ENV BUILDAH_ISOLATION=chroot
 
 RUN echo "en_US.UTF-8 UTF-8" > /etc/locale.gen && locale-gen
 ENV LANG="en_US.UTF-8" LC_ALL="en_US.UTF-8"
