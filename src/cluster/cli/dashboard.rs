@@ -41,7 +41,7 @@ fn space((free, total): (u64, u64)) -> String {
 }
 
 fn server_data(client: &mut Client, view: View) -> Result<Data> {
-    let Reply::Storage { free, total, image, shared_output_gb } = client.ask(&Request::Storage)?.0 else {
+    let Reply::Storage { free, total, image, shared } = client.ask(&Request::Storage)?.0 else {
         bail!("unexpected answer")
     };
     let Reply::List { jobs, results, workers, names, mut pending, mut history, seen, .. } =
@@ -49,7 +49,7 @@ fn server_data(client: &mut Client, view: View) -> Result<Data> {
     else {
         bail!("unexpected answer")
     };
-    let volume = if shared_output_gb.is_some() {
+    let volume = if shared.is_some() {
         workers
             .iter()
             .filter(|w| w.online && w.stats.state == "ready")

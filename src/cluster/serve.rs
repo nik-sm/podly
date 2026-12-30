@@ -199,7 +199,8 @@ pub enum Reply {
     Storage {
         free: u64,
         total: u64,
-        shared_output_gb: Option<u32>,
+        /// Shared volume ID and the output limit for new jobs, in GB.
+        shared: Option<(String, u32)>,
         image: String,
     },
     Ids(Vec<String>),
@@ -452,21 +453,20 @@ impl Service {
             bail!("this server does not know you. Ask for an invitation and join it")
         };
         ensure!(token.len() == 64, "invalid token");
-        self.check_volume(volume.as_deref())?;
+        Volume::check_registration(self.volume.as_ref(), volume.as_deref())?;
         let member = self.server.lock().admit(&secret, &digest(token.as_bytes()), &name)?;
         println!("{} joined", member.name);
         Ok(member.name)
     }
 
-    fn shared_output_gb(&self, server: &Server) -> Result<Option<u32>> {
-        if self.volume.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(server.store().0.query_row(
+    fn shared_storage(&self, server: &Server) -> Result<Option<(String, u32)>> {
+        let Some(volume) = &self.volume else { return Ok(None) };
+        let gb = server.store().0.query_row(
             "SELECT coalesce((SELECT value FROM settings WHERE name = 'shared-output-gb'), 100)",
             [],
             |row| row.get(0),
-        )?))
+        )?;
+        Ok(Some((volume.id.clone(), gb)))
     }
 
     fn answer(self: Arc<Self>, member: &Member, request: Request, bytes: &[u8]) -> Result<(Reply, Vec<u8>)> {
@@ -520,7 +520,7 @@ impl Service {
                 Reply::Storage {
                     free,
                     total,
-                    shared_output_gb: self.shared_output_gb(&self.server.lock())?,
+                    shared: self.shared_storage(&self.server.lock())?,
                     image: self.default_image.clone(),
                 }
             }
@@ -581,7 +581,7 @@ impl Service {
             }
             // The first answer got lost.
             Request::Join { volume, .. } => {
-                self.check_volume(volume.as_deref())?;
+                Volume::check_registration(self.volume.as_ref(), volume.as_deref())?;
                 Reply::Joined(member.name.clone())
             }
             Request::Sources { job } => {
@@ -796,7 +796,7 @@ impl Service {
                 }
             }
         }
-        settings.shared_output_gb = self.shared_output_gb(&owner)?;
+        settings.shared_output_gb = self.shared_storage(&owner)?.map(|(_, gb)| gb);
         if preview {
             if let Some(old) = &settings.replaces {
                 owner.replaceable(old, &settings)?;
@@ -878,16 +878,8 @@ impl Service {
         Ok(image)
     }
 
-    fn check_volume(&self, id: Option<&str>) -> Result<()> {
-        ensure!(
-            self.volume.as_ref().map(|v| v.id.as_str()) == id,
-            "shared volume mismatch. Join with --shared-data DIR on every machine of a cluster with a shared volume"
-        );
-        Ok(())
-    }
-
     fn sync(&self, member: &Member, sync: Sync) -> Result<Reply> {
-        self.check_volume(sync.volume.as_deref())?;
+        Volume::check_registration(self.volume.as_ref(), sync.volume.as_deref())?;
         let mut server = self.server.lock();
         ensure!(server.member(&member.id)?.as_ref() == Some(member), "worker registration was removed");
         ensure!(

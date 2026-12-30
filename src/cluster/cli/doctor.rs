@@ -45,13 +45,15 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
     })();
     let reachable = server.is_ok();
     report("server", server);
-    let mut pinned = None;
+    let mut storage = None;
     if reachable && let Ok(c) = client.as_mut() {
-        let default = c.ask(&Request::DefaultImage).and_then(|(reply, _)| match reply {
-            Reply::ImageId(id) => Ok(id),
+        let default = c.ask(&Request::Storage).and_then(|(reply, _)| match reply {
+            Reply::Storage { image, shared, .. } => {
+                storage = Some((image.clone(), shared));
+                Ok(image)
+            }
             _ => bail!("unexpected answer"),
         });
-        pinned = default.as_ref().ok().cloned();
         report("default image", default);
     }
     let (label, unit) =
@@ -66,13 +68,17 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
             } else {
                 dir.join("volume.json")
             };
-            let Some(volume) = Volume::load(&config)? else {
-                return Ok("disabled".into());
-            };
+            let volume = Volume::load(&config)?;
+            if worker {
+                let (_, shared) = storage.as_ref().context("cannot check the server's shared storage settings")?;
+                Volume::check_registration(volume.as_ref(), shared.as_ref().map(|(id, _)| id.as_str()))?;
+            }
+            let Some(volume) = volume else { return Ok("disabled".into()) };
             volume.check()?;
             Ok(format!("{} available", volume.path.display()))
         })(),
     );
+    let pinned = storage.map(|(image, _)| image);
     if worker {
         report(
             "local registration",

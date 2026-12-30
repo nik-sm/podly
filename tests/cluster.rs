@@ -126,6 +126,10 @@ exec {podman} \"$@\"
     }
 
     fn serve(&mut self, machine: &str, crash: &str) {
+        self.serve_with(machine, crash, &[]);
+    }
+
+    fn serve_with(&mut self, machine: &str, crash: &str, extra: &[&str]) {
         // A server that starts again must be where its workers look for it.
         let member = self.path(machine).join("cluster/client/server.json");
         let address = fs::read_to_string(&member).ok().and_then(|text| {
@@ -133,11 +137,8 @@ exec {podman} \"$@\"
         });
         let _ = fs::remove_file(&member);
         let image = std::env::var("PODLY_TEST_IMAGE").unwrap_or_else(|_| "localhost/podly-base".into());
-        self.start(
-            machine,
-            &["cluster", "init", "--image", &image, "--listen", address.as_deref().unwrap_or("127.0.0.1:0")],
-            crash,
-        );
+        let listen = address.as_deref().unwrap_or("127.0.0.1:0");
+        self.start(machine, &[&["cluster", "init", "--image", &image, "--listen", listen][..], extra].concat(), crash);
         wait("the server starts", || member.exists().then_some(()));
         wait("the server answers", || self.ask(machine, &["cluster", "status"]).status.success().then_some(()));
     }
@@ -147,14 +148,15 @@ exec {podman} \"$@\"
     }
 
     fn join_as(&self, server: &str, worker: &str, name: &str) {
-        let out = self.register(server, worker, name, "--no-start");
+        let out = self.register(server, worker, name, &["--no-start"]);
         assert!(out.status.success(), "{out:?}");
     }
 
-    fn register(&self, server: &str, worker: &str, name: &str, mode: &str) -> Output {
+    fn register(&self, server: &str, worker: &str, name: &str, options: &[&str]) -> Output {
         let invitation = self.run(server, &["cluster", "invite"]);
         let mut join = self
-            .command(worker, &["cluster", "join", mode, "--name", name])
+            .command(worker, &["cluster", "join", "--name", name])
+            .args(options)
             .env("XDG_CONFIG_HOME", self.path(worker).join("xdg"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -671,7 +673,7 @@ fn local_is_reserved_for_the_server_administrator() {
     let mut lab = Lab::new();
     lab.fake_default_image();
     lab.serve("s1", "");
-    let out = lab.register("s1", "oak", "local", "--no-start");
+    let out = lab.register("s1", "oak", "local", &["--no-start"]);
     let message = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && message.contains("reserved") && message.contains("--name"), "{message}");
     assert!(!message.contains("remove"));
@@ -696,7 +698,7 @@ fn a_revoked_worker_can_rejoin_without_waiting_for_a_drain() {
     wait("the server rejects the old registration", || {
         lab.log("oak").contains("podly cluster join --no-start").then_some(())
     });
-    let out = lab.register("s1", "oak", "oak", "--no-start");
+    let out = lab.register("s1", "oak", "oak", &["--no-start"]);
     let advice = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
     for text in ["cannot confirm", "Ctrl-C", "systemctl --user stop podly-worker.service", "podly cluster join"] {
@@ -883,6 +885,52 @@ fn cluster_doctor_requires_the_local_server_even_after_a_worker_joins() {
             assert!(server["detail"].as_str().unwrap().contains("podly worker doctor"), "{server}");
         }
     }
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn worker_doctor_checks_the_shared_volume_against_the_server() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    let out = lab.register("s1", "oak", "oak", &["--no-start", "--save", "--no-enforce-resource-limits"]);
+    assert!(out.status.success(), "{out:?}");
+    let doctor = |lab: &Lab, expected: bool| {
+        let result = lab
+            .command("oak", &["worker", "doctor", "--json"])
+            .env("XDG_CONFIG_HOME", lab.path("oak/xdg"))
+            .output()
+            .unwrap();
+        let checks: Vec<serde_json::Value> = serde_json::from_slice(&result.stdout).unwrap();
+        let shared = checks.iter().find(|c| c["name"] == "shared volume").unwrap();
+        assert_eq!(result.status.success(), expected, "{checks:?}");
+        assert_eq!(shared["ok"], expected, "{shared}");
+        if !expected {
+            let message = shared["detail"].as_str().unwrap();
+            assert!(message.contains("cluster join") && message.contains("--shared-data"), "{shared}");
+        }
+    };
+    doctor(&lab, true);
+    lab.kill("s1");
+    let share = lab.path("shared");
+    fs::create_dir(&share).unwrap();
+    let dir = share.to_str().unwrap();
+    lab.serve_with("s1", "", &["--shared-data", dir]);
+    doctor(&lab, false);
+    let out = lab.register("s1", "oak", "oak", &["--no-start", "--shared-data", dir]);
+    assert!(out.status.success(), "{out:?}");
+    doctor(&lab, true);
+
+    // A different volume can pass every local check.
+    let other = lab.path("other");
+    fs::create_dir(&other).unwrap();
+    lab.serve_with("s2", "", &["--shared-data", other.to_str().unwrap()]);
+    let settings = fs::read_dir(lab.path("oak/cluster/worker"))
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .find(|path| path.file_name().unwrap().to_string_lossy().starts_with("volume-"))
+        .unwrap();
+    fs::copy(lab.path("s2/cluster/server/volume.json"), settings).unwrap();
+    doctor(&lab, false);
 }
 
 #[test]
@@ -1073,7 +1121,7 @@ esac
     let install = |name: &str, failure: &str| {
         fs::create_dir_all(lab.path(name)).unwrap();
         fs::write(lab.path(name).join("fail"), failure).unwrap();
-        let out = lab.register("s1", name, name, "--install-services");
+        let out = lab.register("s1", name, name, &["--install-services"]);
         assert_eq!(out.status.success(), failure == "none", "{failure}: {out:?}");
         assert!(String::from_utf8_lossy(&out.stdout).contains("joined"));
     };
@@ -1696,20 +1744,9 @@ impl Lab {
         let share = self.path("shared");
         fs::create_dir(&share).unwrap();
         let dir = share.to_str().unwrap();
-        self.start("s1", &["cluster", "init", "--listen", "127.0.0.1:0", "--shared-data", dir], "");
-        wait("server starts", || self.ask("s1", &["cluster", "status"]).status.success().then_some(()));
-        let invitation = self.run("s1", &["cluster", "invite"]);
-        for (args, expected) in [(vec![], false), (vec!["--shared-data", dir], true)] {
-            let mut join = self
-                .command("oak", &["cluster", "join", "--no-start", "--name", "oak"])
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            writeln!(join.stdin.take().unwrap(), "{invitation}").unwrap();
-            let out = join.wait_with_output().unwrap();
+        self.serve_with("s1", "", &["--shared-data", dir]);
+        for (args, expected) in [(vec!["--no-start"], false), (vec!["--no-start", "--shared-data", dir], true)] {
+            let out = self.register("s1", "oak", "oak", &args);
             assert_eq!(out.status.success(), expected, "{out:?}");
         }
         share

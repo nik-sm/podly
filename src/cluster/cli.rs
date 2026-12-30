@@ -88,7 +88,8 @@ pub enum ClusterCommand {
         #[arg(long, value_name = "ADDRESS", default_value = "0.0.0.0:7312")]
         listen: String,
         /// Use an existing shared folder on every machine. Podly remembers the path.
-        /// Stop the server service before enabling shared storage.
+        /// Drain workers and stop the server before enabling shared storage.
+        /// Rejoin each worker with --shared-data DIR. Only new jobs get shared mounts.
         #[arg(long, value_name = "DIR")]
         shared_data: Option<PathBuf>,
     },
@@ -452,7 +453,8 @@ pub enum ConfigCommand {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum WorkerCommand {
-    /// Test the saved worker settings, including the runtime and GPUs. Check storage, server and service.
+    /// Test the saved worker settings, including the runtime and GPUs.
+    /// Check the server, service, local storage and shared volume identity.
     Doctor {
         /// Print JSON
         #[arg(long)]
@@ -1061,11 +1063,9 @@ impl Client {
                 }
             }
             ClusterCommand::Config { command: None } => {
-                let Reply::Storage { shared_output_gb, .. } = self.ask(&Request::Storage)?.0 else {
-                    bail!("unexpected answer")
-                };
-                match shared_output_gb {
-                    Some(gb) => println!("shared-output-gb {gb}"),
+                let Reply::Storage { shared, .. } = self.ask(&Request::Storage)?.0 else { bail!("unexpected answer") };
+                match shared {
+                    Some((_, gb)) => println!("shared-output-gb {gb}"),
                     None => println!("Shared storage is disabled"),
                 }
             }

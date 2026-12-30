@@ -36,7 +36,7 @@ use super::{Membership, digest};
 
 /// Change this with every change that another version would not understand.
 /// Different versions then refuse to talk to each other.
-const PROTOCOL: &[u8] = b"podly/14";
+const PROTOCOL: &[u8] = b"podly/15";
 /// How much one side sends at once, and how much a stranger may send.
 const LONGEST: u64 = 16 << 20;
 const STRANGER: u64 = 4 << 10;
@@ -421,7 +421,7 @@ mod tests {
     #[test]
     fn another_version_says_so() {
         let (error, seen) =
-            with_server(true, |address, id| connect(address.parse().unwrap(), id, b"podly/13").err().unwrap());
+            with_server(true, |address, id| connect(address.parse().unwrap(), id, b"podly/14").err().unwrap());
         assert!(format!("{error:#}").contains("another version of podly"), "{error:#}");
         assert!(seen.is_err());
     }

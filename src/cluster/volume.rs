@@ -97,6 +97,14 @@ impl Volume {
         Ok(())
     }
 
+    pub fn check_registration(local: Option<&Self>, remote_id: Option<&str>) -> Result<()> {
+        ensure!(
+            local.map(|v| v.id.as_str()) == remote_id,
+            "shared volume mismatch. If the server uses shared storage, run podly cluster join --no-start --shared-data DIR on the stopped worker with the local path to that volume"
+        );
+        Ok(())
+    }
+
     pub fn check(&self) -> Result<()> {
         self.check_at(&self.path).with_context(|| format!("check the shared volume at {}", self.path.display()))
     }

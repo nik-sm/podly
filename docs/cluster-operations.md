@@ -153,7 +153,14 @@ Podly removes the local Podly units and keeps job data, settings and linger. Use
 
 Mount the same shared filesystem on every machine. Pass `--shared-data DIR` to the server and to each joining machine. The local paths may differ. The operator supplies datasets in `DIR/data` or approves an agent mount for staging data.
 
-The server reads the shared folder setting at startup. To add shared storage to a running server service, run `systemctl --user stop podly-server.service` first. Repeat `podly cluster init --install-services` with the original `--listen` and `--image` settings and add `--shared-data DIR`. Podly checks the unit settings and the user service manager before saving the folder. The saved setting remains in effect if the service fails to start.
+To enable shared storage on an existing cluster, keep each machine’s original `PODLY_STATE_DIR`.
+
+1. Run `podly worker stop --drain --wait` on each worker while the server is still running. A worker with a different volume setting cannot confirm a drain.
+2. Stop the foreground server with Ctrl-C or run `systemctl --user stop podly-server.service`. Repeat `podly cluster init` with the original `--listen` and `--image` settings and add `--shared-data DIR`. For a service, include `--install-services` again. Podly checks the image before saving the folder. Service installation also checks the unit settings and user service manager. The saved setting remains in effect if the service fails to start.
+3. Run `podly cluster invite` on the server. On each stopped worker, run `podly cluster join --no-start --shared-data DIR` with the local path to the same volume and paste the invitation. Keep the existing registration.
+4. Run `podly worker doctor` on each worker. The check compares the saved volume ID with the server’s and verifies the local mount. After the checks pass, run `podly worker start`. Check `podly cluster workers` for online capacity.
+
+If the server already changed and a drain cannot complete, [stop the old supervisor](#rejoin-a-removed-worker), then follow steps 3 and 4. The worker handles the pending stop before offering capacity.
 
 Only jobs submitted after the server enables sharing get the following mounts. Jobs already in the queue keep their original settings.
 
