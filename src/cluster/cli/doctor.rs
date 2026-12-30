@@ -88,7 +88,7 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
                     c.ram_gb,
                     c.scratch_gb.map_or_else(|| "unbudgeted".to_owned(), |gb| format!("{gb} GB")),
                     counted(c.devices.len(), "GPU"),
-                    c.tags.into_iter().collect::<Vec<_>>().join(","),
+                    c.display_tags(),
                     if c.enforced {
                         "CPU and RAM enforcement requested"
                     } else {

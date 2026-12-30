@@ -34,7 +34,7 @@ pub struct Offer {
     /// Offer NVIDIA indices such as 0,2 or auto for all. Use none to withdraw GPUs. Jobs request a count.
     #[arg(long)]
     gpus: Option<String>,
-    /// Replace the custom tag list (repeatable). The worker keeps automatic tags.
+    /// Replace the custom tag list. Repeat --tag for each tag. Commas are literal. The worker keeps automatic tags.
     #[arg(long = "tag")]
     tags: Vec<String>,
     /// Allow jobs to exceed CPU and memory reservations. Use --save to remember this choice.

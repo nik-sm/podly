@@ -2,6 +2,22 @@
 use super::*;
 use crate::cluster::after::Pending;
 
+impl crate::cluster::placement::Capacity {
+    pub(super) fn display_tags(&self) -> String {
+        self.tags
+            .iter()
+            .map(|tag| {
+                if tag.contains([',', '"']) || tag.contains(char::is_control) {
+                    format!("{tag:?}")
+                } else {
+                    tag.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 impl Spec {
     pub(super) fn command_text(&self) -> Result<String> {
         if let Some(direct) = &self.runtime.direct {
@@ -363,7 +379,7 @@ pub(super) fn print_workers(workers: Vec<Worker>, json: bool) -> Result<()> {
                     },
                     format!("{}/{}", f.left.devices.len(), c.devices.len()),
                     if c.enforced { "enforced" } else { "accounting only" },
-                    c.tags.into_iter().collect::<Vec<_>>().join(","),
+                    c.display_tags(),
                 ),
                 _ => (String::new(), String::new(), String::new(), String::new(), "", String::new()),
             };

@@ -34,7 +34,7 @@ pub struct Request {
     /// Run on this worker only
     #[arg(long)]
     pub worker: Option<String>,
-    /// Require this tag on the worker (repeatable)
+    /// Require one tag on the worker. Repeat --tag for each tag. Commas are literal.
     #[arg(long = "tag")]
     pub tags: Vec<String>,
     /// Keep other jobs off the worker for the duration of this job

@@ -1299,6 +1299,8 @@ fn saved_worker_resources_and_job_requests_control_real_jobs() {
             "--save",
             "--tag",
             "build",
+            "--tag",
+            "cpp,rust",
             "--scratch-gb",
             "9",
             "--cpus",
@@ -1318,6 +1320,13 @@ fn saved_worker_resources_and_job_requests_control_real_jobs() {
     });
     assert_eq!(lab.log("oak").matches("reservations are not enforced").count(), 2);
     wait("worker advertises scratch capacity", || lab.run("s1", &["cluster", "workers"]).contains("9/9").then_some(()));
+    assert!(lab.run("s1", &["cluster", "workers"]).contains(r#""cpp,rust""#));
+    lab.run("s1", &["cluster", "submit", "--tag", "cpp,rust", "--cmd", "true", "--dry-run"]);
+    assert!(
+        !lab.ask("s1", &["cluster", "submit", "--tag", "cpp", "--tag", "rust", "--cmd", "true", "--dry-run"])
+            .status
+            .success()
+    );
     assert!(
         !lab.ask("s1", &["cluster", "submit", "--cmd", "true", "--scratch-gb", "10", "--dry-run"]).status.success()
     );

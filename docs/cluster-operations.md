@@ -65,7 +65,7 @@ podly worker start --cpus 2 --ram-gb 8 --scratch-gb 10 --tag build --save
 
 The worker and the job both use `--scratch-gb`. The worker offers a total budget. Each job reserves part of the budget. Without a budget, the scheduler ignores scratch requests. The worker checks free disk space independently. A zero budget excludes the default 1 GB request. The worker never enforces a disk quota.
 
-One or more `--tag` options replace the entire saved custom tag list for the run. The worker keeps automatic tags such as the CPU architecture. Add `--save` to store the new list.
+One or more `--tag` options replace the entire saved custom tag list for the run. Use `--tag cpp --tag rust` for two tags. The option `--tag cpp,rust` sets one tag containing a comma. The worker keeps automatic tags such as the CPU architecture. Add `--save` to store the new list.
 
 The worker tests CPU and memory enforcement in a real container. Hosts without delegated cgroups v2 support, including many AlmaLinux 8 installations, need explicit consent for accounting alone. The next command allows jobs to exceed reservations for this run. Add `--save` to remember that choice.
 

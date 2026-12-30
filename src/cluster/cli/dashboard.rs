@@ -218,7 +218,7 @@ fn worker_detail(w: &Worker, history: &History, now: Instant, width: usize) -> V
     rows.push(format!("Last contact {age}s ago. Charts cover ten minutes."));
     rows.extend(charts(w, history, now, width));
     if let Some(cap) = &w.capacity {
-        rows.push(format!("Tags   {}", cap.tags.iter().cloned().collect::<Vec<_>>().join(", ")));
+        rows.push(format!("Tags   {}", cap.display_tags()));
         for (index, device) in &cap.devices {
             rows.push(format!("GPU {index}   {}   {} MiB", device.model, device.memory_mib));
         }
