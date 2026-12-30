@@ -54,5 +54,8 @@ jobs:
       - name: Install cargo-mutants
         run: cargo install --locked cargo-mutants@27.1.0
       - name: Make small mistakes and expect a failing test for each
-        # Exit code 3 means that every mistake was noticed, some because a test did not end.
-        run: cargo mutants -j 3 || [ $? = 3 ]
+        # A timeout gives exit code 3 even when another mutant survived.
+        run: |
+          cargo mutants -j 3 || {
+            [ "$?" = 3 ] && [ -f mutants.out/missed.txt ] && [ ! -s mutants.out/missed.txt ]
+          }
