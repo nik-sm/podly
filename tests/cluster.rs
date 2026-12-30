@@ -859,6 +859,50 @@ fn a_temporary_packing_error_does_not_report_lost_results() {
 
 #[test]
 #[ignore = "requires rootless Podman and the podly base image"]
+fn required_outputs_remain_accessible_and_executable_without_following_links() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    for (name, closed) in [("root", "output"), ("nested", "output/pkg")] {
+        let id = lab.id(name);
+        let script = format!(
+            "mkdir output/pkg; echo abc >output/pkg/file; cp /bin/true output/pkg/app;
+             chmod 111 output/pkg/app; ./output/pkg/app; chmod 000 {closed}"
+        );
+        lab.run("s1", &["cluster", "submit", "--force", "--id", &id, "--require-output", "pkg/file", "--cmd", &script]);
+        let out = lab.collect("s1", name, name);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(fs::read(lab.path(name).join("pkg/file")).unwrap(), b"abc\n");
+        // Execute both copies in the producer image, even on a host with a different libc.
+        lab.run(
+            "s1",
+            &[
+                "cluster",
+                "submit",
+                "--after",
+                &format!("{id}/pkg"),
+                "--input",
+                lab.path(name).join("pkg/app").to_str().unwrap(),
+                "--cmd",
+                "./input/pkg/app; ./input/app; grep -qx abc input/pkg/file",
+                "--wait",
+            ],
+        );
+    }
+    for script in [
+        "mkdir -p tmp/pkg; touch tmp/pkg/file; rmdir output; ln -s tmp output",
+        "mkdir output/dir; touch output/dir/file; ln -s dir output/pkg",
+        "mkdir output/pkg; touch output/real; ln -s ../real output/pkg/file",
+    ] {
+        let out = lab.ask("s1", &["cluster", "submit", "--require-output", "pkg/file", "--cmd", script, "--wait"]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("missing required output"), "{out:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
 fn files_travel_with_a_job_and_back() {
     let mut lab = Lab::new();
     lab.serve("s1", "");

@@ -667,7 +667,9 @@ pub fn results(folder: &Path) -> Result<(Capture, Vec<String>)> {
             }
         } else if kind.is_file() {
             if File::open(path).is_err() {
-                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+                // Capture reads the executable bit after reopening the file.
+                let mode = entry.metadata()?.permissions().mode();
+                fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o400))?;
             }
             files.push((name, path.to_owned()));
         } else {
@@ -863,7 +865,7 @@ mod tests {
         for (name, text) in [("a", "same"), ("deep/b", "same"), ("deep/run", "program"), ("nothing", "")] {
             fs::write(folder.join(name), text).unwrap();
         }
-        fs::set_permissions(folder.join("deep/run"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(folder.join("deep/run"), fs::Permissions::from_mode(0o111)).unwrap();
         symlink("../a", folder.join("deep/link")).unwrap();
         // What a careless or a bad job could leave.
         symlink("/etc/passwd", folder.join("outside")).unwrap();
@@ -890,6 +892,8 @@ mod tests {
         let copy = dir.path().join("copy");
         fs::create_dir(&copy).unwrap();
         files.unpack(&sent, &copy).unwrap();
+        assert_ne!(copy.join("deep/run").metadata().unwrap().permissions().mode() & 0o111, 0);
+        assert_eq!(copy.join("secret").metadata().unwrap().permissions().mode() & 0o111, 0);
         let (again, problems) = results(&copy).unwrap();
         assert_eq!((again.tree, problems), (sent.clone(), vec![]));
         assert!(files.unpack(&sent, &copy).is_err(), "nothing is overwritten");

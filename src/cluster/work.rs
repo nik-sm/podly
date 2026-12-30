@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::{self, File, TryLockError},
     io::{Read, Seek, SeekFrom},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Child,
     sync::{
@@ -88,16 +89,20 @@ struct Preparing {
 
 fn regular_output(root: &Path, name: &str) -> bool {
     let mut path = root.to_owned();
-    if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        return false;
-    }
     for part in name.split('/') {
-        path.push(part);
-        if !path.symlink_metadata().is_ok_and(|m| !m.is_symlink()) {
+        // The job has ended. Restore traversal only on real parent directories.
+        let Ok(parent) = path.symlink_metadata() else { return false };
+        if !parent.is_dir() {
             return false;
         }
+        if parent.permissions().mode() & 0o100 == 0
+            && fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).is_err()
+        {
+            return false;
+        }
+        path.push(part);
     }
-    path.is_file()
+    path.symlink_metadata().is_ok_and(|file| file.is_file())
 }
 
 fn is_running(child: &mut Child) -> bool {
