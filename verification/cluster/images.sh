@@ -20,7 +20,7 @@ mkdir project context
 "$bin" cluster serve --listen 127.0.0.1:0 >server.log 2>&1 &
 server=$!
 for i in {1..100}; do "$bin" cluster status &>/dev/null && break; sleep .1; done
-"$bin" cluster invite | PODLY_STATE_DIR="$root/worker" "$bin" cluster join --name images
+"$bin" cluster invite | PODLY_STATE_DIR="$root/worker" "$bin" cluster join --no-start --name images
 (cd project && "$bin" tmp --offline --cluster -- true)
 sockets=("$root"/server/cluster/server/agents/*)
 export PODLY_CLUSTER_DIR="${sockets[0]}"

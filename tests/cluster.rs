@@ -133,7 +133,7 @@ exec {podman} \"$@\"
 
     fn join(&self, server: &str, worker: &str) {
         let invitation = self.run(server, &["cluster", "invite"]);
-        let mut join = self.command(worker, &["cluster", "join", "--name", worker]);
+        let mut join = self.command(worker, &["cluster", "join", "--no-start", "--name", worker]);
         let mut join = join.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         writeln!(join.stdin.take().unwrap(), "{invitation}").unwrap();
         assert!(join.wait().unwrap().success());
@@ -883,7 +883,7 @@ impl Lab {
         let invitation = self.run("s1", &["cluster", "invite"]);
         for (args, expected) in [(vec![], false), (vec!["--shared-data", dir], true)] {
             let mut join = self
-                .command("oak", &["cluster", "join", "--name", "oak"])
+                .command("oak", &["cluster", "join", "--no-start", "--name", "oak"])
                 .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -1484,4 +1484,30 @@ sleep .1"#,
         &["cluster", "submit", "--worktree", repo.to_str().unwrap(), "--cmd", "test ! -f worktree/generated"],
     );
     lab.run("s1", &["cluster", "wait", &clean]);
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn on_the_server_join_runs_a_worker_without_replacing_the_admin() {
+    let mut lab = Lab::new();
+    lab.start("s1", &["cluster", "init", "--listen", "127.0.0.1:0"], "");
+    wait("the server answers", || lab.ask("s1", &["cluster", "status"]).status.success().then_some(()));
+    let invite = lab.run("s1", &["cluster", "invite"]);
+    let mut worker = lab
+        .command("s1", &["cluster", "join", "--name", "local-oak", "--accounting-only", "--cpus", "2", "--save"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    writeln!(worker.stdin.take().unwrap(), "{invite}").unwrap();
+    lab.running.push(("local-oak".into(), worker));
+    wait("worker online", || lab.run("s1", &["cluster", "workers"]).contains("online").then_some(()));
+    let id = lab.run("s1", &["cluster", "submit", "--cmd", "echo hello"]);
+    lab.run("s1", &["cluster", "wait", &id]);
+    assert_eq!(lab.run("s1", &["cluster", "logs", &id]), "hello");
+    lab.run("s1", &["worker", "stop", "--drain", "--wait"]);
+    let config = fs::read_to_string(lab.path("s1/cluster/worker/settings.json")).unwrap();
+    let data: serde_json::Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(data["cpus"], 2);
+    assert_eq!(data["accounting_only"], true);
 }

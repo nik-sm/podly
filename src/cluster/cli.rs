@@ -60,7 +60,15 @@ pub enum ClusterCommand {
         context: PathBuf,
     },
     /// Run the server of a cluster here, until you stop it
-    Serve {
+    ///
+    /// In another terminal run podly cluster invite. Paste the invitation at
+    /// the prompt on each worker, or pipe it to a local worker.
+    #[command(
+        visible_alias = "serve",
+        after_help = "On this server in a second terminal:
+  podly cluster invite | podly cluster join --name oak"
+    )]
+    Init {
         /// Local image to pin for jobs without --image
         #[arg(long, default_value = "localhost/podly-base")]
         image: String,
@@ -76,11 +84,20 @@ pub enum ClusterCommand {
     Config(ConfigCommand),
     /// Print an invitation for all machines that join in the next ten minutes
     Invite,
-    /// Join a cluster. Asks for an invitation
+    /// Register this machine and start a foreground worker
     ///
-    /// This machine can then look at all jobs, and run some with `podly worker
-    /// run`. Only the machine of the server can submit and cancel jobs.
+    /// Paste the line from podly cluster invite at the prompt. The invitation
+    /// works for ten minutes on any number of machines. Podly saves a separate
+    /// credential on each machine. Use podly worker start on later runs.
     Join {
+        /// Register this machine without starting the worker
+        #[arg(long)]
+        no_start: bool,
+        /// Remember these worker settings for later runs
+        #[arg(long)]
+        save: bool,
+        #[command(flatten)]
+        offer: super::resources::Offer,
         /// Name in the cluster (default: the host name)
         #[arg(long)]
         name: Option<String>,
@@ -421,11 +438,19 @@ pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
     }
     let client = folder(state, "client")?;
     match command {
-        ClusterCommand::Serve { listen, shared_data, image } => {
+        ClusterCommand::Init { listen, shared_data, image } => {
             start_server(&folder(state, "server")?, &client, &listen, env, shared_data.as_deref(), &image)?
         }
-        ClusterCommand::Join { name, shared_data } => {
-            join(&folder(state, "worker")?, &client, &name.unwrap_or_else(|| env.hostname()), shared_data.as_deref())?;
+        ClusterCommand::Join { name, shared_data, no_start, offer, save } => {
+            let dir = folder(state, "worker")?;
+            join(&dir, &client, &name.unwrap_or_else(|| env.hostname()), shared_data.as_deref())?;
+            if !no_start {
+                worker(WorkerCommand::Run { offer, save }, state)?;
+            } else if save {
+                let offer = offer.resolve(&dir)?;
+                offer.capacity()?;
+                offer.save(&dir)?;
+            }
         }
         command => return Client::open(&client)?.run(command),
     }
@@ -622,7 +647,7 @@ impl ResultsLine {
 
 impl Client {
     fn open(folder: &Path) -> Result<Self> {
-        let text = fs::read(folder.join("server.json")).context("this machine is not part of a cluster. Start one with `podly cluster serve`, or join with `podly cluster join`")?;
+        let text = fs::read(folder.join("server.json")).context("this machine is not part of a cluster. Start one with `podly cluster init`, or join with `podly cluster join`")?;
         Ok(Self(serde_json::from_slice(&text)?))
     }
 
@@ -699,7 +724,7 @@ impl Client {
                     print_lines(&self.status(all)?, false, json)?;
                 }
             }
-            ClusterCommand::Serve { .. } | ClusterCommand::Join { .. } => bail!("not a request"),
+            ClusterCommand::Init { .. } | ClusterCommand::Join { .. } => bail!("not a request"),
         }
         Ok(0)
     }

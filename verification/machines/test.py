@@ -63,7 +63,7 @@ END
             raise AssertionError(f"{late}\n{self.do('tail -20 worker.log')}")
 
     def join(self, server):
-        self.do("podly cluster join", text=server.do("podly cluster invite") + "\n")
+        self.do("podly cluster join --no-start", text=server.do("podly cluster invite") + "\n")
 
     def submit(self, name, seconds):
         """The job gets a file with its name, and leaves one with twice its name."""
@@ -136,7 +136,7 @@ def shared_volume(podly):
         oak.start(f"podly cluster serve --image {IMAGE} --shared-data /export", "server.log")
         wait("server online", lambda: oak.machine.ask("podly cluster status", user="dev")[0] == 0)
         oak.do("echo data >/export/data/example")
-        elm.do("podly cluster join --shared-data /mnt/jobs", text=oak.do("podly cluster invite") + "\n")
+        elm.do("podly cluster join --no-start --shared-data /mnt/jobs", text=oak.do("podly cluster invite") + "\n")
         elm.work()
         oak.do("""podly cluster submit --force --id writer --cmd 'cat /shared/data/example > /shared-output/file'""")
         wait("writer succeeds", lambda: oak.state("writer") == "succeeded")
