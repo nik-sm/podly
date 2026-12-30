@@ -203,6 +203,19 @@ impl Server {
 }
 
 impl Server {
+    pub fn replaceable(&self, replaces: &str, spec: &Spec) -> Result<Job> {
+        let old = self.latest(replaces)?;
+        ensure!(old.id == replaces, "{replaces} was already replaced by {}", old.id);
+        let queued = self.waits(&old);
+        let lost = self.lost(&old)?;
+        ensure!(
+            queued || lost || old.end.as_ref().is_some_and(|e| e.outcome != Outcome::Succeeded),
+            "cannot replace a running or successful job"
+        );
+        self.pending(&spec.after, Some(replaces))?;
+        Ok(old)
+    }
+
     /// Commit the old job's end, replacement and place with the new job.
     /// A grant competing with this request takes the same server lock.
     pub fn replace(&mut self, server: &str, id: &str, replaces: &str, spec: &Spec) -> Result<()> {
@@ -212,15 +225,8 @@ impl Server {
         if self.store.get(id)?.is_some() {
             return self.submit(server, id, &encoded);
         }
-        let mut old = self.latest(replaces)?;
-        ensure!(old.id == replaces, "{replaces} was already replaced by {}", old.id);
+        let mut old = self.replaceable(replaces, spec)?;
         let queued = self.waits(&old);
-        let lost = self.lost(&old)?;
-        ensure!(
-            queued || lost || old.end.as_ref().is_some_and(|e| e.outcome != Outcome::Succeeded),
-            "cannot replace a running or successful job"
-        );
-        self.pending(&spec.after, Some(replaces))?;
         let new = Job {
             id: id.into(),
             server: server.into(),
