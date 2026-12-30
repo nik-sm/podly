@@ -456,6 +456,14 @@ fn spec(input: Option<Content>) -> String {
     serde_json::to_string(&Spec { timeout: Some(1), input, ..Default::default() }).unwrap()
 }
 
+fn wait_for_deletion(service: &Service, list: &Content) {
+    let start = Instant::now();
+    while service.using.try_write().is_none_or(|_using| service.files.have(list).unwrap() > 0) {
+        assert!(start.elapsed() < Duration::from_secs(10), "the files are still there");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn files_stay_as_long_as_a_job_needs_them() {
     let dir = tempfile::tempdir().unwrap();
@@ -513,11 +521,7 @@ fn files_stay_as_long_as_a_job_needs_them() {
         ask(&admin, Request::Clean { logs: false, dry_run: false, shared: false, job: "a".into() }).unwrap(),
         Reply::Cleaned { logs: false, server: true, shared: false }
     ));
-    let start = Instant::now();
-    while service.using.try_write().is_none() || service.files.have(&made).unwrap() > 0 {
-        assert!(start.elapsed() < Duration::from_secs(10), "the files are still there");
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_deletion(&service, &made);
     assert!(!is_there(&first) && !is_there(&made) && is_there(&second));
     assert_eq!(results("a").unwrap().list, None);
     assert!(matches!(deliver(&oak, &made, "").unwrap(), Reply::Done));
@@ -532,6 +536,37 @@ fn files_stay_as_long_as_a_job_needs_them() {
     service.server.lock().store.put(&live).unwrap();
     fs::remove_dir_all(dir.path().join("files").join(second.hash.split_at(2).0)).unwrap();
     assert!(service.sweep_now(None).is_err() && is_there(&orphan));
+}
+
+#[test]
+fn a_successor_can_reclaim_files_without_the_original_inputs() -> Result<()> {
+    let mut job = {
+        let dir = tempfile::tempdir()?;
+        let old = service(dir.path());
+        let worker = member(&old, "previous", Role::Machine);
+        let input = store(&old, &[("source", "old bytes")]);
+        old.submit(None, false, old.key.id.clone(), "build".into(), spec(Some(input)))?;
+        work(&old, &worker, sync(1)).0.remove(0)
+    };
+
+    // The worker delivers to the successor. Only the original server had the inputs.
+    let dir = tempfile::tempdir()?;
+    let s = service(dir.path());
+    let worker = member(&s, "oak", Role::Machine);
+    job.end = Some(End::failed("build failed"));
+    work(&s, &worker, Sync { former: vec!["previous".into()], news: vec![job], ..sync(0) });
+    let output = store(&s, &[("report", "compiler errors")]);
+    s.deliver(&worker, "build".into(), output.clone(), String::new())?;
+    let orphan = store(&s, &[("unclaimed", "interrupted upload")]);
+    drop(s);
+
+    let s = service(dir.path());
+    s.sweep_now(None)?;
+    assert_eq!(s.files.have(&orphan)?, 0);
+    assert!(s.files.complete(&output)?.is_some());
+    assert!(matches!(s.clean("build".into(), false, false, false)?, Reply::Cleaned { server: true, .. }));
+    wait_for_deletion(&s, &output);
+    Ok(())
 }
 
 #[test]
