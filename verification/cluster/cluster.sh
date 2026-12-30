@@ -21,6 +21,7 @@ workers=1
 for fault in retarget adopt regrant sendFirst startFirst relaunch oldServer oldWorker; do
     cluster "$fault" '{1,2}' '{1,2}' 'INVARIANT Once' 12
 done
+cluster unreadable '{1,2}' '{1,2}' 'INVARIANT Over' 12
 cluster concludeEarly '{1,2}' '{1,2}' 'INVARIANT Over' 12
 for fault in guess cancelFinal; do
     cluster "$fault" '{1,2}' '{1,2}' 'INVARIANT Never' 12
@@ -62,11 +63,11 @@ run_tlc Placement Spec 'INVARIANT Capacity' 12 'CONSTANT Fault = "forget"'
 run_tlc Placement Spec 'INVARIANT Distinct' 12 'CONSTANT Fault = "gpu"'
 run_tlc Placement Spec 'INVARIANT Protected' 12 'CONSTANT Fault = "bypass"'
 run_tlc Drain Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
-for fault in late cancel early restart stale unlocked; do
+for fault in late cancel early restart stale unlocked localOnly; do
     run_tlc Drain Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Workspace Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
-for fault in overlap reuse failed; do
+for fault in overlap reuse failed forgetRecovered; do
     run_tlc Workspace Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Affinity Spec 'INVARIANT Safe
@@ -77,4 +78,8 @@ done
 run_tlc Recovery Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
 for fault in copy partial wait; do
     run_tlc Recovery Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
+done
+run_tlc Membership Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
+for fault in keep ignore; do
+    run_tlc Membership Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done

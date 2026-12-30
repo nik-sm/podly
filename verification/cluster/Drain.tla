@@ -15,8 +15,12 @@ Stop ==
     /\ UNCHANGED <<state,late,canceled,pending,supervisor>>
 Grant(j) ==
     /\ state[j] = "queued" /\ (mode = "run" \/ Fault = "late")
-    /\ state' = [state EXCEPT ![j] = "granted"]
+    /\ state' = [state EXCEPT ![j] = "inTransit"]
     /\ late' = (mode # "run") /\ UNCHANGED <<mode,canceled,pending,supervisor>>
+Receive(j) ==
+    /\ supervisor /\ state[j] = "inTransit"
+    /\ state' = [state EXCEPT ![j] = "granted"]
+    /\ UNCHANGED <<mode,late,canceled,pending,supervisor>>
 Start(j) ==
     /\ state[j] = "granted" /\ (mode # "cancel" \/ Fault = "cancel")
     /\ state' = [state EXCEPT ![j] = "running"]
@@ -26,8 +30,13 @@ End(j) ==
     /\ state' = [state EXCEPT ![j] = "finished"]
     /\ UNCHANGED <<mode,late,canceled,pending,supervisor>>
 Done == \A j \in Jobs : state[j] \in {"queued","finished"}
+LocalEmpty == \A j \in Jobs : state[j] \in {"queued","finished","inTransit"}
+\* Only the supervisor can certify a complete final exchange. Stop can
+\* observe that certificate after the supervisor has released the lock.
 Quit ==
-    /\ mode \in {"cancel","drain"} /\ (Done \/ Fault = "early" \/ (~supervisor /\ Fault = "unlocked"))
+    /\ mode \in {"cancel","drain"}
+    /\ (supervisor /\ Done) \/ Fault = "early" \/ (~supervisor /\ Fault = "unlocked")
+       \/ (~supervisor /\ LocalEmpty /\ Fault = "localOnly")
     /\ mode' = "stopped" /\ UNCHANGED <<state,late,canceled,pending,supervisor>>
 \* Automatic starts after a crash or reboot retain an operator stop. Only
 \* an explicit start clears a completed stop.
@@ -49,7 +58,7 @@ Delayed ==
     /\ pending /\ pending' = FALSE
     /\ late' = (late \/ (mode # "run" /\ Fault = "stale"))
     /\ UNCHANGED <<state,mode,canceled,supervisor>>
-Next == Crash \/ Offer \/ Delayed \/ Boot \/ Resume \/ Stop \/ Quit \/ \E j \in Jobs : Grant(j) \/ Start(j) \/ End(j)
+Next == Crash \/ Offer \/ Delayed \/ Boot \/ Resume \/ Stop \/ Quit \/ \E j \in Jobs : Grant(j) \/ Receive(j) \/ Start(j) \/ End(j)
 Spec == Init /\ [][Next]_vars
 Safe == ~late /\ ~canceled /\ (mode = "stopped" => Done)
 =============================================================================

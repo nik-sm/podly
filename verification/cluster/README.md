@@ -2,10 +2,10 @@
 
 The rules of the [cluster](../../docs/cluster-design.md) for starting a job at most once.
 
-- [Cluster.tla](Cluster.tla) defines every step of the servers and workers, and every failure. TLC visits all states of a small cluster: two workers, two servers one after the other, one job, one cancellation and an old copy of the job list. It then removes each rule once and must find a counterexample.
+- [Cluster.tla](Cluster.tla) models the steps that can change permission to start a job or report an outcome. TLC visits all states of a small cluster: two workers, two servers one after the other, one job, one cancellation and an old copy of the job list. The script also checks that TLC finds a counterexample for each fault.
 - [src/cluster](../../src/cluster/mod.rs) is the real code. [Its tests](../../src/cluster/tests.rs) take it through the same cluster, with real SQLite databases, and must reach exactly as many states. Both read the numbers in [states.txt](states.txt). Equal counts can detect some changes. Equal counts alone cannot prove that both models have the same transitions.
 - [The crash tests](../../tests/cluster.rs) run real processes and containers, and kill them at each step and at random moments. Each script adds a line to a file that Podly does not know. So the tests can compare what Podly says with what really happened.
-- `cargo mutants` puts small mistakes into the rules. A test must notice each one.
+- `cargo mutants` changes one expression at a time in the [configured modules](../../.cargo/mutants.toml). The default selection covers storage, scheduling, transfer helpers and the core protocol. The process tests cover worker supervision and request handling.
 
 ```sh
 ./verification/check.sh cluster        # the model, under a minute
@@ -43,7 +43,6 @@ If you change a rule, change the model first. TLC then reports the new number of
 | The permission to launch is only in memory. A restarted worker does not get it back | Second start | `relaunch`, 10 |
 | A worker reports an end only when no launcher and no process is left | A job runs after its end | `concludeEarly`, 9 |
 | "Not started" needs proof. An empty process list is no proof | A false "not started" | `guess`, 11 |
-| A retry names its original server | Second start | `retarget` |
 | Only the server that accepted a job can cancel it for good | A false "not started" | `cancelFinal`, 10 |
 | A late report never replaces a result | A result disappears | `overwrite`, 10 |
 
@@ -64,7 +63,7 @@ If you change a rule, change the model first. TLC then reports the new number of
 |---|---|
 | `origin` | `Job::server`. Every record names the server that accepted the job |
 | `rows`, `copies` | The table `jobs` of a server, and of a worker's copy of the list |
-| `grants` | `Server::granted`, sent only after `Server::grant` has returned |
+| `grants` | The scheduler sends assignments through `Server::held` after `Server::assign` or `Server::assign_build` commits |
 | `said` | The records in a worker's journal. `Server::learn` adds them to the list, if the worker proves that it had the job |
 | `Read` | `Server::learn` with a record from a copy. It does not say how a job ended |
 | `key` | The digest of the worker's token. `Journal::join` makes a token, and `Journal::joined` puts it to use |
@@ -80,11 +79,12 @@ The cluster check also runs the following models and verifies counterexamples wi
 | Model | Rules |
 |---|---|
 | [Depends](Depends.tla) | Dependencies, replacement, queue order and recovery |
+| [Membership](Membership.tla) | Recovery after worker removal, renaming and name reuse |
 | [Recovery](Recovery.tla) | Former assignments, partial journal reports and lost results |
 | [Placement](Placement.tla) | Worker capacity, exclusive GPUs and reservations |
 | [Affinity](Affinity.tla) | Bounded preference for the previous build worker |
-| [Workspace](Workspace.tla) | Serial builds and reuse after success |
-| [Drain](Drain.tla) | Cancellation, durable stop requests, delayed reports and explicit restart |
+| [Workspace](Workspace.tla) | Serial builds across recovery and reuse after success |
+| [Drain](Drain.tla) | Assignments in transit, cancellation, acknowledgement and explicit restart |
 | [Volume](Volume.tla) | Shared volume identity, interrupted preparation and mount changes before launch |
 
 The volume model assumes the mount stays stable while Podman creates the container. The models use small clusters and abstract file contents. The [virtual machines](../machines/test.py) exercise real transfers, network storage, services, reboots, power loss and disconnection. A virtual power failure cannot reproduce every physical disk failure.

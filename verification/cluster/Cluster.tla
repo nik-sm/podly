@@ -113,7 +113,9 @@ Launch(x,j) ==
 \* this folder, no launcher may be left, and no process of the job.
 Conclude(x,j) ==
     /\ jobs[x][j].key # 0 /\ jobs[x][j].end = "none" /\ <<x,j>> \notin permit
-    /\ (<<x,j>> \notin flight /\ proc[x][j] # "running") \/ Fault = "concludeEarly"
+    \* An unreadable launch lock supplies no evidence. A failed observation
+    \* leaves the state unchanged. Only the faulty observer can skip the lock.
+    /\ ((<<x,j>> \notin flight \/ Fault = "unreadable") /\ proc[x][j] # "running") \/ Fault = "concludeEarly"
     /\ \/ Write(x,j,jobs[x][j].key,"failed")
        \/ proc[x][j] = "ok" /\ Write(x,j,jobs[x][j].key,"ok")
        \/ Fault = "guess" /\ Write(x,j,jobs[x][j].key,"not started")
