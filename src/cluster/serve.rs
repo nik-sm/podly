@@ -663,6 +663,9 @@ impl Service {
         let mut settings: Spec = serde_json::from_str(&spec).context("cannot understand the job")?;
         settings.resources.check()?;
         settings.runtime.check()?;
+        if settings.runtime.mounts.iter().any(|mount| mount.starts_with("shared")) {
+            ensure!(self.volume.is_some(), "shared mounts require a cluster configured with --shared-data");
+        }
         settings.workspace()?;
         ensure!(
             !settings.command_file || (settings.bash && settings.input.is_some() && settings.script.is_empty()),

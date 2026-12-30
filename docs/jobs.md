@@ -27,7 +27,7 @@ podly cluster submit --cpus 2 --ram-gb 6 --time-limit 30m --wait \
 
 Use `--gpus` for whole GPUs, `--gpu-model` for a model such as L4 and `--gpu-memory-gb` for minimum memory per GPU. Use `--worker` or repeated `--tag` options to select workers. Use `--exclusive` to run alone on a worker. Use `--scratch-gb` to reserve local space on workers with a scratch budget. A scratch reservation affects scheduling. A job can exceed the reservation.
 
-A busy worker counts as a match. When no online worker can run the job, submission and resubmission fail. Use `--dry-run` to check permissions, dependencies, local inputs and worker offers without uploading files. The preview lists matching workers and names any known failed dependency. A preview reserves no capacity. Use `--force` to queue despite the warning. Forced jobs can wait indefinitely.
+A busy worker counts as a match. When no online worker can run the job, submission and resubmission fail. Use `--dry-run` to check permissions, dependencies, local inputs and worker offers without uploading files. The preview counts local files and bytes separately from dependencies. The preview lists matching workers and names any known failed dependency. A preview reserves no capacity. Use `--force` to queue despite the warning. Forced jobs can wait indefinitely.
 
 ## Scripts and files
 
@@ -56,7 +56,7 @@ b=$(podly cluster submit --after "$build_id/app" --cmd './input/app | grep ready
 podly cluster wait "$a" "$b" --timeout 60s
 ```
 
-Each `--after` requires success. A bare ID transfers no files. A path selects a file or directory relative to `output/`. A suffix after a colon chooses a new name under `input/`. Repeat the option for several inputs. Podly rejects duplicate names. A failed upstream job blocks downstream jobs. A missing requested file fails a waiting consumer. Use `--require-output app` to fail the producer if `output/app` is missing. The option takes a path relative to `output/`.
+Each `--after` requires success. A bare ID transfers no files. A path selects a file or directory relative to `output/`. For example, `--after ID/bin/app` copies `output/bin/app` to `input/app`. The suffix in `--after ID/bin/app:runner` changes the destination to `input/runner`. Repeat the option for several inputs. Podly rejects duplicate names. A failed upstream job blocks downstream jobs. A missing requested file fails a waiting consumer. Use `--require-output app` to fail the producer if `output/app` is missing. The option takes a path relative to `output/`.
 
 ## Reuse a build directory
 

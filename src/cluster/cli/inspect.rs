@@ -404,6 +404,7 @@ pub(super) struct Preview<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) error: Option<String>,
     pub(super) pending: Option<Pending>,
+    pub(super) after: Vec<crate::cluster::after::After>,
     resources: &'a crate::cluster::placement::Request,
     files: usize,
     bytes: u64,
@@ -422,6 +423,7 @@ impl<'a> Preview<'a> {
     ) -> Self {
         let mut info = Self {
             pending: None,
+            after: Vec::new(),
             error: None,
             resources,
             files: tree.files().count(),
@@ -480,7 +482,7 @@ impl<'a> Preview<'a> {
             println!("{}", serde_json::to_string(self)?);
         } else {
             println!(
-                "{}, {}. {}, {} GB RAM, {} GB scratch, {}.",
+                "Local inputs: {}, {}. {}, {} GB RAM, {} GB scratch, {}.",
                 counted(self.files, "file"),
                 size(self.bytes),
                 counted(self.resources.cpus, "CPU"),
@@ -488,6 +490,14 @@ impl<'a> Preview<'a> {
                 self.resources.scratch_gb,
                 counted(self.resources.gpus, "GPU")
             );
+            for dependency in &self.after {
+                let source = String::from(dependency.clone());
+                if let Some(name) = dependency.target() {
+                    println!("After {source} → input/{name}");
+                } else {
+                    println!("After {source} succeeds");
+                }
+            }
             match &self.pending {
                 Some(Pending::Blocked(id)) => {
                     println!("Blocked by job {id}. Resubmit the failed dependency before the job can run.")

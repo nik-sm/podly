@@ -63,6 +63,9 @@ impl Client {
             ensure!(options.arguments.is_empty(), "arguments after -- need --entrypoint or --image-entrypoint");
         }
         spec.runtime.check()?;
+        if spec.runtime.mounts.iter().any(|mount| mount.starts_with("worktree:")) {
+            ensure!(options.worktree.is_some(), "--mount worktree:/path requires --worktree DIR");
+        }
         match (options.cmd, options.script) {
             (Some(cmd), None) => {
                 spec.bash = true;
@@ -118,25 +121,22 @@ impl Client {
             let resources = spec.resources.clone();
             let mut info = inspect::Preview::new(&resources, &capture.tree, self.workers()?);
             let problem = info.problem();
-            if options.dry_run {
-                info.pending = self.submit(&id, spec, capture, true)?;
-                if let Some(reason) = problem {
-                    if options.force {
-                        eprintln!("Warning: {reason}. The job may wait indefinitely.");
-                    } else {
-                        let message = format!("{reason}. Use --force to queue anyway.");
-                        eprintln!("{message}");
-                        info.error = Some(message);
-                    }
-                }
-                info.show(options.json)?;
-                return Ok(i32::from(info.error.is_some()));
-            }
             if let Some(reason) = problem {
-                if !options.force {
+                if options.force {
+                    eprintln!("Warning: {reason}. The job may wait indefinitely.");
+                } else if options.dry_run {
+                    let message = format!("{reason}. Use --force to queue anyway.");
+                    eprintln!("{message}");
+                    info.error = Some(message);
+                } else {
                     bail!("{reason}. Use --force to queue anyway.");
                 }
-                eprintln!("Warning: {reason}. The job may wait indefinitely.");
+            }
+            if options.dry_run {
+                info.after = spec.after.clone();
+                info.pending = self.submit(&id, spec, capture, true)?;
+                info.show(options.json)?;
+                return Ok(i32::from(info.error.is_some()));
             }
         }
         self.submit(&id, spec, capture, false)?;
@@ -172,8 +172,8 @@ impl Client {
         mut capture: Capture,
         preview: bool,
     ) -> Result<Option<crate::cluster::after::Pending>> {
-        let list = tempfile::NamedTempFile::new()?;
-        spec.input = if capture.tree.0.is_empty() { None } else { Some(capture.save(list.path())?) };
+        let list = (!capture.tree.0.is_empty()).then(tempfile::NamedTempFile::new).transpose()?;
+        spec.input = list.as_ref().map(|file| capture.save(file.path())).transpose()?;
         let spec = serde_json::to_string(&spec)?;
         let request = Request::Submit { preview, server: self.0.server.clone(), job: id.into(), spec };
         if preview {
@@ -181,7 +181,7 @@ impl Client {
             return Ok(pending);
         }
         let mut upload = Upload::new(capture);
-        for _ in 0..5 {
+        for attempt in 0..=5 {
             match ask(&mut self.0, &request, &[]) {
                 Err(e) if e.is::<crate::cluster::link::Unanswered>() => {
                     bail!(
@@ -192,10 +192,10 @@ impl Client {
                 Err(e) => return Err(e),
                 Ok((Reply::Refused(why), _)) => bail!("{why}"),
                 Ok((Reply::Done, _)) => return Ok(None),
-                Ok((Reply::Missing, _)) => {}
+                Ok((Reply::Missing, _)) if attempt < 5 => self.send(&mut upload)?,
+                Ok((Reply::Missing, _)) => break,
                 _ => bail!("unexpected answer"),
             }
-            self.send(&mut upload)?;
         }
         bail!("the server keeps losing the files of this job")
     }

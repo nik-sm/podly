@@ -1421,6 +1421,25 @@ fn build_once_pass_selected_results_to_multiple_workers_and_block_on_failure() {
     );
     let app = format!("{build}/app:runner");
     let data = format!("{build}/assets:data");
+    let preview = lab.run(
+        "s1",
+        &[
+            "cluster",
+            "submit",
+            "--force",
+            "--dry-run",
+            "--after",
+            &app,
+            "--after",
+            &format!("{build}/assets/a"),
+            "--cmd",
+            "true",
+        ],
+    );
+    assert!(
+        preview.contains("Local inputs: 0 files") && preview.contains("input/runner") && preview.contains("input/a"),
+        "{preview}"
+    );
     for name in ["one", "two"] {
         lab.run(
             "s1",
@@ -2258,6 +2277,21 @@ fn a_missing_or_empty_command_cannot_submit_a_job() {
     for args in [&["--cmd", "--dry-run"][..], &["--cmd", ""], &["--cmd", " \t\n"], &["-"]] {
         let out = lab.ask("s1", &[&["cluster", "submit", "--force"][..], args].concat());
         assert!(!out.status.success(), "{args:?} {out:?}");
+    }
+    for (source, hint) in [
+        ("worktree", "--worktree"),
+        ("shared/data", "--shared-data"),
+        ("shared/output", "--shared-data"),
+        ("shared-output", "--shared-data"),
+    ] {
+        for flags in [vec![], vec!["--dry-run"]] {
+            let out = lab
+                .command("s1", &["cluster", "submit", "--force", "--mount", &format!("{source}:/mnt"), "--cmd", "true"])
+                .args(flags)
+                .output()
+                .unwrap();
+            assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains(hint), "{out:?}");
+        }
     }
     let preview = lab
         .ask("s1", &["cluster", "submit", "--force", "--dry-run", "--cmd=-tool", "--require-output", "output/bin/app"]);

@@ -333,7 +333,7 @@ pub struct Submission {
     #[arg(long)]
     force: bool,
     /// Check files, permissions, dependencies and current worker offers without uploading or queuing
-    #[arg(long,conflicts_with_all=["wait","collect"])]
+    #[arg(long,conflicts_with_all=["wait","collect","timeout"])]
     dry_run: bool,
     /// Print the ID to stderr and the final status to stdout. Use --quiet for just the ID on stdout.
     #[arg(long, conflicts_with = "collect", group = "waiting")]
@@ -347,7 +347,8 @@ pub struct Submission {
     /// With --wait, print only the ID on stdout. Plain submission already prints only the ID.
     #[arg(long, short = 'q', conflicts_with_all=["json","dry_run"])]
     quiet: bool,
-    /// Wait for success. Optionally copy output/PATH to input/NAME (repeatable).
+    /// Wait for success. ID/bin/app copies output/bin/app to input/app.
+    /// ID/bin/app:runner changes the destination to input/runner. Repeat for more inputs.
     #[arg(long, value_name = "ID[/PATH[:NAME]]")]
     after: Vec<super::after::After>,
     #[command(flatten)]
