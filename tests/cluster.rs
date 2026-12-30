@@ -1532,6 +1532,15 @@ fn resubmit_redirects_waiters_and_takes_a_complete_new_job() {
         serde_json::from_str(&lab.run("s1", &["cluster", "status", &test, "--json"])).unwrap();
     assert_eq!(consumer["details"]["after"][0], format!("{first}/app:renamed"));
     assert_eq!(consumer["resolved_after"][0], format!("{fixed}/app:renamed"));
+    for extra in [&["--dry-run"][..], &[]] {
+        let rejected = lab
+            .command("s1", &["cluster", "submit", "--after", &format!("{first}/missing"), "--cmd", "true"])
+            .args(extra)
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&rejected.stderr);
+        assert!(!rejected.status.success() && error.contains(&first) && error.contains(&fixed), "{error}");
+    }
     assert!(lab.run("s1", &["cluster", "status", &first]).contains(&format!("Replaced by {next}")));
     assert!(lab.run("s1", &["cluster", "status", &test]).contains(&format!("resolved to {fixed}/app:renamed")));
     for extra in [vec![], vec!["--all"]] {

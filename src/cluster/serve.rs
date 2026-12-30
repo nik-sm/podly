@@ -721,7 +721,14 @@ impl Service {
                         upstream.id
                     );
                     let list = result.list.context("the upstream files were deleted")?;
-                    dep.select(&self.files.tree(&list)?, &mut Default::default())?;
+                    let mut resolved = dep.clone();
+                    resolved.job.clone_from(&upstream.id);
+                    if let Err(error) = resolved.select(&self.files.tree(&list)?, &mut Default::default()) {
+                        if dep.job != upstream.id {
+                            bail!("{error}. Job {} replaced {}", upstream.id, dep.job);
+                        }
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -1183,7 +1190,14 @@ impl Service {
                         && server.busy(prior.as_ref())?
                     {
                         pending.insert(job.id.clone(), super::after::Pending::Waiting(active.id.clone()));
-                    } else if let Some(name) = self.waiting.lock().get(&job.id).and_then(|w| w.preferred.clone()) {
+                    } else if let Some(name) = self
+                        .waiting
+                        .lock()
+                        .get(&job.id)
+                        .filter(|w| w.since.is_some_and(|start| start.elapsed() < super::placement::GRACE))
+                        .and_then(|w| w.preferred.clone())
+                        && workers.iter().any(|w| w.online && w.name == name && w.capacity.is_some())
+                    {
                         pending.insert(job.id.clone(), super::after::Pending::Preferred(name));
                     }
                 }

@@ -262,12 +262,23 @@ fn prefer_the_recent_worker_only_while_eligible_and_within_grace() -> Result<()>
         if matches!(scenario, "elapsed" | "available") {
             assert!(work(&service, &pine, sync(2)).0.is_empty());
             assert_eq!(service.waiting.lock()["second"].preferred.as_deref(), Some("oak"));
+            let preferred = || {
+                let second = service.server.lock().latest("second").unwrap();
+                let Reply::List { pending, .. } = service.list(vec![second], 0).unwrap() else {
+                    panic!("expected list")
+                };
+                pending.contains_key("second")
+            };
+            assert!(preferred());
             if scenario == "available" {
+                service.workers.lock().get_mut("oak").unwrap().last -= ONLINE;
+                assert!(!preferred(), "status cannot depend on a new worker report");
                 assert_eq!(ids(&work(&service, &oak, sync(1)).0), ["second"]);
                 continue;
             }
             service.waiting.lock().get_mut("second").unwrap().since =
                 Instant::now().checked_sub(super::super::placement::GRACE);
+            assert!(!preferred());
         }
         assert_eq!(ids(&work(&service, &pine, sync(2)).0), ["second"], "{scenario}");
         assert!(service.server.lock().reuse("second")?.is_none());
