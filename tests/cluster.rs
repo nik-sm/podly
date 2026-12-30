@@ -153,7 +153,7 @@ exec {podman} \"$@\"
     }
 
     fn work(&mut self, machine: &str, slots: usize, crash: &str) {
-        let count = || self.log(machine).matches("ready for").count();
+        let count = || self.log(machine).matches("local checks passed").count();
         let before = count();
         let image = std::env::var("PODLY_TEST_IMAGE").unwrap_or_else(|_| "localhost/podly-base".into());
         self.start(
@@ -161,7 +161,9 @@ exec {podman} \"$@\"
             &["worker", "start", "--no-enforce-resource-limits", "--cpus", &slots.to_string(), "--image", &image],
             crash,
         );
-        wait("the worker is ready", || (self.log(machine).matches("ready for").count() > before).then_some(()));
+        wait("the worker passes local checks", || {
+            (self.log(machine).matches("local checks passed").count() > before).then_some(())
+        });
     }
 
     fn log(&self, machine: &str) -> String {
@@ -2195,4 +2197,21 @@ fn a_surviving_build_keeps_its_workspace_and_identity_after_a_server_change_and_
     assert!(lab.collect("s2", "first", "got").status.success());
     assert_eq!(fs::read(lab.path("got/game")).unwrap(), b"ok\n");
     assert_eq!(lab.seen("starts", "first"), 1);
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_worker_announces_readiness_only_after_the_server_accepts_capacity() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.kill("s1");
+    lab.work("oak", 1, "");
+    wait("the worker notices the outage", || lab.log("oak").contains("Running jobs continue").then_some(()));
+    assert!(!lab.log("oak").contains("ready for jobs"));
+    lab.serve("s1", "");
+    wait("the server accepts capacity", || lab.log("oak").contains("ready for jobs").then_some(()));
+    assert!(lab.run("s1", &["cluster", "workers"]).contains("online"));
+    let out = lab.ask("oak", &["worker", "stop", "--drain", "--wait"]);
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stderr).contains("server confirmation"));
 }

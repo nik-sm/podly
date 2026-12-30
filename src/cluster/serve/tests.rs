@@ -207,7 +207,7 @@ fn a_page_of_large_grants_leaves_room_for_changes_and_the_next_page_progresses()
     }
     let reply = service.sync(&oak, sync(5))?;
     assert!(serde_json::to_vec(&reply)?.len() < 16 << 20);
-    let Reply::Work { jobs, list, seen } = reply else { panic!("expected work") };
+    let Reply::Work { jobs, list, seen, .. } = reply else { panic!("expected work") };
     assert_eq!(ids(&jobs), ["a", "b", "c"]);
     assert_eq!(ids(&list), ids(&jobs));
     let open = jobs.into_iter().map(|j| j.id).collect();

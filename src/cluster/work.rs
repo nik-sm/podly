@@ -82,6 +82,9 @@ pub(super) fn stop(dir: &Path, drain: bool, wait: bool) -> Result<()> {
         if !wait {
             return Ok(());
         }
+        eprintln!(
+            "Waiting for assigned jobs, result delivery and server confirmation. The worker needs a connection to the server."
+        );
         lock.lock()?;
     }
     // An interrupted supervisor can leave the helper and container alive.
@@ -259,12 +262,8 @@ impl Worker {
     }
 
     pub fn run(&mut self, dir: &Path, stop: &AtomicBool) -> Result<()> {
-        println!(
-            "ready for jobs with {} and {} GB RAM, runtime {}",
-            crate::output::counted(self.capacity.cpus, "CPU"),
-            self.capacity.ram_gb,
-            self.containers.oci_runtime.unwrap_or("default")
-        );
+        println!("local checks passed, connecting to the server");
+        let mut announced = false;
         let (mut looked, mut synced) = (None::<Instant>, None::<Instant>);
         let due = |last: Option<Instant>, pause| last.is_none_or(|last| last.elapsed() >= pause);
         while !stop.load(Ordering::Relaxed) {
@@ -293,9 +292,21 @@ impl Worker {
             self.note(RESULTS, trouble);
             let troubled = self.problems.contains_key(SERVER);
             if due(synced, if troubled { PAUSE } else { SYNC }) || (!troubled && !self.news.is_empty()) {
-                let result = self.sync().and_then(|()| self.send_outputs());
+                let result = self.sync().and_then(|(accepting, idle)| {
+                    if accepting && !announced {
+                        println!(
+                            "ready for jobs with {} and {} GB RAM, runtime {}",
+                            crate::output::counted(self.capacity.cpus, "CPU"),
+                            self.capacity.ram_gb,
+                            self.containers.oci_runtime.unwrap_or("default")
+                        );
+                        announced = true;
+                    }
+                    self.send_outputs()?;
+                    Ok(idle)
+                });
                 if self.mode != Mode::Run
-                    && result.is_ok()
+                    && matches!(result, Ok(true))
                     && self.news.is_empty()
                     && self.preparing.is_empty()
                     && self.journal.store().open_jobs()?.is_empty()
@@ -305,7 +316,7 @@ impl Worker {
                 {
                     return Ok(());
                 }
-                self.note(SERVER, result);
+                self.note(SERVER, result.map(|_| ()));
                 synced = Some(Instant::now());
             }
             thread::sleep(TICK);
@@ -403,7 +414,7 @@ impl Worker {
     }
 
     /// Tell the server what is new, and do what it says.
-    fn sync(&mut self) -> Result<()> {
+    fn sync(&mut self) -> Result<(bool, bool)> {
         let mut news = Vec::new();
         for (own, id) in self.news.iter().take(500) {
             let store = if *own { self.journal.store() } else { &self.copies };
@@ -455,11 +466,14 @@ impl Worker {
             moving,
             stats: Box::new(stats),
         };
-        let Reply::Work { jobs, list, seen } = self.ask(&Request::Sync(sync), &[])? else { bail!("unexpected answer") };
+        let Reply::Work { accepting, idle, jobs, list, seen } = self.ask(&Request::Sync(sync), &[])? else {
+            bail!("unexpected answer")
+        };
         self.news.drain(..count);
         self.copies.copy(&list)?;
         self.seen = seen;
-        jobs.iter().try_for_each(|job| self.receive(job))
+        jobs.iter().try_for_each(|job| self.receive(job))?;
+        Ok((accepting, idle))
     }
 
     /// A grant could predate a change in local settings. A remote request

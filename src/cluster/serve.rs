@@ -207,6 +207,8 @@ pub enum Reply {
     },
     /// Open jobs of this worker, and changes of the list.
     Work {
+        accepting: bool,
+        idle: bool,
         jobs: Vec<Job>,
         list: Vec<Job>,
         seen: i64,
@@ -853,6 +855,8 @@ impl Service {
             }
         }
         let mut jobs = server.held(&ids, &sync.open)?;
+        let accepting = capacity.is_some();
+        let idle = jobs.is_empty();
         let free = capacity.as_ref().map(|capacity| super::placement::available(capacity, &jobs)).transpose()?;
         // Account for all assignments, but avoid resending large commands
         // the worker already has. Leave room for a page of changes too.
@@ -878,7 +882,7 @@ impl Service {
             list.clear();
             seen = sync.seen;
         }
-        Ok(Reply::Work { jobs, list, seen })
+        Ok(Reply::Work { accepting, idle, jobs, list, seen })
     }
 
     fn schedule(
