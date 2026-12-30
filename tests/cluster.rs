@@ -3760,3 +3760,125 @@ fn a_forced_job_shows_all_matching_constraints_and_unknown_images_explain_the_de
     let why = String::from_utf8_lossy(&bad.stderr);
     assert!(why.contains("cluster sandbox") && why.contains("cluster default"), "{why}");
 }
+
+/// Stop in the gap between the committed exit and the final log upload.
+fn interrupted_delivery(lab: &mut Lab, consumers: bool) -> (String, Vec<String>, Vec<u8>) {
+    lab.serve("s1", "learned");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let id = lab.id("build");
+    let script = "printf 'start\\0'; while [ ! -f /witness/go ]; do sleep .1; done;
+        head -c 6291456 /dev/zero; echo done; echo old >output/file";
+    lab.run("s1", &["cluster", "submit", "--force", "--id", &id, "--cmd", script]);
+    wait("the server has the prefix", || (lab.ask("s1", &["cluster", "logs", &id]).stdout == b"start\0").then_some(()));
+    let waiting = if consumers { downstream(lab, &id) } else { vec![] };
+    fs::write(lab.path("witness/go"), "").unwrap();
+    lab.crashed("s1");
+    lab.kill("oak");
+    lab.serve("s1", "");
+    assert!(succeeded(&lab.status("s1", "build").unwrap()));
+    let before = lab.ask("s1", &["cluster", "cleanup", "--dry-run", &id]);
+    assert!(
+        !before.status.success() && String::from_utf8_lossy(&before.stderr).contains("after delivery"),
+        "{before:?}"
+    );
+    let prefix = lab.ask("s1", &["cluster", "logs", &id]).stdout;
+    assert!(prefix.starts_with(b"start\0") && prefix.len() < 6291467);
+    lab.remove_offline("s1", "oak");
+    for stderr in [false, true] {
+        let mut cmd = lab.command("s1", &["cluster", "logs", "--follow", &id]);
+        if stderr {
+            cmd.arg("--stderr");
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.stdout.as_slice(), if stderr { &[][..] } else { &prefix });
+        assert!(String::from_utf8_lossy(&out.stderr).contains("incomplete"));
+    }
+    assert!(!lab.collect("s1", "build", "missing").status.success());
+    (id, waiting, prefix)
+}
+
+fn downstream(lab: &Lab, id: &str) -> Vec<String> {
+    [(id, "true"), (&format!("{id}/file"), "grep new input/file")]
+        .into_iter()
+        .map(|(after, cmd)| lab.run("s1", &["cluster", "submit", "--force", "--after", after, "--cmd", cmd]))
+        .collect()
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn removal_blocks_both_kinds_of_dependencies_even_after_rejoin_until_explicit_replacement() {
+    let mut lab = Lab::new();
+    let (id, mut consumers, _) = interrupted_delivery(&mut lab, true);
+    lab.join_as("s1", "elm", "oak");
+    lab.work("elm", 2, "");
+    consumers.extend(downstream(&lab, &id));
+    let blocked = |lab: &Lab, consumers: &[String]| {
+        for job in consumers {
+            let out = lab.ask("s1", &["cluster", "wait", "--timeout", "2s", "--json", job]);
+            assert_eq!(out.status.code(), Some(5), "{out:?}");
+            let line: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let reason = line["reason"].as_str().unwrap();
+            assert!(reason.contains(&id) && reason.contains("removed"), "{line}");
+            let out =
+                lab.ask("s1", &["cluster", "collect", "--timeout", "2s", job, lab.path("blocked").to_str().unwrap()]);
+            assert_eq!(out.status.code(), Some(5), "{out:?}");
+            assert!(!lab.path("blocked").exists());
+        }
+    };
+    blocked(&lab, &consumers);
+    let refused = lab.ask("s1", &["cluster", "cleanup", &id]);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("still needs"), "{refused:?}");
+    lab.join_as("s1", "oak", "pine");
+    lab.work("oak", 1, "");
+    let out = lab.collect("s1", "build", "inspection");
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stderr).contains("removed"), "{out:?}");
+    assert_eq!(fs::read(lab.path("inspection/file")).unwrap(), b"old\n");
+    let out = lab.ask("s1", &["cluster", "logs", "--follow", &id]);
+    assert!(out.status.success() && out.stdout.len() == 6291467 && out.stdout.ends_with(b"done\n"));
+    assert!(succeeded(&lab.status("s1", "build").unwrap()));
+    let status: serde_json::Value =
+        serde_json::from_str(&lab.run("s1", &["cluster", "status", "--json", &id])).unwrap();
+    assert_eq!(status["invalidated"], true);
+    let preview = lab.run("s1", &["cluster", "submit", "--dry-run", "--after", &id, "--cmd", "true"]);
+    assert!(preview.contains("removed"), "{preview}");
+    consumers.extend(downstream(&lab, &id));
+    blocked(&lab, &consumers);
+    let replacement =
+        lab.run("s1", &["cluster", "resubmit", &id, "--worker", "pine", "--cmd", "echo new >output/file"]);
+    for job in &consumers {
+        let row: serde_json::Value =
+            serde_json::from_str(&lab.run("s1", &["cluster", "wait", "--json", "--timeout", "20s", job])).unwrap();
+        assert!(row["resolved_after"][0].as_str().unwrap().starts_with(&replacement), "{row}");
+    }
+    lab.run("s1", &["cluster", "cleanup", &id]);
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn cleanup_after_worker_removal_is_final_even_if_the_worker_returns() {
+    for logs in [false, true] {
+        let mut lab = Lab::new();
+        let (id, _, prefix) = interrupted_delivery(&mut lab, false);
+        if logs {
+            lab.run("s1", &["cluster", "cleanup", "--older-than", "0s", "--logs", "--yes"]);
+        } else {
+            lab.run("s1", &["cluster", "cleanup", &id]);
+        }
+        lab.kill("s1");
+        lab.serve("s1", "");
+        lab.join("s1", "oak");
+        lab.work("oak", 1, "");
+        wait("the worker receives the cleanup acknowledgement", || (lab.jobs_left("oak") == 0).then_some(()));
+        let out = lab.ask("s1", &["cluster", "logs", "--follow", &id]);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(out.stdout.as_slice(), if logs { &[][..] } else { &prefix });
+        assert!(String::from_utf8_lossy(&out.stderr).contains(if logs { "deleted" } else { "incomplete" }));
+        let status: serde_json::Value =
+            serde_json::from_str(&lab.run("s1", &["cluster", "status", "--json", &id])).unwrap();
+        assert_eq!(status["results"]["state"], "deleted", "{status}");
+        assert!(!lab.collect("s1", "build", "gone").status.success());
+        assert_eq!(lab.stored("s1", "server"), 0);
+    }
+}
