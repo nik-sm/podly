@@ -73,7 +73,7 @@ for fault in late cancel early undelivered unconfirmed restart invalid stale unl
     run_tlc Drain Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Workspace Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
-for fault in overlap reuse failed forgetRecovered partial rejoin journal membership mount; do
+for fault in overlap reuse failed forgetRecovered partial rejoin journal membership mount removed; do
     run_tlc Workspace Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Affinity Spec 'INVARIANT Safe
@@ -90,7 +90,7 @@ for fault in inPlace unsynced startup; do
     run_tlc Retire Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Membership Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
-for fault in keep ignore; do
+for fault in keep ignore bare wait rejoin name retarget; do
     run_tlc Membership Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Rejoin Spec 'PROPERTY OnlyOffline' 0 'CONSTANT Fault = "none"'
@@ -112,7 +112,7 @@ for fault in forget project lost traverse cycle canceled; do
     run_tlc Producers Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Delivery Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
-for fault in empty early retry redeliver; do
+for fault in empty early retry redeliver append prefix deleted; do
     run_tlc Delivery Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Reclaim Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
