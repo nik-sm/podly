@@ -137,6 +137,8 @@ impl Server {
         check_id(id)?;
         ensure!(server == self.id, "job {id} was submitted to another server and may have run there");
         let job = Job {
+            project: serde_json::from_str::<super::container::Spec>(spec).map(|s| s.project).unwrap_or_default(),
+            producers: vec![],
             devices: vec![],
             id: id.into(),
             server: server.into(),
@@ -181,12 +183,22 @@ impl Server {
     }
 
     pub fn assign(&mut self, id: &str, worker: &str, devices: Vec<u32>) -> Result<bool> {
-        self.remembers()?;
-        let Some(mut job) = self.store.get(id)?.filter(|job| self.waits(job)) else { return Ok(false) };
-        job.worker = Some(worker.into());
-        job.devices = devices;
+        let Some(job) = self.assignment(id, worker, devices)? else { return Ok(false) };
         self.store.put(&job)?;
         Ok(true)
+    }
+
+    pub(super) fn assignment(&self, id: &str, worker: &str, devices: Vec<u32>) -> Result<Option<Job>> {
+        self.remembers()?;
+        let Some(mut job) = self.store.get(id)?.filter(|job| self.waits(job)) else { return Ok(None) };
+        job.worker = Some(worker.into());
+        job.devices = devices;
+        if let Ok(spec) = serde_json::from_str::<super::container::Spec>(&job.spec) {
+            for dep in spec.after {
+                job.producers.push(self.latest(&dep.job)?.id);
+            }
+        }
+        Ok(Some(job))
     }
 
     /// Open jobs of a worker under any of its IDs. It is safe to send them
@@ -299,7 +311,7 @@ impl Server {
         let mut query = self.store.0.prepare_cached(
             "SELECT job FROM finished JOIN jobs ON job=jobs.id
              WHERE job>?1 AND at<=unixepoch()-?2
-             AND (?3 IS NULL OR (spec<>'' AND json_extract(spec,'$.project')=?3))
+             AND (?3 IS NULL OR project=?3)
              ORDER BY job LIMIT 500",
         )?;
         Ok(query.query_map(params![after, age, project], |r| r.get(0))?.collect::<Result<_, _>>()?)

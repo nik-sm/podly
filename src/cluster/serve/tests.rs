@@ -320,6 +320,8 @@ fn recovery_waits_for_the_journal_and_ignores_unaccepted_copies() -> Result<()> 
     let service = service(dir.path());
     let oak = member(&service, "oak", Role::Machine);
     let job = Job {
+        project: String::new(),
+        producers: vec![],
         id: "old".into(),
         server: "first".into(),
         worker: Some(digest(b"previous")),
@@ -349,6 +351,8 @@ fn old_jobs_belong_to_whoever_shows_the_old_token() {
     let mut store = Store::open(&dir.path().join("old.db")).unwrap();
     let worker = Some(digest(b"old oak"));
     let job = Job {
+        project: String::new(),
+        producers: vec![],
         devices: vec![],
         id: "a".into(),
         server: "old".into(),
@@ -590,6 +594,8 @@ fn a_partial_recovery_reserves_the_workspace_before_the_full_job_arrives() -> Re
     let id = first.server.lock().id().to_owned();
     first.server.lock().submit(&id, "next", &serde_json::to_string(&spec)?)?;
     let mut recovered = Job {
+        project: String::new(),
+        producers: vec![],
         id: "old".into(),
         worker: Some(digest(b"previous")),
         server: "former".into(),

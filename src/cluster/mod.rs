@@ -76,6 +76,10 @@ pub struct Job {
     pub server: String,
     /// What to run, as the client wrote it. Copies forget it when the job is over.
     pub spec: String,
+    /// Copies keep the project even when they discard the command.
+    pub project: String,
+    /// Producer IDs in --after order, fixed when the server grants the job.
+    pub producers: Vec<String>,
     pub canceled: bool,
     /// The only worker that may start the job.
     pub worker: Option<String>,
@@ -88,6 +92,8 @@ impl Job {
     /// Add what another record says about the same job.
     fn learn(&mut self, news: &Self) -> Result<()> {
         let same = (self.worker.is_none() || news.worker.is_none() || self.devices == news.devices)
+            && (self.project == news.project || self.project.is_empty() || news.project.is_empty())
+            && (self.producers == news.producers || self.producers.is_empty() || news.producers.is_empty())
             && self.id == news.id
             && self.server == news.server
             && (self.spec == news.spec || self.spec.is_empty() || news.spec.is_empty());
@@ -98,6 +104,12 @@ impl Job {
         );
         if self.spec.is_empty() {
             self.spec.clone_from(&news.spec);
+        }
+        if self.project.is_empty() {
+            self.project.clone_from(&news.project);
+        }
+        if self.producers.is_empty() {
+            self.producers.clone_from(&news.producers);
         }
         self.canceled |= news.canceled;
         if self.worker.is_none() {

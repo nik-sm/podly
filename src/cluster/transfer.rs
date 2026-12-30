@@ -325,6 +325,8 @@ mod tests {
         let input = Some(Content { hash: "0".repeat(64), size: 1 });
         let spec = serde_json::to_string(&Spec { timeout: Some(1), input, ..Default::default() }).unwrap();
         let job = Job {
+            project: String::new(),
+            producers: vec![],
             devices: vec![],
             id: "job".into(),
             server: String::new(),

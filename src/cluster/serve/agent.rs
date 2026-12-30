@@ -95,10 +95,7 @@ impl Service {
 
 impl Server {
     fn owns(&self, project: &str, id: &str) -> Result<bool> {
-        Ok(self
-            .store()
-            .get(id)?
-            .is_some_and(|job| serde_json::from_str::<Spec>(&job.spec).is_ok_and(|s| s.project == project)))
+        Ok(self.store().get(id)?.is_some_and(|job| job.project == project))
     }
 }
 

@@ -363,6 +363,8 @@ fn periodic_and_final_scans_agree_with_the_shared_output_model() -> Result<()> {
     volume.prepare("job", "s")?;
     let spec = Spec { shared_output_gb: Some(1), ..Default::default() };
     let job = Job {
+        project: String::new(),
+        producers: vec![],
         id: "job".into(),
         server: "s".into(),
         spec: serde_json::to_string(&spec)?,

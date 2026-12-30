@@ -31,7 +31,7 @@ impl FromStr for After {
             Some(rest) => {
                 let (file, name) = rest.split_once(':').map_or((rest, None), |(file, name)| (file, Some(name)));
                 let file = file.trim_end_matches('/');
-                ensure!(relative(file) && !file.starts_with("output/"), "name a path relative to output/ for --after");
+                ensure!(relative(file), "name a path relative to output/ for --after");
                 ensure!(
                     name.is_none_or(|n| relative(n) && !n.contains('/')),
                     "the new input name must be a single name"
@@ -111,9 +111,10 @@ pub fn check_names(after: &[After], tree: &Tree) -> Result<()> {
 
 #[test]
 fn paths_and_names_are_unambiguous() {
-    for bad in ["", "id/../x", "id//x", "id/output/x", "id/x:dir/y", "id/x:", "id/x:..", "id/a:x:y"] {
+    for bad in ["", "id/../x", "id//x", "id/x:dir/y", "id/x:", "id/x:..", "id/a:x:y"] {
         assert!(bad.parse::<After>().is_err(), "{bad}");
     }
+    assert!("id/output/x".parse::<After>().is_ok());
     let dep: After = "one/app/bin:renamed".parse().unwrap();
     assert_eq!(dep.target(), Some("renamed"));
     assert_eq!(String::from(dep.clone()), "one/app/bin:renamed");
@@ -172,9 +173,12 @@ impl Server {
                     }
                 }
                 Some(_) => blocked = Some(job.id),
+                None if self.lost(&job)? => blocked = Some(job.id),
                 None if seen.insert(job.id.clone()) => {
                     waiting = Some(job.id);
-                    if !job.spec.is_empty() {
+                    // A granted job already received its producers. A successor
+                    // can lack the history that made those producers eligible.
+                    if job.worker.is_none() && !job.spec.is_empty() {
                         stack.extend(serde_json::from_str::<Spec>(&job.spec)?.after);
                     }
                 }
@@ -226,9 +230,8 @@ impl Server {
             queued || lost || old.end.as_ref().is_some_and(|e| e.outcome != Outcome::Succeeded),
             "cannot replace a running or successful job"
         );
-        let original: Spec =
-            serde_json::from_str(&old.spec).context("the original project's job settings are unavailable")?;
-        ensure!(spec.project == original.project, "run resubmit from the same project as job {replaces}");
+        ensure!(!old.project.is_empty() || !old.spec.is_empty(), "the original project is unknown for {replaces}");
+        ensure!(spec.project == old.project, "run resubmit from the same project as job {replaces}");
         self.pending(&spec.after, Some(replaces))?;
         Ok(old)
     }
@@ -245,6 +248,8 @@ impl Server {
         let mut old = self.replaceable(replaces, spec)?;
         let queued = self.waits(&old);
         let new = Job {
+            project: spec.project.clone(),
+            producers: vec![],
             id: id.into(),
             server: server.into(),
             spec: encoded,
@@ -276,12 +281,8 @@ impl Server {
 
     /// Keep the default view independent of the number of finished jobs.
     pub fn overview(&self, project: Option<&str>) -> Result<Vec<Job>> {
-        let select = |clause: &str| {
-            self.store.select(
-                &format!("WHERE (?1 IS NULL OR (spec<>'' AND json_extract(spec,'$.project')=?1)) AND {clause}"),
-                [project],
-            )
-        };
+        let select =
+            |clause: &str| self.store.select(&format!("WHERE (?1 IS NULL OR project=?1) AND {clause}"), [project]);
         let mut jobs = select(r#""end" IS NULL AND worker IS NOT NULL ORDER BY rowid"#)?;
         jobs.extend(select(
             r#""end" IS NULL AND worker IS NULL ORDER BY

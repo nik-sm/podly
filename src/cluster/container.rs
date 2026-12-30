@@ -314,6 +314,8 @@ impl Containers {
             ..Default::default()
         })?;
         let job = Job {
+            project: String::new(),
+            producers: vec![],
             devices: device.into_iter().collect(),
             id: id.clone(),
             server: String::new(),
@@ -590,6 +592,8 @@ mod tests {
             podly: PathBuf::new(),
         };
         let mut job = Job {
+            project: String::new(),
+            producers: vec![],
             devices: vec![],
             id: "long".into(),
             server: String::new(),

@@ -86,10 +86,7 @@ impl Server {
     /// A lost worker can still finish its own job. It cannot write to the
     /// next worker's directory, and its late report cannot change this row.
     pub fn assign_build(&mut self, job: &Job, worker: &str, devices: Vec<u32>, key: &str) -> Result<bool> {
-        self.remembers()?;
-        if !self.store.get(&job.id)?.is_some_and(|current| self.waits(&current)) {
-            return Ok(false);
-        }
+        let Some(record) = self.assignment(&job.id, worker, devices)? else { return Ok(false) };
         let prior = self.previous_build(key)?;
         if self.recovering(key)?.is_some() || self.busy(prior.as_ref())? {
             return Ok(false);
@@ -100,7 +97,6 @@ impl Server {
                     && p.end.as_ref().is_some_and(|end| end.outcome == Outcome::Succeeded)
             })
             .map(|p| p.id);
-        let record = Job { worker: Some(worker.into()), devices, ..job.clone() };
         self.store.together(|store| {
             store.put(&record)?;
             store.0.execute("INSERT OR REPLACE INTO workspaces VALUES (?,?,?)", params![key, job.id, reuse])?;
@@ -432,6 +428,8 @@ fn a_snapshot_has_one_owner_and_cannot_alias_returned_files() -> Result<()> {
         ..Default::default()
     };
     let mut job = Job {
+        project: String::new(),
+        producers: vec![],
         id: "id".into(),
         server: "s".into(),
         spec: String::new(),

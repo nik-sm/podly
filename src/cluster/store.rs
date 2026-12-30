@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Params, params};
 use super::Job;
 
 /// Change this with the tables, and convert older files.
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 
 /// The triggers hold even if the rest of podly has a mistake.
 const SCHEMA: &str = r#"
@@ -77,11 +77,21 @@ fn check_disk(folder: &Path, refused: &[(i64, &str)]) -> Result<()> {
 /// for its copy of the server's list.
 pub struct Store(pub(super) Connection);
 
-type Columns = (String, String, String, bool, Option<String>, Option<String>, i64, String);
+type Columns = (String, String, String, bool, Option<String>, Option<String>, i64, String, String, String);
 
-fn job((id, server, spec, canceled, worker, end, _, devices): Columns) -> Result<Job> {
+fn job((id, server, spec, canceled, worker, end, _, devices, project, producers): Columns) -> Result<Job> {
     let end = end.map(|end| serde_json::from_str(&end)).transpose().with_context(|| format!("damaged job {id}"))?;
-    Ok(Job { id, server, spec, canceled, worker, end, devices: serde_json::from_str(&devices)? })
+    Ok(Job {
+        id,
+        server,
+        spec,
+        canceled,
+        worker,
+        end,
+        project,
+        producers: serde_json::from_str(&producers)?,
+        devices: serde_json::from_str(&devices)?,
+    })
 }
 
 impl Store {
@@ -116,6 +126,20 @@ impl Store {
                 COMMIT;",
             )?;
         }
+        if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 2 {
+            db.execute_batch(
+                "BEGIN IMMEDIATE;
+                ALTER TABLE jobs ADD COLUMN project TEXT NOT NULL DEFAULT '';
+                ALTER TABLE jobs ADD COLUMN producers TEXT NOT NULL DEFAULT '[]';
+                UPDATE jobs SET project=coalesce(json_extract(spec,'$.project'),'') WHERE json_valid(spec);
+                CREATE TRIGGER keep_identity BEFORE UPDATE ON jobs
+                WHEN (old.project <> '' AND old.project <> new.project)
+                  OR (old.producers <> '[]' AND old.producers <> new.producers)
+                BEGIN SELECT raise(ABORT, 'a project or assigned producer never changes'); END;
+                PRAGMA user_version=3;
+                COMMIT;",
+            )?;
+        }
         Ok(Self(db))
     }
 
@@ -139,7 +163,10 @@ impl Store {
     }
 
     pub(super) fn project_changes(&self, seen: i64, project: Option<&str>) -> Result<(Vec<Job>, i64)> {
-        let mut jobs=self.select("WHERE changed > ?1 AND (?2 IS NULL OR (spec<>'' AND json_extract(spec,'$.project')=?2)) ORDER BY changed LIMIT 500",params![seen,project])?;
+        let mut jobs = self.select(
+            "WHERE changed > ?1 AND (?2 IS NULL OR project=?2) ORDER BY changed LIMIT 500",
+            params![seen, project],
+        )?;
         shorten(&mut jobs);
         let last = jobs
             .last()
@@ -178,10 +205,10 @@ impl Store {
     pub(super) fn put(&mut self, job: &Job) -> Result<()> {
         let end = job.end.as_ref().map(serde_json::to_string).transpose()?;
         let mut write = self.0.prepare_cached(
-            r#"INSERT INTO jobs SELECT ?1, ?2, ?3, ?4, ?5, ?6, coalesce(max(changed), 0) + 1, ?7 FROM jobs WHERE true
+            r#"INSERT INTO jobs SELECT ?1, ?2, ?3, ?4, ?5, ?6, coalesce(max(changed), 0) + 1, ?7, ?8, ?9 FROM jobs WHERE true
                ON CONFLICT (id) DO UPDATE
-               SET spec = ?3, canceled = ?4, worker = ?5, "end" = ?6, devices = ?7, changed = excluded.changed
-               WHERE (spec,canceled,worker,"end",devices) IS NOT (?3,?4,?5,?6,?7)"#,
+               SET spec = ?3, canceled = ?4, worker = ?5, "end" = ?6, devices = ?7, project = ?8, producers = ?9, changed = excluded.changed
+               WHERE (spec,canceled,worker,"end",devices,project,producers) IS NOT (?3,?4,?5,?6,?7,?8,?9)"#,
         )?;
         write.execute(params![
             job.id,
@@ -190,7 +217,9 @@ impl Store {
             job.canceled,
             job.worker,
             end,
-            serde_json::to_string(&job.devices)?
+            serde_json::to_string(&job.devices)?,
+            job.project,
+            serde_json::to_string(&job.producers)?
         ])?;
         Ok(())
     }
@@ -224,6 +253,8 @@ fn a_file_system_is_refused_by_its_number() {
 #[test]
 fn pages_count_escaped_bytes_and_always_return_the_first_record() {
     let mut job = Job {
+        project: String::new(),
+        producers: vec![],
         id: "id".into(),
         server: "s".into(),
         spec: String::new(),

@@ -526,7 +526,7 @@ impl Service {
             }
             Request::Page { skip } => {
                 let jobs = self.server.lock().store.select(
-                    r#"WHERE (?1 IS NULL OR (spec<>'' AND json_extract(spec,'$.project')=?1))
+                    r#"WHERE (?1 IS NULL OR project=?1)
                        ORDER BY ("end" IS NOT NULL), (worker IS NULL AND "end" IS NULL),
                        CASE WHEN "end" IS NULL THEN coalesce((SELECT place FROM replacements WHERE new=jobs.id),rowid)
                             ELSE -(SELECT rowid FROM finished WHERE job=jobs.id) END LIMIT 51 OFFSET ?2"#,
@@ -1167,10 +1167,12 @@ impl Service {
             })?;
             info.recovered = job.end.is_none() && job.server != server.id() && !server.lost(job)?;
             let spec = if job.spec.is_empty() { Spec::default() } else { serde_json::from_str(&job.spec)? };
-            for requested in &spec.after {
+            for (index, requested) in spec.after.iter().enumerate() {
                 let mut dep = requested.clone();
                 // A replacement server can have an incomplete copy of the history.
-                if let Ok(upstream) = server.latest(&dep.job) {
+                if let Some(id) = job.producers.get(index) {
+                    dep.job.clone_from(id);
+                } else if let Ok(upstream) = server.latest(&dep.job) {
                     dep.job = upstream.id;
                 }
                 info.resolved_after.push(dep);

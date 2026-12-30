@@ -184,6 +184,8 @@ fn id(token: usize) -> String {
 
 fn granted(origin: usize, token: usize) -> Job {
     Job {
+        project: String::new(),
+        producers: vec![],
         devices: vec![],
         id: ID.into(),
         server: SERVERS[origin].into(),
@@ -388,7 +390,7 @@ fn a_folder_has_one_user_and_remembers_everything() -> Result<()> {
     let (server, _) = Server::open(&path)?;
     assert_eq!((server.id(), server.store().jobs()?), (id.as_str(), before));
     assert_ne!(Server::open(&dir.path().join("other.db"))?.0.id(), id);
-    server.store.0.pragma_update(None, "user_version", 3)?;
+    server.store.0.pragma_update(None, "user_version", 4)?;
     drop(server);
     assert!(format!("{:#}", Server::open(&path).err().unwrap()).contains("another version"));
     Ok(())
@@ -858,5 +860,46 @@ fn an_open_workspace_is_reserved_before_the_complete_job_description_arrives() -
     assert!(!s.assign_build(&next, "another", vec![], "build")?);
     s.remove("oak")?;
     assert!(s.assign_build(&next, "another", vec![], "build")?);
+    Ok(())
+}
+
+#[test]
+fn recovery_keeps_the_project_and_the_producers_used_at_assignment() -> Result<()> {
+    let mut first = server(memory(), 0);
+    let mut next = server(memory(), 1);
+    let project = container::Spec { project: "game".into(), ..Default::default() };
+    first.submit(SERVERS[0], "a", &serde_json::to_string(&project)?)?;
+    first.replace(SERVERS[0], "x", "a", &project)?;
+    let mut b = project.clone();
+    b.after.push("a".parse()?);
+    first.submit(SERVERS[0], "b", &serde_json::to_string(&b)?)?;
+    first.grant("b", "oak")?;
+    let assigned = first.latest("b")?;
+    assert_eq!(assigned.producers, ["x"]);
+    next.learn(&[first.store.get("a")?.unwrap(), assigned.clone()], &["oak".into()])?;
+    let deps = ["b".parse()?];
+    assert_eq!(next.pending(&deps, None)?, Some(after::Pending::Blocked("b".into())));
+    next.add("oak", "oak", Role::Machine)?;
+    assert_eq!(next.pending(&deps, None)?, Some(after::Pending::Waiting("b".into())));
+    let mut copy = memory();
+    copy.copy(&[Job { end: Some(End::failed("build")), ..assigned.clone() }])?;
+    let reduced = copy.get("b")?.unwrap();
+    assert!(reduced.spec.is_empty());
+    assert_eq!(reduced.project, "game");
+    assert_eq!(reduced.producers, ["x"]);
+    for different in
+        [Job { project: "other".into(), ..assigned.clone() }, Job { producers: vec!["a".into()], ..assigned.clone() }]
+    {
+        assert!(copy.copy(&[different]).is_err());
+    }
+    let mut incomplete = Job { project: String::new(), producers: vec![], ..assigned.clone() };
+    incomplete.learn(&assigned)?;
+    assert_eq!(incomplete, assigned);
+    incomplete.learn(&Job { project: String::new(), producers: vec![], ..assigned.clone() })?;
+    assert_eq!(incomplete, assigned);
+    let mut successor = server(memory(), 1);
+    successor.learn(&[reduced], &[])?;
+    assert!(successor.replaceable("b", &Default::default()).is_err());
+    successor.replaceable("b", &project)?;
     Ok(())
 }
