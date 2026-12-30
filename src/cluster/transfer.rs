@@ -128,10 +128,10 @@ fn fetch(
         lists
     };
     let mut get = |wanted| receive(files, server, wanted, canceled, progress, false);
-    get(files.missing(spec.input.iter().chain(&sources))?)?;
+    get(files.missing(spec.input.iter().chain(sources.iter().map(|(_, list)| list)))?)?;
     let mut tree = spec.input.as_ref().map(|c| files.tree(c)).transpose()?.unwrap_or_default();
-    for (dep, source) in needs.iter().zip(sources) {
-        dep.select(&files.tree(&source)?, &mut tree).context(DEPENDENCY_ERROR)?;
+    for (dep, (producer, source)) in needs.iter().zip(sources) {
+        dep.select(&producer, &files.tree(&source)?, &mut tree).context(DEPENDENCY_ERROR)?;
     }
     tree.check()?;
     get(files.missing(tree.contents())?)?;

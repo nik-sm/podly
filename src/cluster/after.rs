@@ -71,9 +71,14 @@ impl After {
 
     /// Select only the requested subtree. A link must still point inside
     /// the selection after the worker has moved and possibly renamed it.
-    pub fn select(&self, source: &Tree, inputs: &mut Tree) -> Result<()> {
+    pub fn select(&self, producer: &str, source: &Tree, inputs: &mut Tree) -> Result<()> {
         let (Some(path), Some(name)) = (&self.file, self.target()) else { return Ok(()) };
-        ensure!(source.0.contains_key(path), "job {} has no output {path}", self.job);
+        if !source.0.contains_key(path) {
+            if producer != self.job {
+                anyhow::bail!("job {producer} replaced {} and has no output {path}", self.job);
+            }
+            anyhow::bail!("job {producer} has no output {path}");
+        }
         inputs.0.insert("input".into(), Entry::Folder);
         for (from, entry) in &source.0 {
             let Some(rest) = from.strip_prefix(path) else { continue };
@@ -117,7 +122,7 @@ fn paths_and_names_are_unambiguous() {
     source.0.insert("a".into(), Entry::Folder);
     source.0.insert("a/link".into(), Entry::Link("../secret".into()));
     let directory: After = "one/a".parse().unwrap();
-    assert!(directory.select(&source, &mut Tree::default()).is_err());
+    assert!(directory.select("one", &source, &mut Tree::default()).is_err());
 }
 
 use super::{Job, Outcome, Server, container::Spec, files::Content};
@@ -179,7 +184,7 @@ impl Server {
         Ok(blocked.map(Pending::Blocked).or_else(|| waiting.map(Pending::Waiting)))
     }
 
-    pub fn sources(&self, id: &str) -> Result<Vec<Content>> {
+    pub fn sources(&self, id: &str) -> Result<Vec<(String, Content)>> {
         let job = self.store.get(id)?.context("unknown job")?;
         let spec: Spec = serde_json::from_str(&job.spec)?;
         spec.after
@@ -187,9 +192,11 @@ impl Server {
             .filter(|dep| dep.target().is_some())
             .map(|dep| {
                 let upstream = self.latest(&dep.job)?;
-                self.results(&upstream.id)?
+                let list = self
+                    .results(&upstream.id)?
                     .and_then(|r| r.list)
-                    .with_context(|| format!("missing results of {}", upstream.id))
+                    .with_context(|| format!("missing results of {}", upstream.id))?;
+                Ok((upstream.id, list))
             })
             .collect()
     }
@@ -304,17 +311,17 @@ fn selection_includes_the_exact_root_and_only_descendants() -> Result<()> {
     tree.0.insert("one/link".into(), Entry::Link("sub".into()));
     let mut inputs = Tree::default();
     let dep: After = "build/one:bundle".parse()?;
-    dep.select(&tree, &mut inputs)?;
+    dep.select("one", &tree, &mut inputs)?;
     assert_eq!(
         inputs.0.keys().map(String::as_str).collect::<Vec<_>>(),
         ["input", "input/bundle", "input/bundle/link", "input/bundle/sub"]
     );
     assert!(check_names(std::slice::from_ref(&dep), &inputs).is_err());
-    assert!(dep.select(&tree, &mut inputs).is_err());
-    assert!("build/absent".parse::<After>()?.select(&tree, &mut Tree::default()).is_err());
-    assert!("build/one/link".parse::<After>()?.select(&tree, &mut Tree::default()).is_err());
+    assert!(dep.select("one", &tree, &mut inputs).is_err());
+    assert!("build/absent".parse::<After>()?.select("one", &tree, &mut Tree::default()).is_err());
+    assert!("build/one/link".parse::<After>()?.select("one", &tree, &mut Tree::default()).is_err());
     let mut empty = Tree::default();
-    "build".parse::<After>()?.select(&tree, &mut empty)?;
+    "build".parse::<After>()?.select("one", &tree, &mut empty)?;
     assert!(empty.0.is_empty());
     assert_eq!("build/sub/app".parse::<After>()?.target(), Some("app"));
     for path in ["a:b", "a/../file", "./hi", "/root", "a\0b", "a//b", ""] {

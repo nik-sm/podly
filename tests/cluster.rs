@@ -1518,6 +1518,8 @@ fn resubmit_redirects_waiters_and_takes_a_complete_new_job() {
     assert_eq!(lab.collect("s1", "next", "failed").status.code(), Some(1));
     assert!(lab.status("s1", "next").unwrap().reason.contains("missing required output"));
     assert_eq!(lab.status("s1", "test").unwrap().state, "blocked");
+    let missing =
+        lab.run("s1", &["cluster", "submit", "--force", "--after", &format!("{first}/missing"), "--cmd", "true"]);
     let args =
         ["cluster", "resubmit", &next, "--id", &fixed, "--cmd", r#"echo "$PODLY_TASK_ID $PODLY_CPUS" >output/app"#];
     lab.run("s1", &args);
@@ -1532,6 +1534,10 @@ fn resubmit_redirects_waiters_and_takes_a_complete_new_job() {
         serde_json::from_str(&lab.run("s1", &["cluster", "status", &test, "--json"])).unwrap();
     assert_eq!(consumer["details"]["after"][0], format!("{first}/app:renamed"));
     assert_eq!(consumer["resolved_after"][0], format!("{fixed}/app:renamed"));
+    let out = lab.ask("s1", &["cluster", "wait", &missing, "--json", "--timeout", "8s"]);
+    let row: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let reason = row["reason"].as_str().unwrap();
+    assert!(reason.contains(&first) && reason.contains(&fixed), "{reason}");
     for extra in [&["--dry-run"][..], &[]] {
         let rejected = lab
             .command("s1", &["cluster", "submit", "--after", &format!("{first}/missing"), "--cmd", "true"])
@@ -1546,7 +1552,7 @@ fn resubmit_redirects_waiters_and_takes_a_complete_new_job() {
     for extra in [vec![], vec!["--all"]] {
         let rows: Vec<serde_json::Value> =
             serde_json::from_str(&lab.run("s1", &[&["cluster", "status", "--json"][..], &extra].concat())).unwrap();
-        assert_eq!(rows[0]["id"], test);
+        assert!(rows.iter().take(2).any(|row| row["id"] == test));
     }
     assert!(!lab.ask("s1", &["cluster", "resubmit", &fixed, "--cmd", "true"]).status.success());
     for (machine, args, message) in [

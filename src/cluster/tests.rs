@@ -649,7 +649,7 @@ fn replacement_chain_keeps_place_and_never_redirects_a_started_job() -> anyhow::
     let list = files::Content { hash: "hash".into(), size: 23 };
     s.deliver(&Results { job: "fixed".into(), list: Some(list.clone()), bytes: 0, files: 0, problem: String::new() })?;
     assert_eq!(s.pending(&spec("a/file").after, None)?, None);
-    assert_eq!(s.sources("b")?, [list]);
+    assert_eq!(s.sources("b")?, [("fixed".to_owned(), list)]);
     s.clean("fixed")?;
     assert_eq!(s.pending(&spec("a/file").after, None)?, Some(Blocked("fixed".into())));
     s.grant("d", "node")?;

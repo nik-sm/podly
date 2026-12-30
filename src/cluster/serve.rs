@@ -216,7 +216,7 @@ pub enum Reply {
         list: Vec<Job>,
         seen: i64,
     },
-    Sources(Vec<Content>),
+    Sources(Vec<(String, Content)>),
     /// How many bytes of the output the server has.
     Saved(u64),
     List {
@@ -721,14 +721,7 @@ impl Service {
                         upstream.id
                     );
                     let list = result.list.context("the upstream files were deleted")?;
-                    let mut resolved = dep.clone();
-                    resolved.job.clone_from(&upstream.id);
-                    if let Err(error) = resolved.select(&self.files.tree(&list)?, &mut Default::default()) {
-                        if dep.job != upstream.id {
-                            bail!("{error}. Job {} replaced {}", upstream.id, dep.job);
-                        }
-                        return Err(error);
-                    }
+                    dep.select(&upstream.id, &self.files.tree(&list)?, &mut Default::default())?;
                 }
             }
         }
