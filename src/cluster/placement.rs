@@ -75,7 +75,7 @@ impl Capacity {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Free {
-    #[serde(flatten)]
+    #[serde(rename = "resources")]
     pub(super) left: Capacity,
     busy: bool,
     exclusive: bool,

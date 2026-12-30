@@ -1307,6 +1307,34 @@ mod tests {
     }
 
     #[test]
+    fn worker_replies_keep_numeric_gpu_indices_and_exclusive_use() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let service = service(dir.path());
+        let oak = member(&service, "oak", Role::Machine);
+        let mut offer = sync(2);
+        offer
+            .capacity
+            .as_mut()
+            .unwrap()
+            .devices
+            .insert(0, crate::cluster::placement::Gpu { model: "NVIDIA L4".into(), memory_mib: 23000 });
+        let mut spec = Spec::default();
+        spec.resources.exclusive = true;
+        {
+            let mut owner = service.server.lock();
+            let id = owner.id().to_owned();
+            owner.submit(&id, "exclusive", &serde_json::to_string(&spec)?)?;
+        }
+        work(&service, &oak, offer);
+        let encoded = serde_json::to_vec(&Reply::Workers(service.worker_list()))?;
+        let Reply::Workers(mut workers) = serde_json::from_slice(&encoded)? else { panic!("expected workers") };
+        let free = workers.remove(0).free.unwrap();
+        assert!(free.left.devices.contains_key(&0));
+        assert!(free.allocate("oak", &Default::default()).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn a_page_of_large_grants_leaves_room_for_changes_and_the_next_page_progresses() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let service = service(dir.path());
