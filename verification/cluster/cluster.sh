@@ -73,7 +73,7 @@ for fault in late cancel early undelivered unconfirmed restart invalid stale unl
     run_tlc Drain Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Workspace Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
-for fault in overlap reuse failed forgetRecovered partial rejoin journal; do
+for fault in overlap reuse failed forgetRecovered partial rejoin journal membership; do
     run_tlc Workspace Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Affinity Spec 'INVARIANT Safe
