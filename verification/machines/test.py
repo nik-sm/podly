@@ -323,7 +323,6 @@ def services(podly):
             second = oak.submit("after", 0)
             assert oak.results(second) == [second, second]
             elm.do("podly worker stop --drain --wait")
-            elm.machine.do("sync")
             elm.machine.cut_power()
             elm.machine.switch_on().wait()
             time.sleep(2)

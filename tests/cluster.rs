@@ -1699,3 +1699,25 @@ fn a_large_stdin_script_travels_as_a_file_and_does_not_block_the_queue() {
     assert_eq!(fs::read_to_string(lab.path("large/result")).unwrap(), "large\n");
     assert!(lab.run("s1", &["cluster", "status", id.trim(), "--json"]).len() < 4096);
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn stopping_without_a_worker_never_starts_jobs_or_falsely_confirms_a_drain() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    assert!(lab.submit("s1", "alive", 300).status.success());
+    lab.started("alive");
+    lab.kill("oak");
+    let refused = lab.ask("oak", &["worker", "stop", "--drain", "--wait"]);
+    assert!(!refused.status.success() && String::from_utf8_lossy(&refused.stderr).contains("resume supervision"));
+    assert!(lab.submit("s1", "queued", 1).status.success());
+    lab.run("oak", &["worker", "stop", "--wait"]);
+    assert_eq!(lab.seen("starts", "queued"), 0);
+    let name = format!("podlyjob-{}", lab.id("alive"));
+    assert_eq!(Command::new("podman").args(["container", "exists", &name]).status().unwrap().code(), Some(1));
+    lab.work("oak", 1, "");
+    assert_eq!(lab.end("s1", "alive", 300).reason, "canceled");
+    assert!(succeeded(&lab.end("s1", "queued", 1)));
+}

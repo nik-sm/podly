@@ -65,19 +65,53 @@ pub(super) fn running(dir: &Path, explicit: bool) -> Result<File> {
             Err(e) => return Err(e.into()),
         }
     }
+    File::open(dir)?.sync_all()?;
     Ok(lock)
 }
 
 pub(super) fn stop(dir: &Path, drain: bool, wait: bool) -> Result<()> {
     let lock = lock_file(dir)?;
-    match lock.try_lock() {
-        Ok(()) => return Ok(()),
-        Err(TryLockError::WouldBlock) => {}
+    let active = match lock.try_lock() {
+        Ok(()) => false,
+        Err(TryLockError::WouldBlock) => true,
         Err(TryLockError::Error(error)) => return Err(error.into()),
-    }
-    fs::write(dir.join(if drain { "drain" } else { "cancel" }), [])?;
-    if wait {
+    };
+    File::create(dir.join(if drain { "drain" } else { "cancel" }))?.sync_all()?;
+    File::open(dir)?.sync_all()?;
+    if active {
+        if !wait {
+            return Ok(());
+        }
         lock.lock()?;
+    }
+    // An interrupted supervisor can leave the helper and container alive.
+    // Inspect the journal under the same lock even if the process died while
+    // this command was waiting. Never start a worker to service a stop.
+    let path = dir.join("journal.db");
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let journal = Journal::open(&path)?;
+    let jobs = dir.join("jobs");
+    let open = journal.store().open_jobs()?;
+    if !drain {
+        for job in &open {
+            let folder = jobs.join(&job.id);
+            while Containers::look_in(&folder, &job.id)?.is_none() {
+                Containers::stop_in(&folder, &job.id, "canceled")?.wait()?;
+                thread::sleep(TICK);
+            }
+        }
+    }
+    if !open.is_empty() || (jobs.try_exists()? && fs::read_dir(jobs)?.next().transpose()?.is_some()) {
+        if drain {
+            bail!(
+                "the worker is stopped with unfinished jobs or pending results. Run podly worker start to resume supervision, then repeat the drain"
+            );
+        }
+        eprintln!(
+            "Local jobs have stopped. The next podly worker start will report their outcomes and return pending results."
+        );
     }
     Ok(())
 }

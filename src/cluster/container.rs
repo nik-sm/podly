@@ -220,7 +220,10 @@ impl Containers {
 
     /// Find out whether anything is left of a job. If not, say how it ended.
     pub fn look(&self, id: &str) -> Result<Option<Gone>> {
-        let folder = self.job(id);
+        Self::look_in(&self.job(id), id)
+    }
+
+    pub(super) fn look_in(folder: &Path, id: &str) -> Result<Option<Gone>> {
         if let Ok(lock) = File::open(folder.join("lock")) {
             match lock.try_lock() {
                 Ok(()) => {}
@@ -249,7 +252,11 @@ impl Containers {
     /// End a job. Repeat this until `look` says that it is over, because the
     /// container may not exist yet.
     pub fn stop(&self, id: &str, why: &str) -> Result<Child> {
-        note_stop(&self.job(id), why)?;
+        Self::stop_in(&self.job(id), id, why)
+    }
+
+    pub(super) fn stop_in(folder: &Path, id: &str, why: &str) -> Result<Child> {
+        note_stop(folder, why)?;
         let mut remove = Command::new("podman");
         remove.args(["rm", "--force", "--time=10", &name(id)]);
         remove.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
