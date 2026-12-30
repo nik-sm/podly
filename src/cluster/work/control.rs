@@ -62,16 +62,25 @@ pub(super) fn confirmed(dir: &Path) -> Result<Mode> {
     })
 }
 
-fn lock_file(dir: &Path) -> Result<File> {
+pub(crate) struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // A process that starts at this moment can hold a copy until exec.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_file(dir: &Path) -> Result<Lock> {
     crate::cluster::store::local(dir)?;
-    Ok(File::options().create(true).truncate(false).read(true).write(true).open(dir.join("running"))?)
+    Ok(Lock(File::options().create(true).truncate(false).read(true).write(true).open(dir.join("running"))?))
 }
 
 /// Keep the lock through the last delivery and closure of the journal.
-pub(crate) fn running(dir: &Path, explicit: bool) -> Result<Option<File>> {
+pub(crate) fn running(dir: &Path, explicit: bool) -> Result<Option<Lock>> {
     let lock = lock_file(dir)?;
     let mode = update(dir, |state| {
-        lock.try_lock().context(
+        lock.0.try_lock().context(
             "a worker is already running. If the worker is still registered, use podly worker stop --drain --wait first",
         )?;
         state.starting = explicit;
@@ -102,7 +111,7 @@ pub(crate) fn stop(dir: &Path, drain: bool, wait: bool) -> Result<()> {
     let lock = lock_file(dir)?;
     let mut active = false;
     let requested = update(dir, |state| {
-        active = match lock.try_lock() {
+        active = match lock.0.try_lock() {
             Ok(()) => false,
             Err(TryLockError::WouldBlock) => true,
             Err(TryLockError::Error(error)) => return Err(error.into()),
@@ -121,7 +130,7 @@ pub(crate) fn stop(dir: &Path, drain: bool, wait: bool) -> Result<()> {
         eprintln!(
             "Waiting for assigned jobs, result delivery and server confirmation. The worker needs a connection to the server."
         );
-        lock.lock()?;
+        lock.0.lock()?;
     }
     if mode(dir)? == Mode::Stopped {
         return Ok(());
@@ -195,6 +204,17 @@ fn withdraw(dir: &Path, journal: &mut Journal, mode: Mode) -> Result<()> {
         anyhow::ensure!(!news.is_empty(), "the server still has outstanding assignments");
         shorten(&mut news);
     }
+}
+
+#[test]
+fn a_process_that_starts_just_now_does_not_extend_the_lock() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let lock = running(temp.path(), true)?.unwrap();
+    let _inherited = lock.0.try_clone()?;
+    assert!(running(temp.path(), true).is_err());
+    drop(lock);
+    assert!(running(temp.path(), true)?.is_some());
+    Ok(())
 }
 
 #[test]
