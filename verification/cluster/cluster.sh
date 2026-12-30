@@ -36,3 +36,28 @@ done
 for fault in stale reopen; do
     run_tlc Volume Spec 'INVARIANT CorrectVolume' 12 "CONSTANTS Expected = \"right\" Fault = \"$fault\""
 done
+depends() {
+    run_tlc Depends "$4" "$5" "$6" "CONSTANTS Count = $1 Solo = $2 Fault = \"$3\""
+}
+depends 4 '{}' none Spec 'INVARIANT Safety
+PROPERTY Steady Kept Stuck' 0
+depends 4 '{2}' none Fair 'PROPERTY Scheduled Returns' 0
+depends 3 '{1,3}' none Fair 'PROPERTY Scheduled Returns' 0
+for fault in early ended again; do
+    depends 3 '{}' "$fault" Spec 'INVARIANT Upstream' 12
+done
+depends 3 '{}' running Spec 'INVARIANT Single' 12
+depends 3 '{}' loop Spec 'INVARIANT NoLoop' 12
+depends 3 '{}' place Spec 'PROPERTY Kept' 13
+depends 3 '{2}' reserve Fair 'PROPERTY Scheduled' 13
+for fault in loop shallow; do
+    depends 3 '{}' "$fault" Fair 'PROPERTY Returns' 13
+done
+for rare in NoRecovery NoFix NoDistantBlock; do
+    depends 3 '{}' none Spec "INVARIANT $rare" 12
+done
+
+run_tlc Placement Spec 'INVARIANT Capacity Distinct Protected' 0 'CONSTANT Fault = "none"'
+run_tlc Placement Spec 'INVARIANT Capacity' 12 'CONSTANT Fault = "forget"'
+run_tlc Placement Spec 'INVARIANT Distinct' 12 'CONSTANT Fault = "gpu"'
+run_tlc Placement Spec 'INVARIANT Protected' 12 'CONSTANT Fault = "bypass"'

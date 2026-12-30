@@ -37,7 +37,11 @@ CFG
     case "$expected" in
         0)  message="Model checking completed. No error has been found." ;;
         12) message="Error: Invariant ${property#INVARIANT } is violated." ;;
-        13) message="Error: Action property ${property#PROPERTY } is violated." ;;
+        13) if [ "$spec" = Fair ]; then
+                message="Error: Temporal properties were violated."
+            else
+                message="Error: Action property ${property#PROPERTY } is violated."
+            fi ;;
     esac
     if [ "$status" != "$expected" ] || ! grep -Fxq "$message" log; then
         cat log >&2
