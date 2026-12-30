@@ -2551,6 +2551,36 @@ fn a_surviving_job_uses_its_original_shared_volume_for_the_final_check() {
 }
 
 #[test]
+fn cleanup_never_reports_a_confirmed_skip_after_losing_the_reply() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "cleaned");
+    let file = lab.path("input");
+    fs::write(&file, "data").unwrap();
+    let id = lab.run("s1", &["cluster", "submit", "--force", "--input", file.to_str().unwrap(), "--cmd", "true"]);
+    lab.run("s1", &["cluster", "cancel", &id]);
+    let args = ["cluster", "cleanup", &id, "--logs", "--json"];
+    let preview = [&args[..], &["--dry-run"]].concat();
+    let check = |lab: &Lab, present: bool| {
+        let report: serde_json::Value = serde_json::from_str(&lab.run("s1", &preview)).unwrap();
+        assert_eq!(report[0]["server"], present);
+        assert_eq!(report[0]["logs"], present);
+    };
+    check(&lab, true);
+    let out = lab.ask("s1", &args);
+    lab.crashed("s1");
+    assert!(!out.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report[0]["id"], id);
+    assert_eq!(report[0].get("server"), Some(&serde_json::Value::Null));
+    assert_eq!(report[0].get("logs"), Some(&serde_json::Value::Null));
+    assert_eq!(report[0]["shared"], false);
+    assert!(report[0]["error"].as_str().unwrap().contains("no reply"));
+    lab.serve("s1", "");
+    check(&lab, false);
+}
+
+#[test]
 fn closing_the_cleanup_pipe_cannot_interrupt_the_batch() {
     let mut lab = Lab::new();
     lab.fake_default_image();

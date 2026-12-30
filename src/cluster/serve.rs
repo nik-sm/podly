@@ -791,6 +791,7 @@ impl Service {
             server.clean(&job)?;
             drop(server);
             self.clone().sweep(lists.into_iter().collect());
+            step("cleaned");
         }
         Ok(Reply::Cleaned { server: present, shared, logs })
     }
