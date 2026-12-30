@@ -650,9 +650,20 @@ impl Service {
                 Reply::Invitation { secret: self.server.lock().invite()?, addresses: self.addresses.clone() }
             }
             Request::Remove { name } => {
-                self.server.lock().remove(&name)?;
-                self.workers.lock().remove(&name);
-                Reply::Done
+                // Sync checks the membership and records contact under this same lock.
+                let mut server = self.server.lock();
+                let mut reports = self.workers.lock();
+                ensure!(
+                    reports.get(&name).is_none_or(|seen| seen.last.elapsed() >= ONLINE),
+                    "{name} is online. Run podly worker stop --wait on {name} to cancel jobs or podly worker stop --drain --wait to finish them. Wait {} seconds after the last report before removal",
+                    ONLINE.as_secs()
+                );
+                let ids: Vec<_> =
+                    server.names()?.into_iter().filter_map(|(id, worker)| (worker == name).then_some(id)).collect();
+                let assignments = server.granted(&ids)?.into_iter().map(|job| job.id).collect();
+                server.remove(&name)?;
+                reports.remove(&name);
+                Reply::Ids(assignments)
             }
         };
         if let Some(project) = project {

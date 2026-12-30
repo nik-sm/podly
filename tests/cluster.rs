@@ -172,6 +172,17 @@ exec {podman} \"$@\"
         fs::read_to_string(self.path(&format!("{machine}.log"))).unwrap_or_default()
     }
 
+    fn remove_offline(&self, server: &str, worker: &str) -> String {
+        wait("the server sees an offline worker", || {
+            let workers: Vec<serde_json::Value> =
+                serde_json::from_str(&self.run(server, &["cluster", "workers", "--json"])).unwrap();
+            workers.iter().any(|w| w["name"] == worker && w["online"] == false).then_some(())
+        });
+        let result = self.ask(server, &["cluster", "remove", worker]);
+        assert!(result.status.success(), "{result:?}");
+        String::from_utf8(result.stderr).unwrap()
+    }
+
     fn kill(&mut self, machine: &str) {
         let place = self.running.iter().position(|(name, _)| name == machine).expect("not running");
         let mut child = self.running.remove(place).1;
@@ -568,9 +579,19 @@ fn a_job_is_lost_if_its_worker_is_gone_for_good() {
     assert!(lab.submit("s1", "job", 30).status.success());
     let is = |lab: &Lab, state: &str| lab.status("s1", "job").is_some_and(|job| job.state == state);
     wait("the server hears of it", || is(&lab, "running").then_some(()));
+    let online = lab.ask("s1", &["cluster", "remove", "oak"]);
+    assert!(!online.status.success());
+    assert!(String::from_utf8_lossy(&online.stderr).contains("stop --drain --wait"));
+    let consumer = lab.run("s1", &["cluster", "submit", "--force", "--after", &lab.id("job"), "--cmd", "true"]);
     lab.kill("oak");
     assert!(is(&lab, "running"), "nobody knows better yet");
-    lab.run("s1", &["cluster", "remove", "oak"]);
+    let lost = lab.remove_offline("s1", "oak");
+    assert!(lost.contains(&lab.id("job")) && lost.contains("shared output"));
+    let blocked = lab.ask("s1", &["cluster", "wait", &consumer, "--timeout", "2s"]);
+    assert_eq!(blocked.status.code(), Some(5), "{blocked:?}");
+    let collect =
+        lab.ask("s1", &["cluster", "collect", &consumer, lab.path("blocked").to_str().unwrap(), "--timeout", "2s"]);
+    assert_eq!(collect.status.code(), Some(5), "{collect:?}");
     assert_eq!(lab.status("s1", "job").unwrap().state, "lost");
     // A server that starts again knows nothing about workers that do not ask.
     lab.kill("s1");
@@ -601,7 +622,7 @@ fn replacing_a_lost_job_stops_the_original_when_its_worker_rejoins() {
             lab.kill("oak");
             lab.serve("s1", "");
         }
-        lab.run("s1", &["cluster", "remove", "oak"]);
+        lab.remove_offline("s1", "oak");
         lab.join("s1", "elm");
         lab.work("elm", 1, "");
         lab.run(
@@ -646,7 +667,7 @@ fn replacing_a_lost_job_keeps_results_completed_offline() {
     lab.run("s1", &["cluster", "submit", "--force", "--id", &old, "--cmd", script]);
     lab.started("old");
     lab.kill("oak");
-    lab.run("s1", &["cluster", "remove", "oak"]);
+    lab.remove_offline("s1", "oak");
     fs::write(lab.path("witness/release"), "").unwrap();
     let result = lab.path("oak/cluster/worker/jobs").join(&old).join("result");
     wait("the job helper records the original exit", || result.exists().then_some(()));
@@ -2018,7 +2039,7 @@ fn on_the_server_join_runs_a_worker_without_replacing_the_admin() {
     assert_eq!(data["cpus"], 2);
     assert_eq!(data["accounting_only"], true);
     lab.run("s1", &["worker", "doctor"]);
-    lab.run("s1", &["cluster", "remove", "local-oak"]);
+    lab.remove_offline("s1", "local-oak");
     let out = lab.ask("s1", &["worker", "doctor", "--json"]);
     assert!(!out.status.success());
     let checks: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
@@ -2789,7 +2810,7 @@ fn the_original_server_knows_when_another_server_received_the_results() {
     lab.kill("oak");
     lab.kill("s2");
     lab.serve("s1", "");
-    lab.run("s1", &["cluster", "remove", "oak"]);
+    lab.remove_offline("s1", "oak");
     lab.join("s1", "oak");
     lab.work("oak", 1, "");
     wait("the original server learns the outcome", || lab.status("s1", "old").filter(|s| s.state == "succeeded"));

@@ -131,7 +131,12 @@ pub enum ClusterCommand {
         #[arg(long)]
         disable_linger: bool,
     },
-    /// Remove a machine that is gone for good
+    /// Revoke the registration of an offline worker and free the name
+    ///
+    /// For retirement, run podly worker stop --drain --wait on the worker.
+    /// The server refuses removal for 10 seconds after the last worker report.
+    /// Removal marks unfinished jobs lost. A disconnected machine can still
+    /// run jobs and write shared output. Removal leaves shared files in place.
     Remove {
         /// Name in the cluster
         name: String,
@@ -974,7 +979,17 @@ impl Client {
                 }
                 return Ok(i32::from(failed));
             }
-            ClusterCommand::Remove { name } => drop(self.ask(&Request::Remove { name })?),
+            ClusterCommand::Remove { name } => {
+                let Reply::Ids(jobs) = self.ask(&Request::Remove { name: name.clone() })?.0 else {
+                    bail!("unexpected answer")
+                };
+                eprintln!(
+                    "Removed registration for {name}. A disconnected worker can still run jobs and write shared output."
+                );
+                if !jobs.is_empty() {
+                    eprintln!("Lost assignments: {}. Check the original worker before resubmitting.", jobs.join(", "));
+                }
+            }
             ClusterCommand::Config { command: None } => {
                 let Reply::Storage { shared_output_gb, .. } = self.ask(&Request::Storage)?.0 else {
                     bail!("unexpected answer")

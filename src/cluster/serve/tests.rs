@@ -416,6 +416,11 @@ fn a_worker_that_stops_asking_is_not_online() {
     let Reply::List { workers, .. } = service.list(vec![], 0).unwrap() else { panic!("not a list") };
     let online: Vec<_> = workers.iter().map(|worker| (worker.name.as_str(), worker.online)).collect();
     assert_eq!(online, [("elm", true), ("oak", false)]);
+    let admin = member(&service, "local", Role::Admin);
+    let remove = |name: &str| service.clone().answer(&admin, Request::Remove { name: name.into() }, &[]);
+    assert!(remove("elm").unwrap_err().to_string().contains("stop --drain --wait"));
+    assert!(remove("oak").is_ok());
+    assert_eq!(service.server.lock().machines().unwrap(), ["elm"]);
 }
 
 /// Store some files and their list, as a client or a worker does.
