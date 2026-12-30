@@ -115,7 +115,7 @@ impl Store {
         Ok(Self(db))
     }
 
-    fn select(&self, which: &str, params: impl Params) -> Result<Vec<Job>> {
+    pub(super) fn select(&self, which: &str, params: impl Params) -> Result<Vec<Job>> {
         let mut query = self.0.prepare_cached(&format!("SELECT * FROM jobs {which}"))?;
         query.query_map(params, |row| Columns::try_from(row))?.map(|row| job(row?)).collect()
     }

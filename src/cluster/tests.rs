@@ -602,3 +602,57 @@ fn assigned_devices_survive_a_restart_and_cannot_be_changed() -> Result<()> {
     assert!(copy.copy(&[job]).is_err());
     Ok(())
 }
+
+#[test]
+fn replacement_chain_keeps_place_and_never_redirects_a_started_job() -> anyhow::Result<()> {
+    use after::Pending::{Blocked, Waiting};
+    use container::Spec;
+    let me = SERVERS[0];
+    let mut s = server(memory(), 0);
+    let spec = |after: &str| Spec {
+        after: after.split_whitespace().map(|a| a.parse().unwrap()).collect(),
+        ..Default::default()
+    };
+    for (id, needs) in [("a", ""), ("b", "a/file"), ("c", "b"), ("d", "")] {
+        s.submit(me, id, &serde_json::to_string(&spec(needs))?)?;
+    }
+    let order = |s: &Server| s.queue().unwrap().into_iter().map(|j| j.id).collect::<Vec<_>>();
+    assert!(s.replace(me, "bad", "a", &spec("c")).is_err());
+    assert!(s.replace("other", "bad", "a", &spec("")).is_err());
+    s.replace(me, "new", "a", &spec(""))?;
+    s.replace(me, "newer", "new", &spec(""))?;
+    assert_eq!(order(&s), ["newer", "b", "c", "d"]);
+    assert_eq!(s.latest("a")?.id, "newer");
+    assert!(s.replace(me, "bad", "a", &spec("")).is_err());
+    assert!(s.replace(me, "bad", "newer", &spec("a")).is_err());
+    assert!(s.check_cleanup("newer").is_err());
+    assert!(s.check_cleanup("a").is_ok());
+    let waiting = spec("c");
+    assert_eq!(s.pending(&waiting.after, None)?, Some(Waiting("newer".into())));
+    s.add("node", "oak", Role::Machine)?;
+    s.grant("newer", "node")?;
+    assert!(s.replace(me, "bad", "newer", &spec("")).is_err());
+    let mut record = s.latest("a")?;
+    record.end = Some(End::failed("error"));
+    s.store.put(&record)?;
+    assert_eq!(s.pending(&waiting.after, None)?, Some(Blocked("newer".into())));
+    s.replace(me, "fixed", "newer", &spec(""))?;
+    assert_eq!(order(&s), ["b", "c", "d", "fixed"]);
+    let mut record = s.latest("a")?;
+    record.end = Some(End { outcome: Outcome::Succeeded, reason: String::new() });
+    s.store.put(&record)?;
+    assert!(s.replace(me, "bad", "fixed", &spec("")).is_err());
+    assert_eq!(s.pending(&spec("a").after, None)?, None);
+    assert_eq!(s.pending(&spec("a/file").after, None)?, Some(Waiting("fixed".into())));
+    let list = files::Content { hash: "hash".into(), size: 23 };
+    s.deliver(&Results { job: "fixed".into(), list: Some(list.clone()), bytes: 0, files: 0, problem: String::new() })?;
+    assert_eq!(s.pending(&spec("a/file").after, None)?, None);
+    assert_eq!(s.sources("b")?, [list]);
+    s.clean("fixed")?;
+    assert_eq!(s.pending(&spec("a/file").after, None)?, Some(Blocked("fixed".into())));
+    s.grant("d", "node")?;
+    s.remove("oak")?;
+    s.replace(me, "explicit", "d", &spec(""))?;
+    assert_eq!(s.latest("d")?.id, "explicit");
+    Ok(())
+}

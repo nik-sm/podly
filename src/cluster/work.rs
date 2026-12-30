@@ -78,6 +78,20 @@ struct Preparing {
     thread: JoinHandle<Result<Prepared>>,
 }
 
+fn regular_output(root: &Path, name: &str) -> bool {
+    let mut path = root.to_owned();
+    if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    for part in name.split('/') {
+        path.push(part);
+        if !path.symlink_metadata().is_ok_and(|m| !m.is_symlink()) {
+            return false;
+        }
+    }
+    path.is_file()
+}
+
 fn is_running(child: &mut Child) -> bool {
     matches!(child.try_wait(), Ok(None))
 }
@@ -196,7 +210,17 @@ impl Worker {
         }
         for job in running {
             match self.containers.look(&job.id) {
-                Ok(Some(gone)) => {
+                Ok(Some(mut gone)) => {
+                    if gone.end.outcome == super::Outcome::Succeeded {
+                        let spec: super::container::Spec = serde_json::from_str(&job.spec)?;
+                        let root = self.containers.job(&job.id).join("files/output");
+                        for name in spec.required {
+                            if !super::after::relative(&name) || !regular_output(&root, &name) {
+                                gone.end = super::End::failed(format!("missing required output {name:?}"));
+                                break;
+                            }
+                        }
+                    }
                     self.journal.finish(gone)?;
                     step("finished");
                     self.news.push_back((true, job.id.clone()));

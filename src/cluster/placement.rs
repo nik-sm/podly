@@ -10,35 +10,17 @@ use serde::{Deserialize, Serialize};
 
 pub const GRACE: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, clap::Args)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct Request {
-    /// Number of CPUs to reserve
-    #[arg(long, default_value_t=1, value_parser=clap::value_parser!(u32).range(1..))]
     pub cpus: u32,
-    /// Memory to reserve in GB
-    #[arg(long, default_value_t=4, value_parser=clap::value_parser!(u32).range(1..))]
     pub ram_gb: u32,
-    /// Local scratch space to reserve in GB
-    #[arg(long = "disk-gb", default_value_t = 1)]
     pub scratch_gb: u32,
-    /// Whole GPUs to reserve exclusively
-    #[arg(long, default_value_t = 0)]
     pub gpus: u32,
-    /// Require a GPU model, for example L4
-    #[arg(long, requires = "gpus")]
     pub gpu_model: Option<String>,
-    /// Minimum memory in GB on each GPU
-    #[arg(long, requires = "gpus")]
     pub gpu_memory_gb: Option<u32>,
-    /// Run on this worker only
-    #[arg(long)]
     pub worker: Option<String>,
-    /// Require this tag on the worker (repeatable)
-    #[arg(long = "tag")]
     pub tags: Vec<String>,
-    /// Keep other jobs off the worker for the duration of this job
-    #[arg(long)]
     pub exclusive: bool,
 }
 

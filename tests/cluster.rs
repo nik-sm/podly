@@ -1088,3 +1088,69 @@ fn build_once_pass_selected_results_to_multiple_workers_and_block_on_failure() {
     lab.run("s1", &["cluster", "cleanup", &build]);
     assert_eq!(lab.status("s1", "blocked").unwrap().state, "blocked");
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn resubmit_redirects_waiters_and_keeps_inputs_and_settings() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    let (first, next, fixed, test) = (lab.id("first"), lab.id("next"), lab.id("fix"), lab.id("test"));
+    let src = lab.path("src");
+    fs::write(&src, "unchanged").unwrap();
+    lab.run(
+        "s1",
+        &[
+            "cluster",
+            "submit",
+            "--id",
+            &first,
+            "--input",
+            src.to_str().unwrap(),
+            "--env",
+            "VAL=it's ok",
+            "--cpus",
+            "2",
+            "--require-output",
+            "app",
+            "--cmd",
+            "true",
+        ],
+    );
+    fs::remove_file(src).unwrap();
+    lab.run(
+        "s1",
+        &[
+            "cluster",
+            "submit",
+            "--id",
+            &test,
+            "--after",
+            &format!("{first}/app:renamed"),
+            "--cmd",
+            "cat input/renamed >output/result",
+        ],
+    );
+    assert!(!lab.ask("s1", &["cluster", "resubmit", &first, "--after", &test]).status.success());
+    lab.run("s1", &["cluster", "resubmit", &first, "--id", &next, "--time-limit", "1m"]);
+    assert_eq!(lab.status("s1", "first").unwrap().reason, "replaced");
+    assert!(!lab.ask("s1", &["cluster", "resubmit", &first]).status.success());
+    lab.work("oak", 2, "");
+    assert_eq!(lab.collect("s1", "next", "failed").status.code(), Some(1));
+    assert!(lab.status("s1", "next").unwrap().reason.contains("missing required output"));
+    assert_eq!(lab.status("s1", "test").unwrap().state, "blocked");
+    let args = [
+        "cluster",
+        "resubmit",
+        &next,
+        "--id",
+        &fixed,
+        "--cmd",
+        r#"echo "$PODLY_TASK_ID $VAL $PODLY_CPUS $(cat input/src)" >output/app"#,
+    ];
+    lab.run("s1", &args);
+    lab.run("s1", &args);
+    assert!(lab.collect("s1", "test", "ok").status.success());
+    assert_eq!(fs::read_to_string(lab.path("ok/result")).unwrap(), format!("{fixed} it's ok 2 unchanged\n"));
+    assert!(!lab.ask("s1", &["cluster", "resubmit", &fixed]).status.success());
+}

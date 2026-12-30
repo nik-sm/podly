@@ -2,7 +2,7 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{IsTerminal, Read, Write, stderr, stdin, stdout},
+    io::{IsTerminal, Write, stderr, stdin, stdout},
     net::{IpAddr, TcpListener, UdpSocket},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
@@ -77,36 +77,14 @@ Podly sends ./run.py as input/run.py and runs ./input/run.py in the job containe
 The script needs a shebang and execute permission.
 For --cmd or -, the image needs Bash. Podly uses set -euo pipefail. A failed
 pipeline fails the job. Use ${NAME:-default} for optional variables.")]
-    Submit {
-        /// Wait for success. Optionally copy output/PATH to input/NAME (repeatable).
-        #[arg(long, value_name = "ID[/PATH[:NAME]]")]
-        after: Vec<super::after::After>,
+    Submit(Box<Submission>),
+    /// Replace a queued, unsuccessful or lost job. Downstream jobs follow the replacement.
+    Resubmit {
+        /// Job to replace
+        #[arg(value_name = "ID")]
+        old: String,
         #[command(flatten)]
-        resources: Box<super::placement::Request>,
-        /// Executable script to send, or - to read shell commands from standard input
-        #[arg(value_name = "SCRIPT")]
-        script: Option<PathBuf>,
-        /// Shell command or script text
-        #[arg(long, value_name = "COMMAND", allow_hyphen_values = true)]
-        cmd: Option<String>,
-        /// Send a file or folder. The job finds it in `input/` (repeatable)
-        #[arg(long, value_name = "PATH")]
-        input: Vec<PathBuf>,
-        /// Send a git folder as it is on disk, without what git ignores, to `worktree/`
-        #[arg(long, value_name = "DIR")]
-        worktree: Option<PathBuf>,
-        /// Leave out a file or folder of the worktree (repeatable)
-        #[arg(long, value_name = "PATH", requires = "worktree")]
-        exclude: Vec<PathBuf>,
-        /// Wait for the end of the job, and put its results into this new folder
-        #[arg(long, value_name = "DIR")]
-        collect: Option<PathBuf>,
-        /// End the job after this many seconds. Jobs have no time limit by default
-        #[arg(long, value_name = "SECONDS")]
-        time_limit: Option<u32>,
-        /// Repeat a submission that got no answer
-        #[arg(long)]
-        id: Option<String>,
+        options: Box<Submission>,
     },
     /// Show all jobs and how they ended
     Status {
@@ -158,6 +136,120 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         #[arg(long)]
         stderr: bool,
     },
+}
+
+#[derive(Debug, clap::Args, Default)]
+pub struct ResourceOptions {
+    /// Number of CPUs to reserve (default 1)
+    #[arg(long, value_parser=clap::value_parser!(u32).range(1..))]
+    pub cpus: Option<u32>,
+    /// Memory to reserve in GB (default 4)
+    #[arg(long, value_parser=clap::value_parser!(u32).range(1..))]
+    pub ram_gb: Option<u32>,
+    /// Local scratch space to reserve in GB (default 1)
+    #[arg(long = "disk-gb")]
+    pub scratch_gb: Option<u32>,
+    /// Whole GPUs to reserve exclusively (default 0)
+    #[arg(long)]
+    pub gpus: Option<u32>,
+    /// Require a GPU model, for example L4
+    #[arg(long)]
+    pub gpu_model: Option<String>,
+    /// Minimum memory in GB on each GPU
+    #[arg(long)]
+    pub gpu_memory_gb: Option<u32>,
+    /// Run on this worker only
+    #[arg(long)]
+    pub worker: Option<String>,
+    /// Require this tag on the worker (repeatable)
+    #[arg(long = "tag")]
+    pub tags: Vec<String>,
+    /// Keep other jobs off the worker for the duration of this job
+    #[arg(long)]
+    pub exclusive: bool,
+}
+
+impl ResourceOptions {
+    fn apply(self, r: &mut super::placement::Request) {
+        r.cpus = self.cpus.unwrap_or(r.cpus);
+        r.ram_gb = self.ram_gb.unwrap_or(r.ram_gb);
+        r.scratch_gb = self.scratch_gb.unwrap_or(r.scratch_gb);
+        r.gpus = self.gpus.unwrap_or(r.gpus);
+        if r.gpus == 0 && self.gpus.is_some() {
+            r.gpu_model = None;
+            r.gpu_memory_gb = None;
+        }
+        if let Some(model) = self.gpu_model {
+            r.gpu_model = Some(model);
+        }
+        if let Some(memory) = self.gpu_memory_gb {
+            r.gpu_memory_gb = Some(memory);
+        }
+        if let Some(worker) = self.worker {
+            r.worker = Some(worker);
+        }
+        if !self.tags.is_empty() {
+            r.tags = self.tags;
+        }
+        r.exclusive |= self.exclusive;
+    }
+}
+
+#[derive(Debug, clap::Args)]
+pub struct Submission {
+    /// Name in status and the dashboard
+    #[arg(long)]
+    name: Option<String>,
+    /// Set a job environment variable (repeatable)
+    #[arg(long, short = 'e', value_name = "NAME=VALUE")]
+    env: Vec<String>,
+    /// Fail the job if this file is missing from output/ (repeatable)
+    #[arg(long = "require-output", value_name = "PATH")]
+    required: Vec<String>,
+    /// Print only the ID (already the default)
+    #[arg(long, short = 'q')]
+    quiet: bool,
+    /// Wait for success. Optionally copy output/PATH to input/NAME (repeatable).
+    #[arg(long, value_name = "ID[/PATH[:NAME]]")]
+    after: Vec<super::after::After>,
+    #[command(flatten)]
+    resources: ResourceOptions,
+    /// Executable script to send, or - to read shell commands from standard input
+    #[arg(value_name = "SCRIPT")]
+    script: Option<PathBuf>,
+    /// Shell command or script text
+    #[arg(long, value_name = "COMMAND", allow_hyphen_values = true)]
+    cmd: Option<String>,
+    /// Send a file or folder. The job finds it in `input/` (repeatable)
+    #[arg(long, value_name = "PATH")]
+    input: Vec<PathBuf>,
+    /// Send a git folder as it is on disk, without what git ignores, to `worktree/`
+    #[arg(long, value_name = "DIR")]
+    worktree: Option<PathBuf>,
+    /// Leave out a file or folder of the worktree (repeatable)
+    #[arg(long, value_name = "PATH", requires = "worktree")]
+    exclude: Vec<PathBuf>,
+    /// Wait for the end of the job, and put its results into this new folder
+    #[arg(long, value_name = "DIR")]
+    collect: Option<PathBuf>,
+    /// End the job after a duration such as 90s, 30m, 4h or 2d. Jobs have no time limit by default
+    #[arg(long, value_name = "TIME",value_parser=seconds)]
+    time_limit: Option<u32>,
+    /// Repeat a submission that got no answer
+    #[arg(long)]
+    id: Option<String>,
+}
+
+fn seconds(raw: &str) -> Result<u32> {
+    let (n, multiplier) = match raw.as_bytes().last() {
+        Some(b's') => (raw.trim_end_matches('s'), 1),
+        Some(b'm') => (raw.trim_end_matches('m'), 60),
+        Some(b'h') => (raw.trim_end_matches('h'), 3600),
+        Some(b'd') => (raw.trim_end_matches('d'), 86400),
+        _ => (raw, 1),
+    };
+    ensure!(n.len() + 1 >= raw.len(), "use one suffix");
+    n.parse::<u32>()?.checked_mul(multiplier).context("duration too long")
 }
 
 impl ClusterCommand {
@@ -384,51 +476,8 @@ impl Client {
 
     fn run(&mut self, command: ClusterCommand) -> Result<i32> {
         match command {
-            ClusterCommand::Submit {
-                after,
-                resources,
-                script,
-                cmd,
-                input,
-                worktree,
-                exclude,
-                collect,
-                time_limit,
-                id,
-            } => {
-                if let Some(folder) = &collect {
-                    is_new(folder)?;
-                }
-                let mut capture = Capture::default();
-                let bash = cmd.is_some() || script.as_deref() == Some(Path::new("-"));
-                let cmd = match (cmd, script) {
-                    (Some(cmd), None) => cmd,
-                    (None, Some(path)) if path == Path::new("-") => {
-                        let mut text = String::new();
-                        stdin().read_to_string(&mut text)?;
-                        text
-                    }
-                    (None, Some(path)) => sources::script(&path, &mut capture)?,
-                    _ => bail!("submit a script or use --cmd"),
-                };
-                for path in &input {
-                    sources::input(path, &mut capture)?;
-                }
-                if let Some(dir) = &worktree {
-                    for path in sources::worktree(dir, &exclude, &mut capture)? {
-                        notice(format_args!("left out {path}, which is a repository of its own"));
-                    }
-                }
-                let id = id.map_or_else(names::job_id, Ok)?;
-                let spec =
-                    Spec { after, script: cmd, bash, timeout: time_limit, resources: *resources, ..Default::default() };
-                self.submit(&id, spec, capture)?;
-                println!("{id}");
-                if let Some(folder) = collect {
-                    stdout().flush()?;
-                    return self.collect(&id, &folder, &[]);
-                }
-            }
+            ClusterCommand::Submit(options) => return self.queue(None, *options),
+            ClusterCommand::Resubmit { old, options } => return self.queue(Some(old), *options),
             ClusterCommand::Collect { job, folder, only } => {
                 let folder = folder.unwrap_or_else(|| PathBuf::from(&job));
                 is_new(&folder)?;
@@ -504,6 +553,130 @@ impl Client {
             ClusterCommand::Serve { .. } | ClusterCommand::Join { .. } => bail!("not a request"),
         }
         Ok(0)
+    }
+
+    fn queue(&mut self, old: Option<String>, options: Submission) -> Result<i32> {
+        if let Some(folder) = &options.collect {
+            is_new(folder)?;
+        }
+        let mut spec = if let Some(id) = &old {
+            let Reply::List { jobs, results, workers, names, .. } = self.ask(&Request::Look { job: id.clone() })?.0
+            else {
+                bail!("unexpected answer")
+            };
+            let job = jobs.into_iter().next().context("unknown job")?;
+            let mut spec: Spec =
+                serde_json::from_str(&job.spec).context("the original job settings are no longer available")?;
+            if spec.input.is_some() && results.first().is_some_and(|r| r.list.is_none()) {
+                ensure!(
+                    options.worktree.is_some() || !options.input.is_empty() || options.script.is_some(),
+                    "the original inputs were deleted. Supply --worktree or --input"
+                );
+                notice(format_args!("the original inputs were deleted. Using only the supplied files"));
+                spec.input = None;
+            }
+            let line = self.describe(job, results.into_iter().next(), &workers, &names);
+            if line.state == "lost" {
+                notice(format_args!("job {id} may still run on its original worker"));
+            }
+            spec
+        } else {
+            Spec::default()
+        };
+        spec.replaces = old;
+        options.resources.apply(&mut spec.resources);
+        if options.time_limit.is_some() {
+            spec.timeout = options.time_limit;
+        }
+        if !options.after.is_empty() {
+            spec.after = options.after;
+        }
+        if !options.required.is_empty() {
+            spec.required = options.required;
+        }
+        for path in &spec.required {
+            ensure!(super::after::relative(path), "expected a file name relative to output/");
+        }
+        for variable in options.env {
+            let (key, value) = variable.split_once('=').context("use --env NAME=VALUE")?;
+            container::check_variable(key)?;
+            spec.env.insert(key.into(), value.into());
+        }
+        let mut capture = Capture::default();
+        if let Some(name) = options.name {
+            spec.name = Some(name);
+        }
+        match (options.cmd, options.script) {
+            (Some(cmd), None) => {
+                spec.bash = true;
+                spec.script = cmd;
+            }
+            (None, Some(path)) if path == Path::new("-") => {
+                spec.bash = true;
+                spec.script = std::io::read_to_string(stdin())?;
+            }
+            (None, Some(path)) => {
+                spec.script = sources::script(&path, &mut capture)?;
+                spec.bash = false;
+                if spec.name.is_none() {
+                    spec.name = path.file_stem().and_then(|n| n.to_str()).map(str::to_owned);
+                }
+            }
+            (None, None) if spec.replaces.is_some() => {}
+            _ => bail!("submit a script or use --cmd"),
+        }
+        if spec.name.is_none() {
+            spec.name = spec.script.lines().find(|s| !s.trim().is_empty()).map(str::to_owned);
+        }
+        for path in &options.input {
+            sources::input(path, &mut capture)?;
+        }
+        if let Some(dir) = &options.worktree {
+            for path in sources::worktree(dir, &options.exclude, &mut capture)? {
+                notice(format_args!("left out {path}, which is a repository of its own"));
+            }
+        }
+        if let Some(input) = &spec.input {
+            self.inherit(input, &mut capture, options.worktree.is_some())?;
+        }
+        let id = options.id.map_or_else(names::job_id, Ok)?;
+        self.submit(&id, spec, capture)?;
+        println!("{id}");
+        if let Some(folder) = options.collect {
+            stdout().flush()?;
+            return self.collect(&id, &folder, &[]);
+        }
+        Ok(0)
+    }
+
+    /// Only fetch the manifest. Unchanged files stay on the server.
+    fn inherit(&mut self, list: &Content, capture: &mut Capture, worktree: bool) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Files::open(dir.path(), false)?;
+        if have(&mut self.0, vec![list.clone()])? != [list.size] {
+            ensure!(
+                worktree || !capture.tree.0.is_empty(),
+                "the original inputs are missing. Supply --worktree or --input"
+            );
+            notice(format_args!("the original inputs are missing. Using only the supplied files"));
+            return Ok(());
+        }
+        download(
+            vec![(list.clone(), 0)],
+            |parts| Ok(self.ask(&Request::Get(parts))?.1),
+            |part, bytes| store.put(std::slice::from_ref(part), bytes).map(|_| ()),
+        )
+        .context("cannot get the original inputs")?;
+        let mut tree = store.tree(list)?;
+        tree.0.retain(|name, _| {
+            if name == "worktree" || name.starts_with("worktree/") {
+                return !worktree;
+            }
+            let target = name.split('/').nth(1);
+            target.is_none_or(|n| !capture.tree.0.contains_key(&format!("input/{n}")))
+        });
+        capture.tree.0.extend(tree.0);
+        Ok(())
     }
 
     /// Send what the server does not have, and then the job. The server only

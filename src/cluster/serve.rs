@@ -406,11 +406,11 @@ impl Service {
                     owner.pending(&settings.after, None)?;
                     for dep in settings.after.iter().filter(|d| d.target().is_some()) {
                         let upstream = owner.latest(&dep.job)?;
-                        if let Some(result) = owner.results(&upstream.id)? {
+                        if upstream.end.is_some_and(|e| e.outcome == super::Outcome::Succeeded)
+                            && let Some(result) = owner.results(&upstream.id)?
+                        {
                             let list = result.list.context("the upstream files were deleted")?;
-                            if upstream.end.is_some_and(|e| e.outcome == super::Outcome::Succeeded) {
-                                dep.select(&self.files.tree(&list)?, &mut Default::default())?;
-                            }
+                            dep.select(&self.files.tree(&list)?, &mut Default::default())?;
                         }
                     }
                 }
@@ -426,7 +426,11 @@ impl Service {
                 } else {
                     None
                 };
-                owner.submit(&server, &job, &serde_json::to_string(&settings)?)?;
+                if let Some(old) = &settings.replaces {
+                    owner.replace(&server, &job, old, &settings)?;
+                } else {
+                    owner.submit(&server, &job, &serde_json::to_string(&settings)?)?;
+                }
                 step("submitted");
                 Reply::Done
             }
@@ -532,7 +536,7 @@ impl Service {
         }
         let now = Instant::now();
         let mut waiting = self.waiting.lock();
-        let queue = server.store().open_jobs()?;
+        let queue = server.queue()?;
         let queued: HashSet<_> = queue.iter().filter(|j| server.waits(j)).map(|j| &j.id).collect();
         waiting.retain(|id, _| queued.contains(id));
         let workers = self.workers.lock();
@@ -896,6 +900,10 @@ mod tests {
 
     fn spec(input: Option<Content>) -> String {
         serde_json::to_string(&Spec {
+            replaces: None,
+            name: None,
+            env: Default::default(),
+            required: vec![],
             after: vec![],
             bash: false,
             resources: Default::default(),

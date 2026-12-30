@@ -38,6 +38,14 @@ pub(super) const LONGEST_OUTPUT: usize = 64 << 20;
 pub struct Spec {
     pub script: String,
     #[serde(default)]
+    pub replaces: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub required: Vec<String>,
+    #[serde(default)]
     pub after: Vec<super::after::After>,
     #[serde(default)]
     pub bash: bool,
@@ -78,6 +86,19 @@ pub struct Prepared {
     options: Vec<String>,
 }
 
+pub fn check_variable(key: &str) -> Result<()> {
+    ensure!(
+        !key.is_empty()
+            && !key.starts_with("PODLY_")
+            && key
+                .bytes()
+                .enumerate()
+                .all(|(i, c)| c == b'_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())),
+        "invalid or reserved environment variable name {key:?}"
+    );
+    Ok(())
+}
+
 /// Sandboxes are called `podly-...`. A job must never be mistaken for one.
 fn name(id: &str) -> String {
     format!("podlyjob-{id}")
@@ -113,7 +134,11 @@ impl Containers {
         if let Some((files, tree)) = input {
             files.unpack(tree, &folder.join("files"))?;
         }
-        let guard = self.volume.as_ref().map(|v| v.prepare(&job.id, &job.server)).transpose()?.unwrap_or_default();
+        let mut guard = self.volume.as_ref().map(|v| v.prepare(&job.id, &job.server)).transpose()?.unwrap_or_default();
+        for (key, value) in &spec.env {
+            check_variable(key)?;
+            guard.push_str(&format!("export {key}='{}'\n", value.replace('\'', "'\\''")));
+        }
         let script = if spec.bash {
             fs::write(folder.join("files/command"), &spec.script)?;
             "command -v bash >/dev/null || { echo 'This job needs Bash in the image for --cmd or standard input.' >&2; exit 127; }\nexec bash -euo pipefail /job/command"
@@ -126,7 +151,11 @@ impl Containers {
         lock.lock()?;
         write!(lock, "{}", uptime()?)?;
         let r = &spec.resources;
-        let mut options = vec![format!("--env=PODLY_CPUS={}", r.cpus), format!("--env=PODLY_RAM_GB={}", r.ram_gb)];
+        let mut options = vec![
+            format!("--env=PODLY_TASK_ID={}", job.id),
+            format!("--env=PODLY_CPUS={}", r.cpus),
+            format!("--env=PODLY_RAM_GB={}", r.ram_gb),
+        ];
         if self.enforced {
             options.extend([format!("--cpus={}", r.cpus), format!("--memory={}", u64::from(r.ram_gb) * 1_000_000_000)]);
         }
@@ -198,6 +227,10 @@ impl Containers {
     pub fn check(&self) -> Result<()> {
         let id = format!("check-{}", super::digest(super::secret()?.as_bytes()));
         let spec = serde_json::to_string(&Spec {
+            replaces: None,
+            name: None,
+            env: Default::default(),
+            required: vec![],
             after: vec![],
             bash: false,
             shared_output_gb: None,

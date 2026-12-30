@@ -17,7 +17,7 @@ pub struct After {
     name: Option<String>,
 }
 
-fn relative(path: &str) -> bool {
+pub fn relative(path: &str) -> bool {
     path.split('/').all(|part| !matches!(part, "" | "." | "..") && !part.contains([':', '\0']))
 }
 
@@ -198,5 +198,62 @@ impl Server {
             }
         }
         Ok(())
+    }
+}
+
+impl Server {
+    /// Commit the old job's end, replacement and place with the new job.
+    /// A grant competing with this request takes the same server lock.
+    pub fn replace(&mut self, server: &str, id: &str, replaces: &str, spec: &Spec) -> Result<()> {
+        check_id(id)?;
+        ensure!(server == self.id, "job belongs to another server");
+        let encoded = serde_json::to_string(spec)?;
+        if self.store.get(id)?.is_some() {
+            return self.submit(server, id, &encoded);
+        }
+        let mut old = self.latest(replaces)?;
+        ensure!(old.id == replaces, "{replaces} was already replaced by {}", old.id);
+        let queued = self.waits(&old);
+        let lost = old.end.is_none()
+            && match &old.worker {
+                Some(worker) => !self.names()?.iter().any(|(id, _)| id == worker),
+                None => old.server != self.id,
+            };
+        ensure!(
+            queued || lost || old.end.as_ref().is_some_and(|e| e.outcome != Outcome::Succeeded),
+            "cannot replace a running or successful job"
+        );
+        self.pending(&spec.after, Some(replaces))?;
+        let new = Job {
+            id: id.into(),
+            server: server.into(),
+            spec: encoded,
+            canceled: false,
+            worker: None,
+            end: None,
+            devices: vec![],
+        };
+        self.store.together(|store| {
+            if queued {
+                old.end = Some(super::End::not_started("replaced"));
+                store.put(&old)?;
+            }
+            store.put(&new)?;
+            let before = if queued { replaces } else { id };
+            store.0.execute(
+                "INSERT INTO replacements SELECT ?1,?2,
+                coalesce((SELECT place FROM replacements WHERE new=?3),rowid) FROM jobs WHERE id=?3",
+                rusqlite::params![replaces, id, before],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn queue(&self) -> Result<Vec<Job>> {
+        self.store.select(
+            r#"WHERE "end" IS NULL ORDER BY
+            coalesce((SELECT place FROM replacements WHERE new=jobs.id),rowid)"#,
+            [],
+        )
     }
 }
