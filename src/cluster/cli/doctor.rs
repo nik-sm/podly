@@ -9,6 +9,13 @@ struct Check {
     detail: String,
 }
 
+pub(super) fn local_server(client: &mut Client, dir: &Path) -> Result<Vec<Worker>> {
+    const GUIDANCE: &str = "Run podly cluster doctor on the server or podly worker doctor on a worker";
+    ensure!(dir.join("server.db").is_file(), "no local server database. {GUIDANCE}");
+    let Reply::Workers(workers) = client.ask(&Request::Doctor).context(GUIDANCE)?.0 else { bail!("unexpected answer") };
+    Ok(workers)
+}
+
 pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
     let mut checks = vec![];
     let mut report = |name, result: Result<String>| {
@@ -31,7 +38,7 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
     let mut client = if worker { Client::open(&dir) } else { Client::open(&root.join("client")) };
     let server = (|| {
         let c = client.as_mut().map_err(|e| anyhow::anyhow!("{e:#}"))?;
-        let workers = c.workers()?;
+        let workers = if worker { c.workers()? } else { local_server(c, &dir)? };
         let online = workers.iter().filter(|w| w.online).count();
         let accepting = workers.iter().filter(|w| w.online && w.capacity.is_some()).count();
         Ok(format!("{} reachable, {} in contact, {accepting} accepting jobs", c.0.server, counted(online, "worker")))
@@ -138,9 +145,7 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
                     "rootless Podman is required. {}",
                     String::from_utf8_lossy(&out.stderr)
                 );
-                if dir.join("server.db").exists()
-                    && let Some(id) = pinned
-                {
+                if let Some(id) = pinned {
                     images::local(images::hash(&id)?)?;
                 }
                 Ok("rootless Podman available".into())

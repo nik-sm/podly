@@ -140,7 +140,7 @@ pub(super) fn start() -> Result<()> {
 
 pub(super) fn status(state: &Path, unit: &str) -> Result<String> {
     if !installed(state, unit)? {
-        return Ok("foreground mode".into());
+        return Ok(format!("{unit} is not installed"));
     }
     ctl(&["is-enabled", unit])?;
     ctl(&["is-active", unit])?;

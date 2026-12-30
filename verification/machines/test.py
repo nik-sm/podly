@@ -310,6 +310,9 @@ def services(podly):
                 return oak.machine.ask("podly cluster workers | grep -q online", user="dev")[0] == 0
             wait("first start", ready)
             oak.do("podly cluster doctor")
+            code, text = elm.machine.ask("podly cluster doctor --json", user="dev")
+            assert code and any(item["name"] == "server" and not item["ok"] and "podly worker doctor" in item["detail"]
+                                for item in json.loads(text)), text
             for host, role in ((oak, "cluster"), (elm, "worker")):
                 checks = json.loads(host.do(f"podly {role} doctor --json"))
                 assert all(item["ok"] for item in checks), checks

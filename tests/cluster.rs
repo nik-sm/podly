@@ -121,7 +121,7 @@ exec {podman} \"$@\"
     fn fake_default_image(&self) {
         program::write_program(
             &self.path("bin/podman"),
-            &format!("#!/bin/sh\n[ \"$1 $2\" = 'image inspect' ] && echo {}\n", "a".repeat(64)),
+            &format!("#!/bin/sh\ncase \"$1\" in image) echo {};; info) echo true;; *) exit 1;; esac\n", "a".repeat(64)),
         );
     }
 
@@ -785,6 +785,55 @@ esac
     assert_eq!(rows[0]["name"], "oak");
     assert_eq!(rows[0]["online"], false);
     assert!(rows[0]["last_seen_secs"].is_null() && rows[0]["capacity"].is_null());
+}
+
+#[test]
+fn cluster_doctor_requires_the_local_server_even_after_a_worker_joins() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "");
+    lab.serve("old", "");
+    lab.kill("old");
+    lab.join("s1", "oak");
+    lab.join("s1", "old"); // A stale local server database cannot prove the admin role.
+    lab.join_as("s1", "s1", "elm");
+    for machine in ["s1", "oak", "old"] {
+        lab.run(machine, &["cluster", "workers"]);
+        let result = lab
+            .command(machine, &["cluster", "doctor", "--json"])
+            .env("XDG_CONFIG_HOME", lab.path(machine).join("xdg"))
+            .output()
+            .unwrap();
+        let checks: Vec<serde_json::Value> = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(result.status.success(), machine == "s1", "{machine}: {checks:?}");
+        let server = checks.iter().find(|c| c["name"] == "server").unwrap();
+        assert_eq!(server["ok"], machine == "s1");
+        if machine != "s1" {
+            assert!(server["detail"].as_str().unwrap().contains("podly worker doctor"), "{server}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "waits for the server startup timeout"]
+fn a_remote_worker_registration_cannot_confirm_a_local_server_installation() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "");
+    lab.serve("oak", "");
+    lab.kill("oak");
+    lab.join("s1", "oak");
+    // The manager accepts the start but the service never answers.
+    program::write_program(&lab.path("bin/systemctl"), "#!/bin/sh\nexit 0\n");
+    program::write_program(&lab.path("bin/loginctl"), "#!/bin/sh\necho yes\n");
+    let out = lab
+        .command("oak", &["cluster", "init", "--install-services", "--listen", "127.0.0.1:0"])
+        .env("XDG_CONFIG_HOME", lab.path("xdg"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("server did not start"), "{out:?}");
+    assert!(lab.path("xdg/systemd/user/podly-server.service").is_file());
+    lab.run("oak", &["cluster", "workers"]);
 }
 
 #[test]

@@ -108,6 +108,8 @@ pub enum Request {
         skip: usize,
     },
     Workers,
+    /// Same view as Workers, but require the server operator for local health checks.
+    Doctor,
     /// Jobs that changed after `seen`.
     List {
         seen: i64,
@@ -487,7 +489,8 @@ impl Service {
                 | Request::Sync(_)
                 | Request::Save { .. }
                 | Request::Deliver { .. } => member.role == Role::Machine,
-                Request::Access { .. }
+                Request::Doctor
+                | Request::Access { .. }
                 | Request::Submit { .. }
                 | Request::Cancel { .. }
                 | Request::OlderThan { .. }
@@ -635,7 +638,7 @@ impl Service {
                 let jobs = self.server.lock().overview(project)?;
                 self.page(jobs.into_iter().skip(skip).collect(), skip)?
             }
-            Request::Workers => Reply::Workers(self.worker_list(&self.server.lock())?),
+            Request::Workers | Request::Doctor => Reply::Workers(self.worker_list(&self.server.lock())?),
             Request::List { seen } => {
                 let (jobs, seen) = self.server.lock().store().project_changes(seen, project)?;
                 self.list(jobs, seen)?

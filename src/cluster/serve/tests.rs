@@ -115,7 +115,7 @@ fn a_role_allows_some_requests_and_no_others() {
     let text = String::new;
     // The first number says who may send it: 1 any machine, 2 the server's own user.
     let none = || Content { hash: "0".repeat(64), size: 1 };
-    let requests: [(u8, &dyn Fn() -> Request); 21] = [
+    let requests: [(u8, &dyn Fn() -> Request); 22] = [
         (1, &|| Request::Sources { job: "job".into() }),
         (1, &|| Request::Sync(sync(0))),
         (1, &|| Request::Save { job: "job".into(), stream: Stream::Stdout, from: 0 }),
@@ -123,6 +123,7 @@ fn a_role_allows_some_requests_and_no_others() {
         (2, &|| Request::Cancel { job: text() }),
         (3, &|| Request::Overview { skip: 0 }),
         (3, &|| Request::Workers),
+        (2, &|| Request::Doctor),
         (3, &|| Request::List { seen: 0 }),
         (3, &|| Request::Read { job: text(), stream: Stream::Stdout, from: 0 }),
         (2, &|| Request::SetLimit { gb: 100 }),

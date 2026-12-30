@@ -555,7 +555,7 @@ fn run_cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
                     &["cluster", "init", "--listen", &listen, "--image", &image],
                 )?;
                 let began = Instant::now();
-                while !Client::open(&client).is_ok_and(|mut c| c.workers().is_ok()) {
+                while !Client::open(&client).is_ok_and(|mut c| doctor::local_server(&mut c, &server).is_ok()) {
                     ensure!(
                         began.elapsed() < Duration::from_secs(15),
                         "server did not start. Check journalctl --user -u podly-server"
