@@ -1264,6 +1264,27 @@ fn long_logs_keep_the_error_at_the_end_without_inserting_text() {
     assert!(saved.stdout[5..saved.stdout.len() - 3].iter().all(|b| *b == 0));
 }
 
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn missing_required_output_preserves_log_truncation_warnings() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let script = "head -c 68157440 /dev/zero";
+    let id = lab.run("s1", &["cluster", "submit", "--force", "--require-output", "missing", "--cmd", script]);
+    let saved = lab.ask("s1", &["cluster", "logs", "--follow", &id]);
+    assert!(saved.status.success());
+    assert_eq!(saved.stdout.len(), 64 << 20);
+    assert!(saved.stdout.iter().all(|b| *b == 0));
+    let warning = "stdout: omitted 1048576 bytes";
+    assert!(String::from_utf8_lossy(&saved.stderr).contains(warning), "{:?}", saved.stderr);
+    let row: serde_json::Value = serde_json::from_str(&lab.run("s1", &["cluster", "status", &id, "--json"])).unwrap();
+    assert_eq!(row["state"], "failed");
+    let reason = row["reason"].as_str().unwrap();
+    assert!(reason.contains("missing required output") && reason.contains(warning), "{row}");
+}
+
 impl Lab {
     fn shared(&mut self) -> PathBuf {
         let share = self.path("shared");

@@ -267,8 +267,8 @@ impl Sizes {
         let (mut gone, task) = self.finishing.remove(id)?;
         match task.join().unwrap_or_else(|_| Err(anyhow::anyhow!("size check failed"))) {
             Ok(false) => {}
-            Ok(true) => gone.end = super::End::failed("shared output exceeded its limit"),
-            Err(error) => gone.end = super::End::failed(format!("cannot check shared output: {error:#}")),
+            Ok(true) => gone.end = gone.end.failed_after("shared output exceeded its limit"),
+            Err(error) => gone.end = gone.end.failed_after(format!("cannot check shared output: {error:#}")),
         }
         Some(gone)
     }
@@ -406,7 +406,9 @@ fn periodic_and_final_scans_agree_with_the_shared_output_model() -> Result<()> {
                 sizes.check(std::slice::from_ref(&job));
                 assert_eq!(sizes.exceeded.contains("job"), early.is_some_and(|bytes| bytes > LIMIT));
             }
-            let gone = Gone { job: job.id.clone(), end: End { outcome: Outcome::Succeeded, reason: String::new() } };
+            let warning = "stderr: omitted 127 bytes in the middle";
+            let end = End { outcome: Outcome::Succeeded, reason: format!("exit code 0, {warning}") };
+            let gone = Gone { job: job.id.clone(), end };
             sizes.finish(&job, gone, 1);
             let result = loop {
                 if let Some(gone) = sizes.checked("job") {
@@ -415,8 +417,9 @@ fn periodic_and_final_scans_agree_with_the_shared_output_model() -> Result<()> {
                 ensure!(start.elapsed() < Duration::from_secs(5), "final scan stalled");
                 thread::sleep(Duration::from_millis(1));
             };
+            assert!(result.end.reason.ends_with(warning));
             if early.is_some_and(|bytes| bytes > LIMIT) || last.is_some_and(|bytes| bytes > LIMIT) {
-                assert_eq!(result.end, End::failed("shared output exceeded its limit"));
+                assert_eq!(result.end, End::failed(format!("shared output exceeded its limit, {warning}")));
             } else if last.is_none() {
                 assert!(result.end.reason.contains("cannot check shared output"));
                 assert_eq!(result.end.outcome, Outcome::Failed);

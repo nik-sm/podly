@@ -306,7 +306,7 @@ impl Worker {
                         let root = self.containers.job(&job.id).join("files/output");
                         for name in &spec.required {
                             if !super::after::relative(name) || !regular_output(&root, name) {
-                                gone.end = super::End::failed(format!(
+                                gone.end = gone.end.failed_after(format!(
                                     "missing required output file output/{name}. Give --require-output a regular file path relative to output/"
                                 ));
                                 break;

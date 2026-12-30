@@ -263,14 +263,7 @@ impl Containers {
         if root.try_exists()? {
             fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
         }
-        let end = if let Ok(why) = fs::read_to_string(folder.join("stopped")) {
-            End::failed(why)
-        } else if let Ok(result) = fs::read_to_string(folder.join("result")) {
-            serde_json::from_str(&result).context("damaged result")?
-        } else {
-            End::failed("the machine or its Podman stopped")
-        };
-        Ok(Some(Gone { job: id.into(), end }))
+        Ok(Some(Gone { job: id.into(), end: recorded_end(folder)? }))
     }
 
     /// End a job. Repeat this until `look` says that it is over, because the
@@ -405,6 +398,33 @@ done </proc/mounts
 echo "error output" >&2
 exit 7
 "#;
+
+impl End {
+    /// A stop or a failed output check overrides the process exit, but the
+    /// stream diagnostics appended by `run` still describe the saved logs.
+    pub(super) fn failed_after(&self, reason: impl Into<String>) -> Self {
+        let mut failure = Self::failed(reason);
+        if let Some((_, warnings)) = self.reason.split_once(", ")
+            && (warnings.starts_with("stdout: ") || warnings.starts_with("stderr: "))
+        {
+            failure.reason.push_str(", ");
+            failure.reason.push_str(warnings);
+        }
+        failure
+    }
+}
+
+fn recorded_end(folder: &Path) -> Result<End> {
+    let result = match fs::read_to_string(folder.join("result")) {
+        Ok(text) => serde_json::from_str::<End>(&text).context("damaged result"),
+        Err(_) => Ok(End::failed("the machine or its Podman stopped")),
+    };
+    match (fs::read_to_string(folder.join("stopped")), result) {
+        (Ok(why), Ok(end)) => Ok(end.failed_after(why)),
+        (Ok(why), Err(_)) => Ok(End::failed(why)),
+        (Err(_), result) => result,
+    }
+}
 
 /// The first reason counts, and none if the job ended just in time.
 pub(super) fn note_stop(folder: &Path, why: &str) -> Result<()> {
@@ -652,6 +672,23 @@ mod tests {
         fs::write(dir.path().join("result"), "")?;
         note_stop(dir.path(), "canceled")?;
         assert_eq!(noted(), None, "it ended just in time");
+        Ok(())
+    }
+
+    #[test]
+    fn a_stop_preserves_both_stream_warnings_if_the_helper_saved_them() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path();
+        note_stop(folder, "canceled")?;
+        assert_eq!(recorded_end(folder)?, End::failed("canceled"));
+        let warnings = "stdout: omitted 7 bytes in the middle, stderr: omitted 3 bytes in the middle";
+        let end = End::failed(format!("exit code 137, {warnings}"));
+        fs::write(folder.join("result"), serde_json::to_vec(&end)?)?;
+        assert_eq!(recorded_end(folder)?, End::failed(format!("canceled, {warnings}")));
+        fs::write(folder.join("result"), b"")?;
+        assert_eq!(recorded_end(folder)?, End::failed("canceled"));
+        fs::remove_file(folder.join("stopped"))?;
+        assert!(recorded_end(folder).is_err());
         Ok(())
     }
 
