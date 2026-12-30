@@ -160,8 +160,10 @@ impl ClusterCommand {
 pub enum ConfigCommand {
     /// Set the maximum shared output per job, in GB
     Set {
+        /// Setting to change for future submissions
         #[arg(value_parser = ["shared-output-gb"])]
         setting: String,
+        /// Maximum shared output per job in GB (default 100)
         #[arg(value_parser=clap::value_parser!(u32).range(1..))]
         gb: u32,
     },
