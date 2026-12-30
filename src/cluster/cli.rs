@@ -199,7 +199,7 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         /// Job IDs
         #[arg(required = true, value_name = "ID")]
         jobs: Vec<String>,
-        /// Return when the first job ends
+        /// Select the earliest recorded finish time, then the lowest ID. JSON marks the selected job.
         #[arg(long)]
         any: bool,
         /// Maximum wait, for example 30s or 2h (exit 124 on timeout)
@@ -773,8 +773,12 @@ struct Response {
     error: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct Line {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
     name: Option<String>,
     finished_at: Option<i64>,
     replaced_by: Option<String>,
@@ -955,7 +959,15 @@ impl Client {
             ClusterCommand::Workers { json } => print_workers(self.workers()?, json)?,
             ClusterCommand::Status { json, job, all } => {
                 if let Some(id) = job {
-                    print_lines(&[self.lookup(&id)?], true, json)?;
+                    let line = match self.lookup(&id) {
+                        Ok(line) => line,
+                        Err(e) if json => {
+                            print_lines(&[Line::error(&id, format!("{e:#}"))], true, true)?;
+                            return Ok(3);
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    print_lines(&[line], true, json)?;
                 } else {
                     print_lines(&self.status(all)?, false, json)?;
                 }
@@ -1062,7 +1074,7 @@ impl Client {
             details,
             finished_at: None,
             replaced_by: None,
-            resolved_after: vec![],
+            ..Default::default()
         }
     }
 }

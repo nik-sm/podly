@@ -16,6 +16,10 @@ impl Spec {
 }
 
 impl Line {
+    pub(super) fn error(id: &str, message: String) -> Self {
+        Self { id: id.into(), state: "error", error: Some(message), ..Default::default() }
+    }
+
     pub(super) fn history(&mut self, histories: &mut HashMap<String, crate::cluster::serve::History>) {
         if let Some(info) = histories.remove(&self.id) {
             self.finished_at = info.finished_at;
@@ -81,7 +85,7 @@ impl Line {
     fn code(&self) -> Option<i32> {
         match self.state {
             "succeeded" => Some(0),
-            "failed" if !self.reason.contains("canceled") => Some(1),
+            "failed" if self.reason != "canceled" => Some(1),
             "failed" | "not started" | "lost" => Some(2),
             _ => None,
         }
@@ -95,16 +99,21 @@ impl Client {
     }
 
     pub(super) fn lookup(&mut self, id: &str) -> Result<Line> {
+        Ok(self.lookup_until(id, None)?.0)
+    }
+
+    pub(super) fn lookup_until(&mut self, id: &str, deadline: Option<Instant>) -> Result<(Line, Option<Results>)> {
         let Reply::List { jobs, results, workers, names, mut pending, mut history, .. } =
-            self.ask(&Request::Look { job: id.into() })?.0
+            self.read_until(Request::Look { job: id.into() }, deadline)?.0
         else {
             bail!("unexpected answer")
         };
         let job = jobs.into_iter().next().context("unknown job")?;
-        let mut line = self.describe(job, results.into_iter().next(), &workers, &names);
+        let result = results.into_iter().next();
+        let mut line = self.describe(job, result.clone(), &workers, &names);
         line.history(&mut history);
         line.explain(pending.remove(id), &workers);
-        Ok(line)
+        Ok((line, result))
     }
 
     pub(super) fn wait(
@@ -115,29 +124,25 @@ impl Client {
         json: bool,
         quiet: bool,
     ) -> Result<i32> {
-        let began = Instant::now();
-        let mut lines: Vec<Line> = Vec::new();
-        let mut no_worker = HashMap::new();
         let mut unique = std::collections::HashSet::new();
         ensure!(jobs.iter().all(|job| unique.insert(job)), "specify each job only once");
-        let deadline = timeout.map(|s| Duration::from_secs(u64::from(s)));
+        let deadline = timeout.map(|s| Instant::now() + Duration::from_secs(s.into()));
+        let expired = || deadline.is_some_and(|end| Instant::now() >= end);
+        let mut no_worker = HashMap::new();
+        let mut lines = Vec::new();
         let code = loop {
             for (i, id) in jobs.iter().enumerate() {
-                if lines.get(i).is_some_and(|l| l.code().is_some()) {
-                    continue;
+                // Refresh finished jobs too. A replacement can arrive while other jobs run.
+                if expired() && i < lines.len() {
+                    break;
                 }
-                let mut line = match self.lookup(id) {
-                    Ok(line) => line,
-                    Err(e) => {
-                        if json {
-                            println!(
-                                "{}",
-                                serde_json::to_string(&Response { id: id.clone(), error: Some(e.to_string()) })?
-                            );
-                        } else {
-                            eprintln!("{e:#}");
-                        }
-                        return Ok(3);
+                let mut line = if expired() {
+                    Line::error(id, "wait timed out".into())
+                } else {
+                    match self.lookup_until(id, deadline) {
+                        Ok((line, _)) => line,
+                        Err(_) if expired() => Line::error(id, "wait timed out".into()),
+                        Err(e) => Line::error(id, format!("{e:#}")),
                     }
                 };
                 if line.state == "queued" && line.reason.starts_with("no ") {
@@ -147,20 +152,32 @@ impl Client {
                 }
                 line.details = None;
                 if i == lines.len() {
-                    lines.push(line)
+                    lines.push(line);
                 } else {
-                    if let Some(existing) = lines.get_mut(i) {
-                        *existing = line;
-                    }
+                    lines[i] = line;
                 }
             }
-            let mut codes = lines.iter().filter_map(Line::code);
-            if any && let Some(code) = codes.next() {
+            if expired() {
+                break 124;
+            }
+            if lines.iter().any(|line| line.error.is_some()) {
+                break 3;
+            }
+            if any
+                && let Some((index, code)) = lines
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, line)| Some((index, line.code()?)))
+                    .min_by_key(|(i, _)| (lines[*i].finished_at.unwrap_or(i64::MAX), &lines[*i].id))
+            {
+                for (i, line) in lines.iter_mut().enumerate() {
+                    line.selected = Some(i == index);
+                }
                 break code;
             }
             let active = lines.iter().enumerate().filter(|(_, line)| line.code().is_none());
             if active.clone().next().is_none() {
-                break codes.max().unwrap_or_default();
+                break lines.iter().filter_map(Line::code).max().unwrap_or_default();
             }
             if active.clone().all(|(i, line)| {
                 line.state == "blocked"
@@ -168,13 +185,8 @@ impl Client {
             }) {
                 break if no_worker.is_empty() { 5 } else { 4 };
             }
-            let delay = deadline.map_or(Duration::from_millis(500), |d| {
-                d.saturating_sub(began.elapsed()).min(Duration::from_millis(500))
-            });
-            if delay.is_zero() {
-                break 124;
-            }
-            thread::sleep(delay);
+            let pause = Duration::from_millis(500);
+            thread::sleep(deadline.map_or(pause, |end| end.saturating_duration_since(Instant::now()).min(pause)));
         };
         if code == 124 && !json {
             eprintln!("Wait timed out. The jobs are unchanged.");
@@ -249,8 +261,10 @@ pub(super) fn print_lines(lines: &[Line], single: bool, json: bool) -> Result<()
         .iter()
         .map(|line| {
             let results = line.results.as_ref().map(ResultsLine::text).unwrap_or_default();
-            let details: Vec<_> =
-                [line.reason.as_str(), results.as_str()].into_iter().filter(|t| !t.is_empty()).collect();
+            let details: Vec<_> = [line.error.as_deref().unwrap_or(&line.reason), results.as_str()]
+                .into_iter()
+                .filter(|t| !t.is_empty())
+                .collect();
             let name: String =
                 line.name.as_deref().unwrap_or_default().chars().filter(|c| !c.is_control()).take(48).collect();
             [line.id.clone(), name, line.state.into(), line.worker.clone().unwrap_or_default(), details.join(", ")]

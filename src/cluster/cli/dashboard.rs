@@ -509,3 +509,22 @@ fn charts_share_one_time_axis_and_gaps_are_not_idle() {
     assert_eq!(plot(&data, t, 6, |l| l.cpu), "    █ ");
     assert_eq!(plot(&data, t, 6, |l| l.ram), "     ▁");
 }
+
+#[test]
+fn dashboard_uses_response_offsets_even_when_pages_are_short() {
+    let mut ui = Ui::default();
+    let page = |next| Data { next, jobs: vec![Line { id: "job".into(), ..Default::default() }], ..Default::default() };
+    ui.refresh(page(1));
+    ui.key(Key::PageDown, 20);
+    assert_eq!(ui.view.page, 1);
+    ui.refresh(page(2));
+    ui.key(Key::Down, 20);
+    assert_eq!(ui.view.page, 2);
+    ui.refresh(page(2));
+    ui.key(Key::Down, 20);
+    assert_eq!(ui.view.page, 2);
+    ui.key(Key::PageUp, 20);
+    assert_eq!(ui.view.page, 1);
+    ui.key(Key::Up, 20);
+    assert_eq!(ui.view.page, 0);
+}

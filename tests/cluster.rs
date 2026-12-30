@@ -2069,3 +2069,54 @@ fn resubmission_applies_only_the_exclusions_given_with_the_new_worktree() {
     assert_eq!(lab.ask("s1", &["cluster", "wait", &second]).status.code(), Some(1));
     lab.run("s1", &["cluster", "resubmit", &second, "--worktree", dir, "--wait"]);
 }
+
+#[test]
+fn wait_keeps_each_status_and_bounds_a_stalled_server_reply() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "");
+    let id = lab.run("s1", &["cluster", "submit", "--force", "--worker", "spruce", "--cmd", "true"]);
+    assert!(lab.run("s1", &["cluster", "status", &id]).contains("requested worker spruce"));
+    let out = lab.ask("s1", &["cluster", "wait", &id, "missing", "--json"]);
+    assert_eq!(out.status.code(), Some(3));
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows[0]["state"], "queued");
+    assert_eq!(rows[1]["id"], "missing");
+    assert!(rows[1]["error"].is_string());
+    let pid = lab.running[0].1.id().to_string();
+    assert!(Command::new("kill").args(["-STOP", &pid]).status().unwrap().success());
+    let before = Instant::now();
+    let out = lab.ask("s1", &["cluster", "wait", &id, "missing", "--json", "--timeout", "1s"]);
+    assert!(Command::new("kill").args(["-CONT", &pid]).status().unwrap().success());
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    assert!(before.elapsed() < Duration::from_secs(3));
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows[0]["id"], id);
+    assert_eq!(rows[1]["id"], "missing");
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn wait_any_selects_the_earliest_end_and_never_treats_file_names_as_cancellation() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let a = lab.id("aaa");
+    let z = lab.id("zzz");
+    let failed = lab.ask(
+        "s1",
+        &["cluster", "submit", "--force", "--id", &a, "--require-output", "canceled", "--wait", "--cmd", "true"],
+    );
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    lab.run("s1", &["cluster", "submit", "--id", &z, "--wait", "--cmd", "true"]);
+    for ids in [[&a, &z], [&z, &a]] {
+        let out = lab.ask("s1", &["cluster", "wait", ids[0], ids[1], "--any", "--json"]);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row["selected"], row["id"] == a);
+        }
+    }
+}
