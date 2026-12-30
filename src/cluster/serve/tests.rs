@@ -83,8 +83,14 @@ fn log_cleanup_discards_late_uploads_even_after_a_server_restart() -> Result<()>
             Ok::<_, anyhow::Error>(s.clone().answer(&admin, request, &[])?.0)
         };
         s.save(&oak, "test", Stream::Stdout, 0, b"start")?;
+        for preview in [true, false] {
+            assert!(clean(preview).unwrap_err().to_string().contains("after delivery"));
+        }
+        s.save(&oak, "test", Stream::Stdout, 5, b"last")?;
+        let list = store(&s, &[("result", "delivered")]);
+        s.deliver(&oak, "test".into(), list, String::new())?;
         assert!(matches!(clean(true)?, Reply::Cleaned { logs: true, .. }));
-        assert_eq!(s.read("test", Stream::Stdout, 0)?, b"start");
+        assert_eq!(s.read("test", Stream::Stdout, 0)?, b"startlast");
         assert!(matches!(clean(false)?, Reply::Cleaned { logs: true, .. }));
         assert!(matches!(clean(true)?, Reply::Cleaned { logs: false, .. }));
         oak
@@ -495,6 +501,7 @@ fn files_stay_as_long_as_a_job_needs_them() {
     }
     assert!(!is_there(&first) && !is_there(&made) && is_there(&second));
     assert_eq!(results("a").unwrap().list, None);
+    assert!(matches!(deliver(&oak, &made, "").unwrap(), Reply::Done));
     assert!(matches!(deliver(&oak, &second, "").unwrap(), Reply::Done), "a late worker changes nothing");
     assert_eq!(results("a").unwrap().list, None);
     assert!(service.server.lock().store().get("a").unwrap().is_some(), "the record stays");

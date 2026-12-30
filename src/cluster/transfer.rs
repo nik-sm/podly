@@ -276,21 +276,22 @@ fn pack(folder: &Path) -> Result<Option<Parcel>> {
 impl Parcel {
     /// Send a bit more. Returns whether the server has everything and says so.
     fn advance(&mut self, server: &mut Membership) -> Result<bool> {
-        if !self.compared {
-            self.upload.compare(|files| have(server, files))?;
-            self.compared = true;
-        }
-        if self.upload.is_done() {
+        // Ask before sending bytes. A previous delivery can have succeeded
+        // and the operator can already have cleaned the files.
+        if !self.compared || self.upload.is_done() {
             let request =
                 Request::Deliver { job: self.job.clone(), list: self.list.clone(), problem: self.problem.clone() };
-            return match call(server, &request, &[])?.0 {
-                Reply::Done => Ok(true),
+            match call(server, &request, &[])?.0 {
+                Reply::Done => return Ok(true),
                 Reply::Missing => {
-                    self.compared = false;
-                    Ok(false)
+                    self.upload.compare(|files| have(server, files))?;
+                    self.compared = true;
+                    if self.upload.is_done() {
+                        return Ok(false);
+                    }
                 }
                 _ => bail!("unexpected answer"),
-            };
+            }
         }
         self.paused = false;
         let paused = &mut self.paused;

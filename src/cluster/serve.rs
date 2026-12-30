@@ -674,6 +674,25 @@ impl Service {
         if let Some(project) = project {
             settings.project = project.to_owned();
         }
+        {
+            let owner = self.server.lock();
+            if let Some(label) = &settings.image {
+                settings.image = Some(owner.image_id(&settings.project, label, &self.default_image)?);
+            }
+            // An exact retry confirms the old submission, even after cleanup.
+            // Never ask the client to upload the deleted files again.
+            if let Some(original) = owner.store().get(&job)? {
+                ensure!(original.server == server, "there is another job {job}");
+                let prior: Spec = serde_json::from_str(&original.spec)?;
+                settings.image = settings.image.or(prior.image);
+                settings.shared_output_gb = prior.shared_output_gb;
+                ensure!(original.spec == serde_json::to_string(&settings)?, "there is another job {job}");
+                return Ok(if preview { Reply::Preview(None) } else { Reply::Done });
+            }
+        }
+        if settings.image.is_none() && !self.default_image.is_empty() {
+            settings.image = Some(self.default_image.clone());
+        }
         if !preview && let Some(input) = &settings.input {
             if !self.access(project, std::slice::from_ref(input))?.into_iter().all(|yes| yes) {
                 return Ok(Reply::Missing);
@@ -707,7 +726,7 @@ impl Service {
         }
         let mut owner = self.server.lock();
         let mut pending = None;
-        if !settings.after.is_empty() && owner.store().get(&job)?.is_none() {
+        if !settings.after.is_empty() {
             if !preview {
                 let tree = settings.input.as_ref().map(|c| self.files.tree(c)).transpose()?.unwrap_or_default();
                 super::after::check_names(&settings.after, &tree)?;
@@ -728,28 +747,9 @@ impl Service {
                 }
             }
         }
-        if let Some(label) = settings.image.as_ref() {
-            settings.image = Some(owner.image_id(&settings.project, label, &self.default_image)?);
-        } else if !self.default_image.is_empty() {
-            settings.image = Some(if let Some(original) = owner.store().get(&job)? {
-                serde_json::from_str::<Spec>(&original.spec)?.image.unwrap_or_else(|| self.default_image.clone())
-            } else {
-                self.default_image.clone()
-            });
-        }
-        // A repeated submission with the same ID must see the original limit.
-        settings.shared_output_gb = if let Some(old) = owner.store().get(&job)? {
-            serde_json::from_str::<Spec>(&old.spec)?.shared_output_gb
-        } else {
-            self.shared_output_gb(&owner)?
-        };
+        settings.shared_output_gb = self.shared_output_gb(&owner)?;
         if preview {
-            if let Some(original) = owner.store().get(&job)? {
-                ensure!(
-                    original.server == server && original.spec == serde_json::to_string(&settings)?,
-                    "there is another job {job}"
-                );
-            } else if let Some(old) = &settings.replaces {
+            if let Some(old) = &settings.replaces {
                 owner.replaceable(old, &settings)?;
             }
             return Ok(Reply::Preview(pending));
@@ -765,7 +765,11 @@ impl Service {
 
     fn clean(self: &Arc<Self>, job: String, dry_run: bool, shared: bool, logs: bool) -> Result<Reply> {
         let known = self.server.lock().store().get(&job)?.with_context(|| format!("there is no job {job}"))?;
-        ensure!(known.end.is_some(), "job {job} is not over. Cancel it first");
+        let end = known.end.as_ref().with_context(|| format!("job {job} is not over. Cancel it first"))?;
+        ensure!(
+            end.outcome == super::Outcome::NotStarted || self.server.lock().results(&job)?.is_some(),
+            "job {job} has ended but the worker has not finished sending logs and results. Retry cleanup after delivery"
+        );
         self.server.lock().check_cleanup(&job)?;
         // Never hold the server lock while accessing a network file system.
         let shared =
@@ -774,8 +778,7 @@ impl Service {
         server.check_cleanup(&job)?;
         let logs = logs && !server.logs_deleted(&job)?;
         if logs && !dry_run {
-            // Hold the same lock as log uploads. A delivery in progress must
-            // still complete after cleanup, without recreating the logs.
+            // A worker that missed the acknowledgement can still repeat an upload.
             for stream in [Stream::Stdout, Stream::Stderr] {
                 match fs::remove_file(self.outputs.join(format!("{}.{}", known.id, stream.file()))) {
                     Ok(()) => {}
@@ -1037,7 +1040,13 @@ impl Service {
     /// The worker deletes its copy after this. So everything must be here.
     fn deliver(&self, member: &Member, job: String, list: Content, problem: String) -> Result<Reply> {
         let _using = self.using.read();
-        ensure!(self.server.lock().had(member, &job)?, "job {job} belongs to another worker");
+        {
+            let server = self.server.lock();
+            ensure!(server.had(member, &job)?, "job {job} belongs to another worker");
+            if server.results(&job)?.is_some() {
+                return Ok(Reply::Done);
+            }
+        }
         let Some(tree) = self.files.complete(&list)? else { return Ok(Reply::Missing) };
         let (files, bytes) = (tree.files().count() as u64, tree.bytes());
         let known = self.server.lock().store().get(&job)?.context("unknown job")?;

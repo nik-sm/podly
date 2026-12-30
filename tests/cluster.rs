@@ -2034,7 +2034,7 @@ fn cleanup_requires_confirmation_and_preserves_logs_by_default() {
     lab.join("s1", "oak");
     lab.work("oak", 1, "");
     let id = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "echo visible; echo data >output/data"]);
-    lab.run("s1", &["cluster", "wait", &id]);
+    lab.run("s1", &["cluster", "collect", &id, lab.path("first-copy").to_str().unwrap()]);
     let bulk = |options: &[&str]| lab.ask("s1", &[&["cluster", "cleanup", "--older-than", "0s"][..], options].concat());
     assert!(!bulk(&[]).status.success());
     let preview = bulk(&["--dry-run", "--logs", "--json"]);
@@ -2157,7 +2157,9 @@ fn retry_advice_is_only_for_a_lost_reply_and_names_the_original_server() {
     let mut lab = Lab::new();
     lab.fake_default_image();
     lab.serve("s1", "submitted");
-    let submit = ["cluster", "submit", "--force", "--cmd", "true"];
+    let input = lab.path("original");
+    fs::write(&input, [42; 6144]).unwrap();
+    let submit = ["cluster", "submit", "--force", "--cmd", "true", "--input", input.to_str().unwrap()];
     let out = lab.command("s1", &submit).arg("--json").output().unwrap();
     assert!(!out.status.success());
     lab.crashed("s1");
@@ -2176,7 +2178,11 @@ fn retry_advice_is_only_for_a_lost_reply_and_names_the_original_server() {
     assert!(!lab.command("s2", &submit).args(["--id", id]).output().unwrap().status.success());
     assert!(!lab.ask("s2", &["cluster", "status", id]).status.success());
     lab.serve("s1", "");
+    lab.run("s1", &["cluster", "cancel", id]);
+    lab.run("s1", &["cluster", "cleanup", id]);
+    wait("the original input is gone", || (lab.stored("s1", "server") == 0).then_some(()));
     assert_eq!(lab.run("s1", &retry), id);
+    assert_eq!(lab.stored("s1", "server"), 0);
     let out = lab.ask("s1", &[&submit[..], &["--after", "absent"]].concat());
     let error = String::from_utf8(out.stderr).unwrap();
     assert!(error.contains("unknown upstream") && !error.contains("--id"), "{error}");
@@ -2976,4 +2982,50 @@ fn an_indirect_copy_allows_replacement_only_in_the_original_project() {
     lab.run("s2", &[&args[..], &["--dry-run"]].concat());
     let replacement = lab.run("s2", &args);
     lab.run("s2", &["cluster", "wait", &replacement, "--timeout", "10s"]);
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn cleanup_skips_unfinished_delivery_and_a_lost_ack_never_recreates_cleaned_results() {
+    for crash in ["learned", "delivered"] {
+        let mut lab = Lab::new();
+        lab.serve("s1", crash);
+        lab.join("s1", "oak");
+        lab.work("oak", 1, "");
+        let id = lab.run(
+            "s1",
+            &[
+                "cluster",
+                "submit",
+                "--force",
+                "--cmd",
+                "head -c 6291456 /dev/zero; head -c 262144 /dev/zero >output/file",
+            ],
+        );
+        lab.crashed("s1");
+        lab.kill("oak");
+        lab.serve("s1", "");
+        let other = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true"]);
+        lab.run("s1", &["cluster", "cancel", &other]);
+        let result = lab.ask("s1", &["cluster", "cleanup", "--json", &id, &other]);
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(rows[1]["server"], true);
+        if crash == "learned" {
+            assert!(!result.status.success());
+            assert!(rows[0]["error"].as_str().unwrap().contains("after delivery"));
+            lab.work("oak", 1, "");
+            let logs = lab.ask("s1", &["cluster", "logs", "--follow", &id]);
+            assert!(logs.status.success());
+            assert_eq!(logs.stdout.len(), 6291456);
+            lab.run("s1", &["cluster", "collect", &id, lab.path("received").to_str().unwrap()]);
+            assert_eq!(lab.path("received/file").metadata().unwrap().len(), 262144);
+            lab.run("s1", &["cluster", "cleanup", &id]);
+        } else {
+            assert!(result.status.success(), "{result:?}");
+            wait("server removes the files", || (lab.stored("s1", "server") == 0).then_some(()));
+            lab.work("oak", 1, "");
+        }
+        wait("worker receives confirmation", || (lab.jobs_left("oak") == 0).then_some(()));
+        wait("no result bytes remain", || (lab.stored("s1", "server") == 0).then_some(()));
+    }
 }
