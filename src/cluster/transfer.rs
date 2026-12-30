@@ -242,7 +242,8 @@ mod tests {
     #[test]
     fn a_worker_waits_for_the_files_of_a_job_until_somebody_cancels_it() {
         let dir = tempfile::tempdir().unwrap();
-        let containers = Containers { folder: dir.path().into(), image: String::new(), podly: "podly".into() };
+        let containers =
+            Containers { volume: None, folder: dir.path().into(), image: String::new(), podly: "podly".into() };
         let files = Files::open(&dir.path().join("files"), false).unwrap();
         let input = Some(Content { hash: "0".repeat(64), size: 1 });
         let spec = serde_json::to_string(&Spec { script: String::new(), timeout: Some(1), input }).unwrap();

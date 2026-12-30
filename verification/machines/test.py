@@ -120,6 +120,39 @@ def network_file_systems(podly):
             assert code == 124 and "listening" in text, (folder, code, text)
 
 
+def shared_volume(podly):
+    """A real NFS volume at different paths on the server and the worker."""
+    with Lab(podly) as lab:
+        oak, elm = [Podly(machine) for machine in lab.machines("oak", "elm")]
+        for person in (oak, elm):
+            person.machine.do(": >/etc/resolv.conf")
+            person.set_up()
+        oak.machine.do("""mkdir -p /export && chown dev /export
+            echo '/export 10.7.0.0/24(rw,sync,no_subtree_check,fsid=0)' >/etc/exports && systemctl start nfs-server""")
+        elm.machine.do("mkdir /mnt/jobs && mount -t nfs4 10.7.0.1:/ /mnt/jobs")
+        oak.start("podly cluster serve --shared-data /export", "server.log")
+        wait("server online", lambda: oak.machine.ask("podly cluster status", user="dev")[0] == 0)
+        oak.do("echo data >/export/data/example")
+        elm.do("podly cluster join --shared-data /mnt/jobs", text=oak.do("podly cluster invite") + "\n")
+        elm.work()
+        oak.do("""podly cluster submit --id writer --cmd 'cat /shared/data/example > /shared-output/file'""")
+        wait("writer succeeds", lambda: oak.state("writer") == "succeeded")
+        assert oak.do("cat /export/output/writer/file") == "data"
+        oak.do("""podly cluster submit --id reader --cmd '
+            touch /shared/output/writer/file && exit 1
+            touch /shared/data/example && exit 1
+            cat /shared/output/writer/file >output/result' --collect answer""")
+        assert oak.do("cat answer/result") == "data"
+        elm.machine.do("umount /mnt/jobs")
+        wait("worker notices missing volume", lambda: "check the shared volume" in elm.do("cat worker.log"))
+        oak.submit("waiting", 0)
+        time.sleep(2)
+        assert oak.state("waiting") == "queued"
+        assert elm.do("ls -A /mnt/jobs") == ""
+        elm.machine.do("mount -t nfs4 10.7.0.1:/ /mnt/jobs")
+        wait("worker accepts jobs again", lambda: oak.state("waiting") == "succeeded")
+
+
 def cables(podly):
     """Jobs go on without the network, and their results arrive later."""
     with Lab(podly) as lab:
@@ -219,7 +252,7 @@ def full_disk(podly):
         wait("elm deletes its copies", lambda: elm.do("ls .local/state/podly/cluster/worker/jobs | wc -l") == "0")
 
 
-TESTS = {test.__name__: test for test in (network_file_systems, cables, power, full_disk)}
+TESTS = {test.__name__: test for test in (network_file_systems, shared_volume, cables, power, full_disk)}
 
 if __name__ == "__main__":
     podly, names = sys.argv[1], sys.argv[2:]

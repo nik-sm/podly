@@ -21,6 +21,7 @@ use super::{
     files::{Content, Files, Part, almost_full},
     link::{Caller, Key, ask},
     step,
+    volume::Volume,
 };
 use crate::output::bytes;
 
@@ -38,6 +39,7 @@ pub enum Request {
     Join {
         secret: String,
         name: String,
+        volume: Option<String>,
     },
     /// A worker tells what is new and asks what to do.
     Sync(Sync),
@@ -101,6 +103,7 @@ pub struct Sync {
     /// The worker's open jobs, and how many it takes at once.
     pub open: Vec<String>,
     pub slots: usize,
+    pub volume: Option<String>,
     /// How much of the list the worker has copied.
     pub seen: i64,
     /// Results that are on their way.
@@ -205,6 +208,7 @@ struct Seen {
 }
 
 struct Service {
+    volume: Option<Volume>,
     server: Mutex<Server>,
     key: Key,
     addresses: String,
@@ -235,13 +239,20 @@ impl Drop for Slot<'_> {
 }
 
 /// Runs until the process ends. It can end at any moment without harm.
-pub fn serve(folder: &Path, server: Server, key: Key, listener: &TcpListener, addresses: String) -> Result<()> {
+pub fn serve(
+    folder: &Path,
+    server: Server,
+    key: Key,
+    listener: &TcpListener,
+    addresses: String,
+    volume: Option<Volume>,
+) -> Result<()> {
     let outputs = folder.join("outputs");
     fs::create_dir_all(&outputs)?;
     let files = Files::open(&folder.join("files"), true)?;
     let (server, workers, strangers) = (Mutex::new(server), Mutex::default(), Mutex::default());
     let using = RwLock::default();
-    let service = Arc::new(Service { server, key, addresses, outputs, files, using, workers, strangers });
+    let service = Arc::new(Service { volume, server, key, addresses, outputs, files, using, workers, strangers });
     service.clone().sweep(HashSet::new());
     for stream in listener.incoming() {
         let service = service.clone();
@@ -287,10 +298,11 @@ impl Service {
     }
 
     fn join(&self, token: &str, request: Request) -> Result<()> {
-        let Request::Join { secret, name } = request else {
+        let Request::Join { secret, name, volume } = request else {
             bail!("this server does not know you. Ask for an invitation and join it")
         };
         ensure!(token.len() == 64, "invalid token");
+        self.check_volume(volume.as_deref())?;
         let member = self.server.lock().admit(&secret, &digest(token.as_bytes()), &name)?;
         println!("{} joined", member.name);
         Ok(())
@@ -310,7 +322,10 @@ impl Service {
         ensure!(allowed, "only the machine of the server can do this. Other machines can look at jobs and run them");
         let reply = match request {
             // The first answer got lost.
-            Request::Join { .. } => Reply::Done,
+            Request::Join { volume, .. } => {
+                self.check_volume(volume.as_deref())?;
+                Reply::Done
+            }
             Request::Sync(sync) => self.sync(member, sync)?,
             Request::Save { job, stream, from } => Reply::Saved(self.save(member, &job, stream, from, bytes)?),
             Request::Have(files) => {
@@ -376,7 +391,16 @@ impl Service {
         Ok((reply, Vec::new()))
     }
 
+    fn check_volume(&self, id: Option<&str>) -> Result<()> {
+        ensure!(
+            self.volume.as_ref().map(|v| v.id.as_str()) == id,
+            "shared volume mismatch. Join with --shared-data DIR on every machine of a cluster with a shared volume"
+        );
+        Ok(())
+    }
+
     fn sync(&self, member: &Member, sync: Sync) -> Result<Reply> {
+        self.check_volume(sync.volume.as_deref())?;
         let mut server = self.server.lock();
         let mut ids = vec![member.id.clone()];
         for token in &sync.former {
@@ -517,7 +541,7 @@ mod tests {
         let (addresses, outputs) = ("here:1".into(), folder.into());
         let (server, workers, strangers) = (Mutex::new(server), Mutex::default(), Mutex::default());
         let (files, using) = (Files::open(&folder.join("files"), true).unwrap(), RwLock::default());
-        Arc::new(Service { server, key, addresses, outputs, files, using, workers, strangers })
+        Arc::new(Service { volume: None, server, key, addresses, outputs, files, using, workers, strangers })
     }
 
     fn member(service: &Arc<Service>, token: &str, role: Role) -> Member {
@@ -531,7 +555,7 @@ mod tests {
     }
 
     fn sync(slots: usize) -> Sync {
-        Sync { former: vec![], news: vec![], open: vec![], slots, seen: 0, moving: vec![] }
+        Sync { volume: None, former: vec![], news: vec![], open: vec![], slots, seen: 0, moving: vec![] }
     }
 
     /// Jobs that a worker gets when it asks, and changes of the list.
@@ -563,7 +587,7 @@ mod tests {
             (3, &|| Request::Read { job: text(), stream: Stream::Stdout, from: 0 }),
             (2, &|| Request::Invite),
             (2, &|| Request::Remove { name: text() }),
-            (3, &|| Request::Join { secret: text(), name: text() }),
+            (3, &|| Request::Join { volume: None, secret: text(), name: text() }),
             (3, &|| Request::Look { job: "job".into() }),
             (3, &|| Request::Have(vec![])),
             (3, &|| Request::Put(vec![])),
@@ -584,7 +608,9 @@ mod tests {
             assert!(service.join(&"x".repeat(64), request()).is_err());
         }
         let secret = service.server.lock().invite().unwrap();
-        let join = |token: &str| service.join(token, Request::Join { secret: secret.clone(), name: "oak".into() });
+        let join = |token: &str| {
+            service.join(token, Request::Join { volume: None, secret: secret.clone(), name: "oak".into() })
+        };
         assert!(join("short").is_err() && join(&"x".repeat(64)).is_ok());
     }
 

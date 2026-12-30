@@ -36,7 +36,7 @@ use super::{Membership, digest};
 
 /// Change this with every change that another version would not understand.
 /// Different versions then refuse to talk to each other.
-const PROTOCOL: &[u8] = b"podly/2";
+const PROTOCOL: &[u8] = b"podly/3";
 /// How much one side sends at once, and how much a stranger may send.
 const LONGEST: u64 = 16 << 20;
 const STRANGER: u64 = 4 << 10;

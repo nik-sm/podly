@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     End, Gone, Job, Outcome, Permit,
     files::{Content, Files, Tree, remove_all},
+    volume::Volume,
 };
 
 /// How much of its output a job can save, for each of the two streams.
@@ -56,6 +57,7 @@ pub struct Containers {
     /// - `stopped`: why the worker ended the job
     pub folder: PathBuf,
     pub image: String,
+    pub volume: Option<Volume>,
     /// This program, for the helper.
     pub podly: PathBuf,
 }
@@ -100,7 +102,8 @@ impl Containers {
         if let Some((files, tree)) = input {
             files.unpack(tree, &folder.join("files"))?;
         }
-        fs::write(folder.join("files/script"), &spec.script)?;
+        let guard = self.volume.as_ref().map(|v| v.prepare(&job.id)).transpose()?.unwrap_or_default();
+        fs::write(folder.join("files/script"), guard + &spec.script)?;
         fs::create_dir(folder.join("files/output"))?;
         let mut lock = File::options().create_new(true).read(true).write(true).open(folder.join("lock"))?;
         lock.lock()?;
@@ -116,7 +119,7 @@ impl Containers {
         Command::new(&self.podly)
             .args(["worker", "job-helper"])
             .arg(&folder)
-            .args(run_args(&id, &folder, &self.image)?)
+            .args(run_args(&id, &folder, &self.image, self.volume.as_ref())?)
             .stdin(prepared.lock)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -169,7 +172,9 @@ impl Containers {
         let id = format!("check-{}", super::digest(super::secret()?.as_bytes()));
         let spec = serde_json::to_string(&Spec { script: CHECK.into(), timeout: Some(60), input: None })?;
         let job = Job { id: id.clone(), server: String::new(), spec, canceled: false, worker: None, end: None };
-        let mut helper = self.launch(Permit { job: id.clone() }, self.prepare(&job, None)?)?;
+        // The startup test uses only local storage, even if the share is offline.
+        let local = Self { volume: None, ..self.clone() };
+        let mut helper = local.launch(Permit { job: id.clone() }, local.prepare(&job, None)?)?;
         let end = loop {
             thread::sleep(Duration::from_millis(20));
             if let Some(gone) = self.look(&id)? {
@@ -247,7 +252,7 @@ impl Stream {
 
 /// The whole command. Only the ID comes from outside, and it has been checked.
 /// The script reaches the container as a file.
-fn run_args(id: &str, folder: &Path, image: &str) -> Result<Vec<String>> {
+fn run_args(id: &str, folder: &Path, image: &str, volume: Option<&Volume>) -> Result<Vec<String>> {
     let owner = fs::metadata(folder)?;
     let folder = folder.to_str().filter(|path| !path.contains(':')).context("the worker's folder has an odd name")?;
     ensure!(!image.starts_with('-'), "invalid image");
@@ -273,6 +278,9 @@ fn run_args(id: &str, folder: &Path, image: &str) -> Result<Vec<String>> {
     args.push(format!("--user={}:{}", owner.uid(), owner.gid()));
     args.push(format!("--name={}", name(id)));
     args.push(format!("--volume={folder}/files:/job"));
+    if let Some(volume) = volume {
+        args.extend(volume.mounts(id));
+    }
     args.extend([image.into(), "/job/script".into()]);
     Ok(args)
 }
@@ -365,7 +373,8 @@ mod tests {
     #[test]
     fn only_an_explicit_time_limit_ends_a_long_job() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let containers = Containers { folder: dir.path().into(), image: String::new(), podly: PathBuf::new() };
+        let containers =
+            Containers { volume: None, folder: dir.path().into(), image: String::new(), podly: PathBuf::new() };
         let mut job = Job {
             id: "long".into(),
             server: String::new(),
@@ -428,16 +437,16 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let folder = dir.path().join("brisk-fern-1");
         fs::create_dir(&folder)?;
-        let args = run_args("brisk-fern-1", &folder, "image")?;
+        let args = run_args("brisk-fern-1", &folder, "image", None)?;
         for needed in ["--network=none", "--read-only", "--cap-drop=all", "--security-opt=no-new-privileges"] {
             assert!(args.iter().any(|arg| arg == needed), "{needed}");
         }
         assert!(args.ends_with(&["image".into(), "/job/script".into()]));
         assert_eq!(args.iter().filter(|arg| arg.contains("brisk-fern-1")).count(), 2, "its name and its folder");
-        assert!(run_args("a", &folder, "--privileged").is_err());
+        assert!(run_args("a", &folder, "--privileged", None).is_err());
         let odd = dir.path().join("a:b");
         fs::create_dir(&odd)?;
-        assert!(run_args("a", &odd, "image").is_err(), "Podman would read this as two folders");
+        assert!(run_args("a", &odd, "image", None).is_err(), "Podman would read this as two folders");
         Ok(())
     }
 }

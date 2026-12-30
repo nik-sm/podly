@@ -24,6 +24,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 pub mod transfer;
+mod volume;
 pub mod work;
 
 pub use journal::{Gone, Journal, Membership, Permit};

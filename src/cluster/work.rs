@@ -25,6 +25,7 @@ use super::{
     step,
     store::shorten,
     transfer::{Delivery, stage},
+    volume::{Probe, Volume},
 };
 
 const TICK: Duration = Duration::from_millis(100);
@@ -49,6 +50,7 @@ pub struct Worker {
     preparing: HashMap<String, Preparing>,
     delivery: Delivery,
     slots: usize,
+    probe: Probe,
     /// Whether the disk was almost full, and when somebody looked.
     full: Option<(Instant, bool)>,
     server: Membership,
@@ -92,7 +94,8 @@ impl Worker {
         let own = journal.store().jobs()?;
         news.extend(own.iter().map(|job| (true, job.id.clone())));
         fs::create_dir_all(folder.join("jobs"))?;
-        let containers = Containers { folder: folder.join("jobs"), image, podly };
+        let volume = Volume::load(&folder.join(format!("volume-{}.json", server.id())))?;
+        let containers = Containers { volume, folder: folder.join("jobs"), image, podly };
         // A folder without a journal entry is from a job that never started here.
         for entry in fs::read_dir(&containers.folder)? {
             let path = entry?.path();
@@ -114,6 +117,7 @@ impl Worker {
             preparing: HashMap::new(),
             delivery,
             slots,
+            probe: Probe::default(),
             full: None,
             server,
             former,
@@ -216,11 +220,13 @@ impl Worker {
         shorten(&mut news);
         let count = news.len();
         let open = self.journal.store().open_jobs()?.into_iter().map(|job| job.id).collect();
-        let slots = if self.is_full()? { 0 } else { self.slots };
+        let available = self.containers.volume.as_ref().is_none_or(|volume| self.probe.ready(volume));
+        let slots = if !available || self.is_full()? { 0 } else { self.slots };
+        let volume = self.containers.volume.as_ref().map(|v| v.id.clone());
         let mut moving = self.delivery.moving();
         moving.extend(self.outputs.iter().map(|job| Moving::unknown(job)));
         let former = self.former.clone();
-        let sync = Sync { former, news, open, slots, seen: self.seen, moving };
+        let sync = Sync { volume, former, news, open, slots, seen: self.seen, moving };
         let Reply::Work { jobs, list, seen } = self.ask(&Request::Sync(sync), &[])? else { bail!("unexpected answer") };
         self.news.drain(..count);
         self.copies.copy(&list)?;

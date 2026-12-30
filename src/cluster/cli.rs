@@ -21,6 +21,7 @@ use super::{
     names, secret,
     serve::{Reply, Request, Worker, call, have, serve},
     sources,
+    volume::Volume,
 };
 use crate::{
     output::{bytes as size, notice, print_table},
@@ -34,6 +35,9 @@ pub enum ClusterCommand {
         /// Address and port for the other machines
         #[arg(long, value_name = "ADDRESS", default_value = "0.0.0.0:7312")]
         listen: String,
+        /// Use an existing shared folder on every machine. Podly remembers the path.
+        #[arg(long, value_name = "DIR")]
+        shared_data: Option<PathBuf>,
     },
     /// Print an invitation for all machines that join in the next ten minutes
     Invite,
@@ -45,6 +49,9 @@ pub enum ClusterCommand {
         /// Name in the cluster (default: the host name)
         #[arg(long)]
         name: Option<String>,
+        /// Local path of the shared folder that the server uses
+        #[arg(long, value_name = "DIR")]
+        shared_data: Option<PathBuf>,
     },
     /// Remove a machine that is gone for good
     Remove {
@@ -169,9 +176,11 @@ fn folder(state: &Path, name: &str) -> Result<PathBuf> {
 pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Result<i32> {
     let client = folder(state, "client")?;
     match command {
-        ClusterCommand::Serve { listen } => start_server(&folder(state, "server")?, &client, &listen, env)?,
-        ClusterCommand::Join { name } => {
-            join(&folder(state, "worker")?, &client, &name.unwrap_or_else(|| env.hostname()))?;
+        ClusterCommand::Serve { listen, shared_data } => {
+            start_server(&folder(state, "server")?, &client, &listen, env, shared_data.as_deref())?
+        }
+        ClusterCommand::Join { name, shared_data } => {
+            join(&folder(state, "worker")?, &client, &name.unwrap_or_else(|| env.hostname()), shared_data.as_deref())?;
         }
         command => return Client::open(&client)?.run(command),
     }
@@ -189,9 +198,10 @@ pub fn worker(command: WorkerCommand, state: &Path) -> Result<()> {
     }
 }
 
-fn start_server(folder: &Path, client: &Path, listen: &str, env: &dyn HostEnv) -> Result<()> {
+fn start_server(folder: &Path, client: &Path, listen: &str, env: &dyn HostEnv, shared: Option<&Path>) -> Result<()> {
     let listener = TcpListener::bind(listen).with_context(|| format!("cannot listen on {listen}"))?;
     let (mut server, key) = Server::open(&folder.join("server.db"))?;
+    let volume = Volume::server(folder, shared)?;
     let here = listener.local_addr()?;
     // The user of this machine can do everything.
     let local =
@@ -207,7 +217,7 @@ fn start_server(folder: &Path, client: &Path, listen: &str, env: &dyn HostEnv) -
         here.to_string()
     };
     println!("listening on {here}");
-    serve(folder, server, key, &listener, addresses)
+    serve(folder, server, key, &listener, addresses, volume)
 }
 
 /// The address that other machines most likely see. This sends nothing.
@@ -241,7 +251,7 @@ fn read_invitation(text: &str) -> Option<Invitation> {
     right.then_some(Invitation { server, secret, addresses })
 }
 
-fn join(worker: &Path, client: &Path, name: &str) -> Result<()> {
+fn join(worker: &Path, client: &Path, name: &str, shared: Option<&Path>) -> Result<()> {
     // Not an argument, so that it stays out of the shell history.
     eprint!("Invitation: ");
     stderr().flush()?;
@@ -250,11 +260,23 @@ fn join(worker: &Path, client: &Path, name: &str) -> Result<()> {
     let Invitation { server, secret, addresses } = read_invitation(&line).context("this is not an invitation")?;
     let mut journal = Journal::open(&worker.join("journal.db"))?;
     let mut member = journal.join(&server, &addresses)?;
-    match ask(&mut member, &Request::Join { secret, name: name.into() }, &[])?.0 {
+    let file = worker.join(format!("volume-{}.json", member.id()));
+    let volume = match shared {
+        Some(path) => Some(Volume::open(path)?),
+        None => Volume::load(&file)?,
+    };
+    match ask(
+        &mut member,
+        &Request::Join { secret, name: name.into(), volume: volume.as_ref().map(|v| v.id.clone()) },
+        &[],
+    )?
+    .0
+    {
         Reply::Done => {}
         Reply::Refused(why) => bail!("{why}"),
         _ => bail!("unexpected answer"),
     }
+    Volume::save(&file, &volume)?;
     journal.joined(&member)?;
     // On the server's own machine, the user can do more than this member.
     if !Client::open(client).is_ok_and(|known| known.0.server == server) {

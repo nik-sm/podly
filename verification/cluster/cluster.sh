@@ -30,3 +30,9 @@ for rare in NoSurvivor NoLateStart NoLostJob NoSurprise NoDoubt NoLostProof NoLa
     cluster none '{1,2}' '{1,2}' "INVARIANT $rare" 12
 done
 cluster none '{1,2}' '{1,2,3}' 'INVARIANT NoSecondMove' 12
+for volume in none right; do
+    run_tlc Volume Spec 'INVARIANT CorrectVolume' 0 "CONSTANTS Expected = \"$volume\" Fault = \"none\""
+done
+for fault in stale reopen; do
+    run_tlc Volume Spec 'INVARIANT CorrectVolume' 12 "CONSTANTS Expected = \"right\" Fault = \"$fault\""
+done

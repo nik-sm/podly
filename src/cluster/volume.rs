@@ -1,0 +1,164 @@
+//! The operator chooses the local path. The server can only compare volume IDs.
+use std::{
+    fs::{self, File},
+    io::Write,
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use super::{check_id, secret};
+
+const MARKER: &str = ".podly-volume";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Volume {
+    path: PathBuf,
+    pub id: String,
+}
+
+impl Volume {
+    pub fn load(file: &Path) -> Result<Option<Self>> {
+        if !file.try_exists()? {
+            return Ok(None);
+        }
+        Ok(serde_json::from_slice(&fs::read(file)?)?)
+    }
+
+    pub fn save(file: &Path, volume: &Option<Self>) -> Result<()> {
+        let mut tmp = tempfile::NamedTempFile::new_in(file.parent().context("missing folder")?)?;
+        serde_json::to_writer(&mut tmp, volume)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(file)?;
+        Ok(())
+    }
+
+    pub fn server(folder: &Path, path: Option<&Path>) -> Result<Option<Self>> {
+        let file = folder.join("volume.json");
+        let saved = Self::load(&file)?;
+        if let Some(old) = &saved {
+            if let Some(path) = path {
+                ensure!(path.canonicalize()? == old.path, "the server already uses {}", old.path.display());
+            }
+            return Ok(saved);
+        }
+        let Some(path) = path else { return Ok(None) };
+        let path = path.canonicalize().context("the shared folder must already exist")?;
+        let marker = path.join(MARKER);
+        if !marker.try_exists()? {
+            let mut file = File::create_new(&marker)?;
+            writeln!(file, "{}", secret()?)?;
+            file.sync_all()?;
+        }
+        for name in ["data", "output"] {
+            let dir = path.join(name);
+            if !dir.try_exists()? {
+                fs::create_dir(&dir)?;
+            }
+            ensure!(dir.symlink_metadata()?.is_dir(), "expected a directory at shared/{name}");
+            let child = dir.join(MARKER);
+            if !child.try_exists()? {
+                let mut file = File::create_new(&child)?;
+                file.write_all(&fs::read(&marker)?)?;
+                file.sync_all()?;
+            }
+        }
+        let volume = Some(Self::open(&path)?);
+        Self::save(&file, &volume)?;
+        Ok(volume)
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        let path = path.canonicalize()?;
+        ensure!(
+            !path.to_str().context("shared path needs UTF-8")?.contains(':'),
+            "a shared path cannot contain a colon"
+        );
+        let id =
+            fs::read_to_string(path.join(MARKER)).context("cannot find the shared volume marker")?.trim().to_owned();
+        ensure!(id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()), "invalid shared volume marker");
+        let volume = Self { path, id };
+        volume.check()?;
+        Ok(volume)
+    }
+
+    fn check_at(&self, root: &Path) -> Result<()> {
+        ensure!(fs::read_to_string(root.join(MARKER))?.trim() == self.id, "wrong shared volume");
+        for name in ["data", "output"] {
+            let dir = root.join(name);
+            ensure!(dir.symlink_metadata()?.is_dir(), "expected a directory at shared/{name}");
+            ensure!(fs::read_to_string(dir.join(MARKER))?.trim() == self.id, "wrong shared/{name} volume");
+        }
+        Ok(())
+    }
+
+    pub fn check(&self) -> Result<()> {
+        self.check_at(&self.path).with_context(|| format!("check the shared volume at {}", self.path.display()))
+    }
+
+    // Use the same open directory for the marker and the write. A detached
+    // mount must never leave a new output directory on the underlying disk.
+    pub fn prepare(&self, job: &str) -> Result<String> {
+        check_id(job)?;
+        let dir = File::open(&self.path)?;
+        let root = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        self.check_at(&root)?;
+        let output = root.join("output").join(job);
+        fs::create_dir(&output).with_context(|| format!("cannot create shared output for {job}"))?;
+        // Check the actual mounts inside the container before executing any job code.
+        Ok(format!(
+            "for marker in /shared/data/{MARKER} /shared/output/{MARKER}; do
+  read -r volume < \"$marker\" && [ \"$volume\" = '{}' ] || {{ echo 'wrong shared volume' >&2; exit 1; }}
+done
+unset marker volume
+[ /shared/output/{job} -ef /shared-output ] || {{ echo 'wrong shared output' >&2; exit 1; }}
+",
+            self.id
+        ))
+    }
+
+    pub fn mounts(&self, job: &str) -> [String; 3] {
+        let path = self.path.display();
+        [
+            format!("--volume={path}/data:/shared/data:ro"),
+            format!("--volume={path}/output:/shared/output:ro"),
+            format!("--volume={path}/output/{job}:/shared-output:rw"),
+        ]
+    }
+}
+
+/// Run at most one potentially blocking probe. Never wait for NFS on the
+/// worker thread. A stale result cannot advertise capacity indefinitely.
+#[derive(Default)]
+pub struct Probe {
+    pending: Option<thread::JoinHandle<Result<()>>>,
+    checked: Option<Instant>,
+    ready: bool,
+}
+
+impl Probe {
+    pub fn ready(&mut self, volume: &Volume) -> bool {
+        if let Some(task) = &self.pending {
+            if task.is_finished() {
+                let result = self
+                    .pending
+                    .take()
+                    .and_then(|t| t.join().ok())
+                    .unwrap_or_else(|| Err(anyhow::anyhow!("volume check failed")));
+                if let Err(error) = &result {
+                    eprintln!("podly worker: {error:#}");
+                }
+                self.checked = Some(Instant::now());
+                self.ready = result.is_ok();
+            }
+        } else if self.checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            let volume = volume.clone();
+            self.pending = Some(thread::spawn(move || volume.check()));
+        }
+        self.ready && self.checked.is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+    }
+}

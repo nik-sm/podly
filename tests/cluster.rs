@@ -838,3 +838,66 @@ fn long_logs_keep_the_error_at_the_end_without_inserting_text() {
     assert!(saved.stdout.starts_with(b"start") && saved.stdout.ends_with(b"end"));
     assert!(saved.stdout[5..saved.stdout.len() - 3].iter().all(|b| *b == 0));
 }
+
+impl Lab {
+    fn shared(&mut self) -> PathBuf {
+        let share = self.path("shared");
+        fs::create_dir(&share).unwrap();
+        let dir = share.to_str().unwrap();
+        self.start("s1", &["cluster", "serve", "--listen", "127.0.0.1:0", "--shared-data", dir], "");
+        wait("server starts", || self.ask("s1", &["cluster", "status"]).status.success().then_some(()));
+        let invitation = self.run("s1", &["cluster", "invite"]);
+        for (args, expected) in [(vec![], false), (vec!["--shared-data", dir], true)] {
+            let mut join = self
+                .command("oak", &["cluster", "join", "--name", "oak"])
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            writeln!(join.stdin.take().unwrap(), "{invitation}").unwrap();
+            let out = join.wait_with_output().unwrap();
+            assert_eq!(out.status.success(), expected, "{out:?}");
+        }
+        share
+    }
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn shared_output_is_live_and_only_its_owner_can_write() {
+    let mut lab = Lab::new();
+    let share = lab.shared();
+    fs::write(share.join("data/sample"), "hello").unwrap();
+    let id = lab.id("producer");
+    let other = lab.id("consumer");
+    lab.run(
+        "s1",
+        &[
+            "cluster",
+            "submit",
+            "--id",
+            &id,
+            "--cmd",
+            "cat /shared/data/sample >/shared-output/value || exit 1; while [ ! -f /witness/done ]; do sleep 0.1; done",
+        ],
+    );
+    fs::rename(&share, lab.path("away")).unwrap();
+    fs::create_dir(&share).unwrap();
+    lab.work("oak", 2, "");
+    sleep(Duration::from_secs(2));
+    assert_eq!(lab.status("s1", "producer").unwrap().state, "queued");
+    assert_eq!(fs::read_dir(&share).unwrap().count(), 0);
+    fs::rename(lab.path("away"), &share).unwrap();
+    let value = share.join(format!("output/{id}/value"));
+    wait("shared file appears", || value.exists().then_some(()));
+    lab.run("s1",&["cluster","submit","--id",&other,"--cmd",&format!(
+        "file=/shared/output/{id}/value; cp \"$file\" output/copy || exit 1; touch \"$file\" && exit 2; touch /shared/data/sample && exit 3; echo ok >/shared-output/own")]);
+    let result = lab.collect("s1", "consumer", "received");
+    fs::write(lab.path("witness/done"), "").unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(fs::read_to_string(lab.path("received/copy")).unwrap(), "hello");
+    assert!(lab.collect("s1", "producer", "empty").status.success());
+    assert_eq!(fs::read_to_string(share.join(format!("output/{other}/own"))).unwrap(), "ok\n");
+}
