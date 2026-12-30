@@ -88,6 +88,7 @@ pub enum ClusterCommand {
         #[arg(long, value_name = "ADDRESS", default_value = "0.0.0.0:7312")]
         listen: String,
         /// Use an existing shared folder on every machine. Podly remembers the path.
+        /// Stop the server service before enabling shared storage.
         #[arg(long, value_name = "DIR")]
         shared_data: Option<PathBuf>,
     },
@@ -584,10 +585,17 @@ fn run_cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
                             && doctor::local_server(&mut c, &server).is_ok()
                     })
                 };
-                ensure!(
-                    !ready() || services::server_active(state)?,
-                    "a local server is already running. Press Ctrl-C in the foreground server terminal, then repeat podly cluster init --install-services"
-                );
+                if services::server_active(state)? {
+                    ensure!(
+                        shared_data.is_none() || Volume::load(&server.join("volume.json"))?.is_some(),
+                        "to add shared storage, run systemctl --user stop podly-server.service, then repeat podly cluster init --install-services with --shared-data"
+                    );
+                } else {
+                    ensure!(
+                        !ready(),
+                        "a local server is already running. Press Ctrl-C in the foreground server terminal, then repeat podly cluster init --install-services"
+                    );
+                }
                 super::images::local(&image)?;
                 Volume::server(&server, shared_data.as_deref())?;
                 let message = services::install(

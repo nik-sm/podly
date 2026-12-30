@@ -902,6 +902,53 @@ fn a_foreground_server_cannot_confirm_a_service_installation() {
 }
 
 #[test]
+fn a_running_service_cannot_adopt_a_new_shared_folder() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    program::write_program(&lab.path("bin/loginctl"), "#!/bin/sh\necho yes\n");
+    program::write_program(
+        &lab.path("bin/systemctl"),
+        r#"#!/bin/sh
+case "$2" in
+    start) touch "$PODLY_STATE_DIR/active" ;;
+    is-active) test -e "$PODLY_STATE_DIR/active" ;;
+esac
+"#,
+    );
+    let mut command = lab.command("oak", &["cluster", "init", "--install-services", "--listen", "127.0.0.1:0"]);
+    command.env("XDG_CONFIG_HOME", lab.path("xdg"));
+    // Start the server when the installer asks the simulated manager.
+    let active = lab.path("oak/active");
+    let start = |lab: &mut Lab, command: &mut Command| {
+        let mut installer = command.stdout(Stdio::null()).spawn().unwrap();
+        wait("the manager starts the server", || active.exists().then_some(()));
+        lab.serve("oak", "");
+        assert!(installer.wait().unwrap().success());
+    };
+    start(&mut lab, &mut command);
+    assert!(command.output().unwrap().status.success());
+    let shared = lab.path("shared");
+    fs::create_dir(&shared).unwrap();
+    command.arg("--shared-data").arg(&shared);
+    let out = command.output().unwrap();
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && error.contains("systemctl --user stop podly-server.service"), "{out:?}");
+    assert!(!lab.path("oak/cluster/server/volume.json").exists());
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
+
+    // A unit on disk alone cannot account for the live server.
+    fs::remove_file(&active).unwrap();
+    let out = command.output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("Ctrl-C"), "{out:?}");
+    assert!(!active.exists());
+
+    lab.kill("oak");
+    start(&mut lab, &mut command);
+    assert!(shared.join(".podly-volume").is_file());
+    assert!(command.output().unwrap().status.success());
+}
+
+#[test]
 #[ignore = "waits for the server startup timeout"]
 fn a_remote_worker_registration_cannot_confirm_a_local_server_installation() {
     let mut lab = Lab::new();
