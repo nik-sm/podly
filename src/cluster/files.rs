@@ -184,7 +184,11 @@ impl Files {
     pub fn have(&self, content: &Content) -> Result<u64> {
         let place = self.place(content)?;
         if let Ok(file) = File::open(&place) {
-            ensure!(file.metadata()?.len() == content.size, "wrong size for {}", content.hash);
+            if file.metadata()?.len() != content.size {
+                ensure!(!self.durable, "wrong size for {}", content.hash);
+                fs::remove_file(place)?;
+                return Ok(0);
+            }
             // Somebody still needs it.
             file.set_modified(SystemTime::now())?;
             return Ok(content.size);
@@ -639,8 +643,11 @@ fn open_folders(folder: &Path) -> Result<()> {
 /// cannot be sent. Nothing may be running there any more.
 pub fn results(folder: &Path) -> Result<(Capture, Vec<String>)> {
     let (mut capture, mut problems, mut files) = (Capture::default(), Vec::new(), Vec::new());
-    if !folder.symlink_metadata().is_ok_and(|found| found.is_dir()) {
-        return Ok((capture, problems));
+    match folder.symlink_metadata() {
+        Ok(found) if found.is_dir() => {}
+        Ok(_) => return Ok((capture, problems)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((capture, problems)),
+        Err(error) => return Err(error.into()),
     }
     open_folders(folder)?;
     for entry in walkdir::WalkDir::new(folder).min_depth(1).sort_by_file_name() {
@@ -910,6 +917,35 @@ mod tests {
         assert!(!place.exists() && files.complete(&list).unwrap().is_none());
         fs::write(files.place(&list).unwrap(), "{}").unwrap();
         assert!(files.tree(&list).is_err());
+    }
+
+    #[test]
+    fn only_a_disposable_copy_can_be_removed_after_a_size_mismatch() {
+        let (dir, server) = store();
+        let worker = Files::open(&dir.path().join("worker"), false).unwrap();
+        let full = content(b"program");
+        for files in [&worker, &server] {
+            let place = files.place(&full).unwrap();
+            fs::write(&place, "pro").unwrap();
+            if files.durable {
+                assert!(files.have(&full).is_err());
+                assert_eq!(fs::read(place).unwrap(), b"pro");
+            } else {
+                assert_eq!(files.have(&full).unwrap(), 0);
+                assert!(!place.exists());
+                let part = Part { content: full.clone(), from: 0, length: full.size };
+                files.put(&[part], b"program").unwrap();
+                assert_eq!(files.have(&full).unwrap(), full.size);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unreadable_result_path_is_not_an_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("files"), "wrong type").unwrap();
+        assert!(results(&dir.path().join("files/output")).is_err());
+        assert!(results(&dir.path().join("missing")).unwrap().0.tree.0.is_empty());
     }
 
     #[test]

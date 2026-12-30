@@ -12,7 +12,10 @@ use std::{
     collections::VecDeque,
     fs::{self, File, TryLockError},
     io::{Read, Write},
-    os::unix::{fs::MetadataExt, process::CommandExt},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -248,6 +251,12 @@ impl Containers {
             Some(1) => {}
             Some(0) => return Ok(None),
             _ => bail!("Podman cannot tell: {}", String::from_utf8_lossy(&exists.stderr).trim()),
+        }
+        // The job can chmod its bind mount. Restore access before checking
+        // required files, saving the workspace or packing the results.
+        let root = folder.join("files");
+        if root.try_exists()? {
+            fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
         }
         let end = if let Ok(why) = fs::read_to_string(folder.join("stopped")) {
             End::failed(why)

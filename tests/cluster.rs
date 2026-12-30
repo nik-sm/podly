@@ -912,6 +912,10 @@ fn files_travel_with_a_job_and_back() {
     assert!(String::from_utf8(out.stderr).unwrap().contains("are deleted"));
     assert!(lab.collect("s1", "second", "still").status.success());
 
+    submit(&lab, "closed", "echo contents >output/test; chmod 000 .");
+    assert!(lab.collect("s1", "closed", "reopened").status.success());
+    assert_eq!(contents(&lab.path("reopened")), names(&[("test", "contents\n")]));
+
     // A partial collection preserves a relative link. The caller chooses
     // whether to download its target, which might be a large directory.
     submit(&lab, "links", "mkdir output/bin; echo app >output/bin/app; ln -s bin/app output/latest");
