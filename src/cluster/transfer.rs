@@ -86,6 +86,29 @@ pub fn stage(
     }
 }
 
+pub(super) fn receive(
+    files: &Files,
+    server: &mut Membership,
+    wanted: Vec<(Content, u64)>,
+    canceled: &AtomicBool,
+    progress: &super::metrics::Progress,
+    image: bool,
+) -> Result<()> {
+    progress.lock().begin(image, &wanted);
+    download(
+        wanted,
+        |parts| {
+            ensure!(!canceled.load(Ordering::Relaxed), "canceled");
+            Ok(call(server, &Request::Get(parts), &[])?.1)
+        },
+        |part, bytes| {
+            files.put(std::slice::from_ref(part), bytes)?;
+            progress.lock().received += bytes.len() as u64;
+            Ok(())
+        },
+    )
+}
+
 fn fetch(
     files: &Files,
     server: &mut Membership,
@@ -104,21 +127,7 @@ fn fetch(
         ensure!(lists.len() == needs.len(), "upstream list mismatch");
         lists
     };
-    let mut get = |wanted: Vec<(Content, u64)>| {
-        progress.lock().begin(false, &wanted);
-        download(
-            wanted,
-            |parts| {
-                ensure!(!canceled.load(Ordering::Relaxed), "canceled");
-                Ok(call(server, &Request::Get(parts), &[])?.1)
-            },
-            |part, bytes| {
-                files.put(std::slice::from_ref(part), bytes)?;
-                progress.lock().received += bytes.len() as u64;
-                Ok(())
-            },
-        )
-    };
+    let mut get = |wanted| receive(files, server, wanted, canceled, progress, false);
     get(files.missing(spec.input.iter().chain(&sources))?)?;
     let mut tree = spec.input.as_ref().map(|c| files.tree(c)).transpose()?.unwrap_or_default();
     for (dep, source) in needs.iter().zip(sources) {

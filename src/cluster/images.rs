@@ -4,7 +4,7 @@ use std::{
     fs,
     path::Path,
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::AtomicBool,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     Membership, Server,
-    files::{Capture, Content, Entry, Files, Tree, download},
+    files::{Capture, Content, Entry, Files, Tree},
     serve::{Reply, Request, call},
 };
 
@@ -192,20 +192,8 @@ pub fn prepare(
     };
     ensure!(image.id() == id, "wrong image for this job");
     let wanted = files.missing(image.contents()?.iter())?;
-    progress.lock().begin(true, &wanted);
     progress.lock().fetched_image = true;
-    download(
-        wanted,
-        |parts| {
-            ensure!(!canceled.load(Ordering::Relaxed), "canceled");
-            Ok(call(server, &Request::Get(parts), &[])?.1)
-        },
-        |part, data| {
-            files.put(std::slice::from_ref(part), data)?;
-            progress.lock().received += data.len() as u64;
-            Ok(())
-        },
-    )?;
+    super::transfer::receive(files, server, wanted, canceled, progress, true)?;
     image.import(files)
 }
 

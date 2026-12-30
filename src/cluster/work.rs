@@ -463,12 +463,9 @@ impl Worker {
     /// A grant could predate a change in local settings. A remote request
     /// must never expose a device that the operator did not offer.
     fn fits_here(&self, job: &Job) -> Result<bool> {
-        let mut free = self.capacity.free();
         let running = self.journal.store().open_jobs()?;
-        for held in running.iter().chain(self.preparing.values().map(|item| &item.job)) {
-            let spec: super::container::Spec = serde_json::from_str(&held.spec)?;
-            free.hold(&spec.resources, &held.devices);
-        }
+        let held = running.iter().chain(self.preparing.values().map(|item| &item.job));
+        let free = super::placement::available(&self.capacity, held)?;
         let mut request = serde_json::from_str::<super::container::Spec>(&job.spec)?.resources;
         request.check()?;
         // Placement by worker name is a server-side constraint.

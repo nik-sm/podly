@@ -81,7 +81,7 @@ pub struct Free {
     exclusive: bool,
 }
 
-pub(super) fn available(capacity: &Capacity, held: &[super::Job]) -> Result<Free> {
+pub(super) fn available<'a>(capacity: &Capacity, held: impl IntoIterator<Item = &'a super::Job>) -> Result<Free> {
     let mut free = capacity.free();
     for job in held {
         let spec: super::container::Spec = serde_json::from_str(&job.spec)?;
