@@ -39,6 +39,8 @@ The worker streams logs and sends ordinary results after the job ends. Each stre
 
 The low-space threshold on each machine is the smaller of 5% of disk capacity and 20 GB. Below the threshold the server pauses uploads. A worker reclaims idle workspaces, oldest first, and refuses new jobs while space remains low. Explicit cleanup removes selected files and preserves job records.
 
+Cleanup removes the job's file references before deleting content in the background. After a restart the server checks all remaining jobs and published images before deleting unreferenced files. Uploads wait for this check. Workers resend any missing results. A client may need to repeat an interrupted upload.
+
 ## Failure and recovery
 
 **A job can start at most once.** The server commits one assignment before sending permission to the worker. The worker applies all cancellations in a server reply before processing new assignments. The worker commits a journal entry before launching the container. Only the original worker process receives permission to launch. A restarted worker can supervise a surviving job. A restart cannot recreate launch permission.

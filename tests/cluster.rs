@@ -2814,9 +2814,20 @@ fn cleanup_never_reports_a_confirmed_skip_after_losing_the_reply() {
     let mut lab = Lab::new();
     lab.fake_default_image();
     lab.serve("s1", "cleaned");
+    let folder = lab.path("s1/cluster/server/files");
+    let shared = lab.path("common");
+    fs::write(&shared, "shared bytes").unwrap();
+    let submit = ["cluster", "submit", "--force", "--input", shared.to_str().unwrap(), "--cmd", "true"];
+    let kept = lab.run("s1", &submit);
+    let live = contents(&folder);
+    assert!(live.iter().any(|(_, text)| text == "shared bytes"));
+
     let file = lab.path("input");
-    fs::write(&file, "data").unwrap();
-    let id = lab.run("s1", &["cluster", "submit", "--force", "--input", file.to_str().unwrap(), "--cmd", "true"]);
+    fs::write(&file, vec![42; 4 << 20]).unwrap();
+    let id = lab.run("s1", &[&submit[..], &["--input", file.to_str().unwrap()]].concat());
+    let extra: Vec<_> =
+        contents(&folder).into_iter().filter(|item| !live.contains(item)).map(|(name, _)| folder.join(name)).collect();
+    assert_eq!(extra.len(), 2, "the new manifest and one unshared file");
     lab.run("s1", &["cluster", "cancel", &id]);
     let args = ["cluster", "cleanup", &id, "--logs", "--json"];
     let preview = [&args[..], &["--dry-run"]].concat();
@@ -2835,8 +2846,18 @@ fn cleanup_never_reports_a_confirmed_skip_after_losing_the_reply() {
     assert_eq!(report[0].get("logs"), Some(&serde_json::Value::Null));
     assert_eq!(report[0]["shared"], false);
     assert!(report[0]["error"].as_str().unwrap().contains("no reply"));
+    assert!(extra.iter().all(|file| file.exists()));
+    // Crash a second time after the first unlink. Recovery cannot depend
+    // on finding the old manifest, which might already be gone.
+    lab.start("s1", &["cluster", "init", "--listen", "127.0.0.1:0"], "erasing");
+    lab.crashed("s1");
+    assert_eq!(extra.iter().filter(|path| path.exists()).count(), 1);
     lab.serve("s1", "");
     check(&lab, false);
+    lab.run("s1", &args);
+    wait("the unshared bytes disappear", || extra.iter().all(|path| !path.exists()).then_some(()));
+    assert_eq!(contents(&folder), live);
+    assert!(lab.run("s1", &["cluster", "status", &kept]).contains("queued"));
 }
 
 #[test]

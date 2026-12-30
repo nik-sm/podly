@@ -387,8 +387,8 @@ pub fn serve(
         workers,
         strangers,
     });
+    service.clone().recover_files()?;
     service.restore_sockets()?;
-    service.clone().sweep(HashSet::new());
     for stream in listener.incoming() {
         let service = service.clone();
         let handle = move |stream| {
@@ -576,6 +576,8 @@ impl Service {
             Request::Sync(sync) => self.sync(member, sync)?,
             Request::Save { job, stream, from } => Reply::Saved(self.save(member, &job, stream, from, bytes)?),
             Request::Have(files) => {
+                // An interrupted upload may be verified and renamed here.
+                let _using = self.using.read();
                 let access = self.access(project, &files)?;
                 Reply::Have(
                     files
@@ -586,10 +588,10 @@ impl Service {
                 )
             }
             Request::Put(parts) => {
+                let _using = self.using.read();
                 if almost_full(&self.outputs)? {
                     Reply::Full
                 } else {
-                    let _using = self.using.read();
                     let sizes = self.files.receive(&parts, bytes, project)?;
                     if let Some(id) = project {
                         self.remember(
@@ -793,6 +795,8 @@ impl Service {
         // Never hold the server lock while accessing a network file system.
         let shared =
             shared && self.volume.as_ref().context("this cluster has no shared volume")?.clean(&known, dry_run)?;
+        // Keep the manifests until the next sweep has them in its batch.
+        let _using = self.using.read();
         let mut server = self.server.lock();
         server.check_cleanup(&job)?;
         let logs = logs && !server.logs_deleted(&job)?;
@@ -1078,6 +1082,21 @@ impl Service {
         Ok(Reply::Done)
     }
 
+    /// A crash can leave any subset of a cleaned job's files, even after
+    /// deleting the manifest. Reclaim everything without a live reference.
+    /// Take the lock before opening either listener to new uploads.
+    fn recover_files(self: Arc<Self>) -> Result<()> {
+        let (started, ready) = std::sync::mpsc::channel();
+        thread::Builder::new().spawn(move || {
+            let _using = self.using.write();
+            let _ = started.send(());
+            if let Err(error) = self.sweep_now(None) {
+                eprintln!("podly server: cannot delete old files: {error:#}");
+            }
+        })?;
+        Ok(ready.recv()?)
+    }
+
     /// Delete files that no job needs any more, in the background. Those from
     /// these lists go at once. Others could belong to a job that is just being
     /// submitted, so they stay for a day.
@@ -1092,23 +1111,16 @@ impl Service {
         *next = Some(old);
         drop(next);
         thread::spawn(move || {
-            loop {
-                thread::sleep(Duration::from_millis(100));
-                let Some(old) = self.sweeping.lock().as_mut().map(std::mem::take) else { return };
-                let _using = self.using.write();
-                if let Err(error) = self.sweep_now(&old) {
-                    eprintln!("podly server: cannot delete old files: {error:#}");
-                }
-                let mut next = self.sweeping.lock();
-                if next.as_ref().is_none_or(HashSet::is_empty) {
-                    *next = None;
-                    break;
-                }
+            thread::sleep(Duration::from_millis(100));
+            let _using = self.using.write();
+            let Some(old) = self.sweeping.lock().take() else { return };
+            if let Err(error) = self.sweep_now(Some(&old)) {
+                eprintln!("podly server: cannot delete old files: {error:#}");
             }
         });
     }
 
-    fn sweep_now(&self, old: &HashSet<Content>) -> Result<()> {
+    fn sweep_now(&self, old: Option<&HashSet<Content>>) -> Result<()> {
         // If any list is unreadable, delete nothing.
         let hashes = |lists: &HashSet<Content>| -> Result<HashSet<String>> {
             let mut hashes = HashSet::new();
@@ -1127,7 +1139,8 @@ impl Service {
         }
         let mut needed = hashes(&needed)?;
         needed.extend(self.server.lock().image_files()?);
-        let freed = self.files.sweep(&needed, &hashes(old)?)?;
+        let old = old.map(hashes).transpose()?;
+        let freed = self.files.sweep(&needed, old.as_ref())?;
         if freed > 0 {
             println!("deleted {}", bytes(freed));
         }

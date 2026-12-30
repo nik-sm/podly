@@ -486,7 +486,8 @@ fn files_stay_as_long_as_a_job_needs_them() {
 
     // Nobody deletes the files of an open job, or files that another job needs.
     let is_there = |list: &Content| service.files.complete(list).unwrap().is_some();
-    let sweep = |lists: &[&Content]| service.sweep_now(&lists.iter().map(|list| (*list).clone()).collect()).unwrap();
+    let sweep =
+        |lists: &[&Content]| service.sweep_now(Some(&lists.iter().map(|list| (*list).clone()).collect())).unwrap();
     assert!(
         ask(&admin, Request::Clean { logs: false, dry_run: false, shared: false, job: "b".into() })
             .unwrap_err()
@@ -512,8 +513,46 @@ fn files_stay_as_long_as_a_job_needs_them() {
     assert!(service.server.lock().store().get("a").unwrap().is_some(), "the record stays");
     // A list that cannot be read could name anything, so nothing is deleted.
     let orphan = store(&service, &[("z", "orphan")]);
+    let live = service.server.lock().store().get("b").unwrap().unwrap();
+    service.server.lock().store.put(&Job { spec: "?".into(), ..live.clone() }).unwrap();
+    assert!(service.sweep_now(None).is_err() && is_there(&orphan));
+    service.server.lock().store.put(&live).unwrap();
     fs::remove_dir_all(dir.path().join("files").join(second.hash.split_at(2).0)).unwrap();
-    assert!(service.sweep_now(&HashSet::from([orphan.clone()])).is_err() && is_there(&orphan));
+    assert!(service.sweep_now(None).is_err() && is_there(&orphan));
+}
+
+#[test]
+fn startup_reclaims_interrupted_uploads_but_keeps_published_images() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let s = service(dir.path());
+    let list = store(&s, &[("config", "cfg"), ("layer", "layer"), ("unique", "unshared")]);
+    let tree = s.files.tree(&list)?;
+    let blob = |name: &str, kind: &str| {
+        let (_, file, _) = tree.files().find(|(path, _, _)| *path == name).unwrap();
+        serde_json::json!({
+            "mediaType": format!("application/vnd.oci.image.{kind}"),
+            "digest": format!("sha256:{}", file.hash), "size": file.size,
+        })
+    };
+    let image = serde_json::from_value(serde_json::json!({
+        "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": blob("config", "config.v1+json"), "layers": [blob("layer", "layer.v1.tar")],
+    }))?;
+    s.server.lock().register_image("project", Some("tools"), &image)?;
+
+    // Only the former manifest disappeared before the server crashed.
+    let (first, rest) = list.hash.split_at(2);
+    fs::remove_file(dir.path().join("files").join(first).join(rest))?;
+    let partial = Content { hash: "0".repeat(64), size: 100 };
+    s.files.put(&[Part { content: partial.clone(), from: 0, length: 4 }], b"part")?;
+    assert_eq!(s.files.have(&partial)?, 4);
+    s.clone().recover_files()?;
+    let _using = s.using.read();
+    assert_eq!(s.files.have(&partial)?, 0);
+    for (name, file, _) in tree.files() {
+        assert_eq!(s.files.have(file)?, if name == "unique" { 0 } else { file.size });
+    }
+    Ok(())
 }
 
 #[test]

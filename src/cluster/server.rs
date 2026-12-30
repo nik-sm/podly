@@ -348,11 +348,11 @@ impl Server {
             return Ok(Vec::new());
         }
         // An earlier server may have forgotten the command of a job that is over.
-        let input = if job.server == self.id {
-            serde_json::from_str::<Spec>(&job.spec).ok().and_then(|spec| spec.input)
-        } else {
-            // Copies from a former server describe its files, never ours.
+        // Copies from a former server describe its files, never ours.
+        let input = if job.server != self.id || (job.end.is_some() && job.spec.is_empty()) {
             None
+        } else {
+            serde_json::from_str::<Spec>(&job.spec)?.input
         };
         Ok(input.into_iter().chain(results.and_then(|results| results.list)).collect())
     }

@@ -399,13 +399,16 @@ impl Files {
         Ok(found)
     }
 
-    /// Delete a file unless it is in `needed`, if it is in `old` or has not
-    /// been used for a day. Whoever is about to use it, has to look again.
-    pub fn sweep(&self, needed: &HashSet<String>, old: &HashSet<String>) -> Result<u64> {
+    /// At startup all unreferenced files can go. During operation keep
+    /// recent uploads for a day unless cleanup explicitly selected them.
+    pub fn sweep(&self, needed: &HashSet<String>, old: Option<&HashSet<String>>) -> Result<u64> {
         let mut freed = 0;
         for (hash, path, age, size) in self.all()? {
-            if !needed.contains(&hash) && (old.contains(&hash) || age > Duration::from_secs(86_400)) {
+            if !needed.contains(&hash)
+                && (old.is_none_or(|old| old.contains(&hash)) || age > Duration::from_secs(86_400))
+            {
                 fs::remove_file(path)?;
+                super::step("erasing");
                 freed += size;
             }
         }
@@ -1051,12 +1054,12 @@ mod tests {
         add(&all);
         age(b"shared", 100);
         age(b"forgotten", 25);
-        assert_eq!(files.sweep(&hashes(&["shared"]), &hashes(&["shared", "old"])).unwrap(), 3 + 9);
+        assert_eq!(files.sweep(&hashes(&["shared"]), Some(&hashes(&["shared", "old"]))).unwrap(), 3 + 9);
         assert_eq!(left(&all), [true, false, false, true]);
         // Asking for a file keeps it for another day.
         age(b"new", 25);
         files.have(&content(b"new")).unwrap();
-        assert_eq!(files.sweep(&hashes(&["shared"]), &hashes(&[])).unwrap(), 0);
+        assert_eq!(files.sweep(&hashes(&["shared"]), Some(&hashes(&[]))).unwrap(), 0);
 
         add(&["a", "b", "c"]);
         age(b"a", 3);
