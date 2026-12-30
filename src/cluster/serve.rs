@@ -1001,21 +1001,33 @@ impl Service {
         }
         let mut file = File::options().create(true).append(true).open(path)?;
         let have = file.metadata()?.len();
-        if from != have {
-            return Ok(have);
+        let mut saved = have;
+        if from == have && !bytes.is_empty() {
+            saved += bytes.len() as u64;
+            ensure!(saved <= LONGEST_OUTPUT as u64, "the output is too long");
+            file.write_all(bytes)?;
         }
-        ensure!(have + bytes.len() as u64 <= LONGEST_OUTPUT as u64, "the output is too long");
-        file.write_all(bytes)?;
-        Ok(have + bytes.len() as u64)
+        // A worker can discard the local log after this acknowledgement.
+        // A repeated request might follow an interrupted write or sync.
+        if saved != 0 {
+            file.sync_data()?;
+            if have == 0 || from != have {
+                File::open(&self.outputs)?.sync_all()?;
+            }
+        }
+        Ok(saved)
     }
 
     fn read(&self, job: &str, stream: Stream, from: u64) -> Result<Vec<u8>> {
         ensure!(!self.server.lock().logs_deleted(job)?, "the logs of job {job} were deleted");
         let mut bytes = Vec::new();
-        if let Ok(mut file) = File::open(self.output(job, stream)?) {
-            file.seek(SeekFrom::Start(from))?;
-            file.take(PIECE).read_to_end(&mut bytes)?;
-        }
+        let mut file = match File::open(self.output(job, stream)?) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(bytes),
+            Err(e) => return Err(e).context("cannot open the server log"),
+        };
+        file.seek(SeekFrom::Start(from))?;
+        file.take(PIECE).read_to_end(&mut bytes)?;
         Ok(bytes)
     }
 

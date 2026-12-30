@@ -507,6 +507,9 @@ fn output_grows_without_gaps_or_repeats() {
     assert_eq!(service.read("a", Stream::Stdout, 4).unwrap(), b"two");
     assert_eq!(service.read("a", Stream::Stderr, 0).unwrap(), b"");
     assert!(service.read("../a", Stream::Stdout, 0).is_err());
+    let unreadable = service.output("a", Stream::Stderr).unwrap();
+    std::os::unix::fs::symlink(&unreadable, &unreadable).unwrap();
+    assert!(service.read("a", Stream::Stderr, 0).is_err());
 }
 #[test]
 fn an_agent_must_actually_supply_the_bytes_of_a_known_file() -> Result<()> {

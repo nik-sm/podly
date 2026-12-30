@@ -546,7 +546,12 @@ impl Worker {
         for _ in 0..self.outputs.len().min(16) {
             let Some(id) = self.outputs.pop_front() else { break };
             match self.send_both(&id) {
-                Ok(true) => self.delivery.push(id),
+                Ok(true) => {
+                    self.sent.remove(&(id.clone(), Stream::Stdout));
+                    self.sent.remove(&(id.clone(), Stream::Stderr));
+                    self.canceled.remove(&id);
+                    self.delivery.push(id);
+                }
                 Ok(false) => self.outputs.push_back(id),
                 Err(error) => {
                     self.outputs.push_back(id);
@@ -563,7 +568,11 @@ impl Worker {
 
     /// Returns whether the server now has everything that is there.
     fn send_output(&mut self, id: &str, stream: Stream) -> Result<bool> {
-        let Ok(mut file) = File::open(self.containers.output(id, stream)) else { return Ok(true) };
+        let mut file = match File::open(self.containers.output(id, stream)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(e) => return Err(e).with_context(|| format!("cannot read {} for job {id}", stream.file())),
+        };
         let length = file.metadata()?.len();
         let key = (id.to_owned(), stream);
         let known = self.sent.get(&key).copied();
