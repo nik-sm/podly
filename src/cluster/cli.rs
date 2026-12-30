@@ -901,12 +901,13 @@ impl Client {
                 let folder = folder.unwrap_or_else(|| PathBuf::from(&job));
                 return self.collect(&job, &folder, &only, timeout, json);
             }
-            ClusterCommand::Cleanup { mut jobs, dry_run, clean_shared_output, logs, json, yes, older_than } => {
+            ClusterCommand::Cleanup { jobs, dry_run, clean_shared_output, logs, json, yes, older_than } => {
+                let mut jobs: Vec<_> = jobs.into_iter().map(|id| (id, false)).collect();
                 if let Some(age) = older_than {
                     ensure!(yes || dry_run, "preview --older-than with --dry-run or confirm deletion with --yes");
                     loop {
-                        let after = jobs.last().cloned().unwrap_or_default();
-                        let Reply::Ids(page) = self.ask(&Request::OlderThan { age, after })?.0 else {
+                        let after = jobs.last().map(|(id, _)| id.clone()).unwrap_or_default();
+                        let Reply::CleanupPage(page) = self.ask(&Request::OlderThan { age, after, logs })?.0 else {
                             bail!("unexpected answer")
                         };
                         if page.is_empty() {
@@ -918,7 +919,17 @@ impl Client {
                 // Complete all requested operations before writing to a pipe that may close early.
                 let reports = jobs
                     .into_iter()
-                    .map(|id| {
+                    .map(|(id, already_clean)| {
+                        if already_clean && !clean_shared_output {
+                            return Ok(CleanupReport {
+                                id,
+                                server: Some(false),
+                                shared: Some(false),
+                                logs: Some(false),
+                                dry_run,
+                                error: None,
+                            });
+                        }
                         let request = Request::Clean { job: id.clone(), dry_run, shared: clean_shared_output, logs };
                         let (server, shared, logs, error) = match self.ask(&request) {
                             Ok((Reply::Cleaned { server, shared, logs }, _)) => {

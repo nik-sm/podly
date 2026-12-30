@@ -121,6 +121,7 @@ pub enum Request {
     },
     /// Delete the inputs and results of a job that is over.
     OlderThan {
+        logs: bool,
         age: u32,
         after: String,
     },
@@ -195,6 +196,8 @@ pub enum Reply {
         image: String,
     },
     Ids(Vec<String>),
+    /// Job ID and whether all requested server files were already cleaned.
+    CleanupPage(Vec<(String, bool)>),
     Cleaned {
         logs: bool,
         server: bool,
@@ -609,7 +612,9 @@ impl Service {
                 Reply::Done
             }
             Request::Submit { preview, server, job, spec } => self.submit(project, preview, server, job, spec)?,
-            Request::OlderThan { age, after } => Reply::Ids(self.server.lock().older_than(age, &after, project)?),
+            Request::OlderThan { age, after, logs } => {
+                Reply::CleanupPage(self.server.lock().older_than(age, &after, project, logs)?)
+            }
             Request::Clean { job, dry_run, shared, logs } => self.clean(job, dry_run, shared, logs)?,
             Request::Cancel { job } => {
                 ensure!(
@@ -770,7 +775,9 @@ impl Service {
             end.outcome == super::Outcome::NotStarted || self.server.lock().results(&job)?.is_some(),
             "job {job} has ended but the worker has not finished sending logs and results. Retry cleanup after delivery"
         );
-        self.server.lock().check_cleanup(&job)?;
+        if shared {
+            self.server.lock().check_cleanup(&job)?;
+        }
         // Never hold the server lock while accessing a network file system.
         let shared =
             shared && self.volume.as_ref().context("this cluster has no shared volume")?.clean(&known, dry_run)?;

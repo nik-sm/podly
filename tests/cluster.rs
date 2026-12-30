@@ -2046,6 +2046,13 @@ fn cleanup_requires_confirmation_and_preserves_logs_by_default() {
     lab.run("s1", &["cluster", "collect", &id, lab.path("result").to_str().unwrap()]);
     assert_eq!(lab.run("s1", &["cluster", "cleanup", "--older-than", "1d", "--dry-run", "--json"]), "[]");
     assert!(bulk(&["--yes"]).status.success());
+    let again = bulk(&["--dry-run", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(report[0]["id"], id);
+    assert_eq!(report[0]["server"], false);
+    let plus_logs = bulk(&["--dry-run", "--json", "--logs"]);
+    let report: serde_json::Value = serde_json::from_slice(&plus_logs.stdout).unwrap();
+    assert_eq!(report[0]["logs"], true);
     assert_eq!(lab.run("s1", &["cluster", "logs", &id]), "visible");
     assert!(!lab.ask("s1", &["cluster", "collect", &id, lab.path("removed").to_str().unwrap()]).status.success());
     let deleted = lab.ask("s1", &["cluster", "cleanup", "--logs", "no-such-job", &id, "--json"]);

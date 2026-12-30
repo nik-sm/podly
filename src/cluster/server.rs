@@ -307,14 +307,19 @@ impl Server {
         Ok(Some(Results { job: job.into(), list, files, bytes, problem }))
     }
 
-    pub fn older_than(&self, age: u32, after: &str, project: Option<&str>) -> Result<Vec<String>> {
+    pub fn older_than(&self, age: u32, after: &str, project: Option<&str>, logs: bool) -> Result<Vec<(String, bool)>> {
+        // The server never restores deleted files. Include those jobs in the
+        // report without sending another cleanup request for each one.
         let mut query = self.store.0.prepare_cached(
-            "SELECT job FROM finished JOIN jobs ON job=jobs.id
-             WHERE job>?1 AND at<=unixepoch()-?2
+            "SELECT f.job, r.job IS NOT NULL AND r.list IS NULL AND (NOT ?4 OR f.logs_deleted)
+             FROM finished f JOIN jobs ON f.job=jobs.id LEFT JOIN results r ON r.job=f.job
+             WHERE f.job>?1 AND f.at<=unixepoch()-?2
              AND (?3 IS NULL OR project=?3)
-             ORDER BY job LIMIT 500",
+             ORDER BY f.job LIMIT 500",
         )?;
-        Ok(query.query_map(params![after, age, project], |r| r.get(0))?.collect::<Result<_, _>>()?)
+        Ok(query
+            .query_map(params![after, age, project, logs], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?)
     }
 
     pub fn logs_deleted(&self, id: &str) -> Result<bool> {
@@ -448,14 +453,16 @@ fn the_finish_time_survives_repeated_reports_and_database_reopen() -> Result<()>
     }
     server.cancel("a")?;
     server.cancel("b")?;
-    assert_eq!(server.older_than(0, "", None)?, ["a", "b"]);
-    assert_eq!(server.older_than(0, "a", None)?, ["b"]);
-    assert_eq!(server.older_than(0, "", Some("a"))?, ["a"]);
+    assert_eq!(server.older_than(0, "", None, false)?, [("a".into(), false), ("b".into(), false)]);
+    assert_eq!(server.older_than(0, "a", None, false)?, [("b".into(), false)]);
+    server.clean("a")?;
+    assert_eq!(server.older_than(0, "", Some("a"), false)?, [("a".into(), true)]);
+    assert_eq!(server.older_than(0, "", Some("a"), true)?, [("a".into(), false)]);
     server.store.0.execute("UPDATE finished SET at=1 WHERE job='a'", [])?;
     server.store.put(&server.store.get("a")?.unwrap())?;
     drop(server);
     let (server, _) = Server::open(&db)?;
-    assert_eq!(server.older_than(3600, "", None)?, ["a"]);
+    assert_eq!(server.older_than(3600, "", None, false)?, [("a".into(), true)]);
     assert!(!server.logs_deleted("a")?);
     Ok(())
 }
