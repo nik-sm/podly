@@ -62,7 +62,7 @@ WantedBy=default.target
     ))
 }
 
-fn ctl(args: &[&str]) -> Result<()> {
+fn ctl(args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new("systemctl").arg("--user").args(args).output().context("cannot run systemctl --user")?;
     ensure!(
         out.status.success(),
@@ -70,7 +70,7 @@ fn ctl(args: &[&str]) -> Result<()> {
         args.join(" "),
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    Ok(())
+    Ok(out.stdout)
 }
 
 fn uid() -> Result<String> {
@@ -116,26 +116,53 @@ pub(super) fn install(state: &Path, unit: &str, args: &[&str]) -> Result<()> {
             "{} has different settings. Run podly cluster uninstall-services before changing service arguments",
             path.display()
         );
-    } else {
+    }
+    // A unit on disk routes future worker starts to the manager.
+    ctl(&["show", "--property=Version"])?;
+    if !exists {
         let dir = path.parent().context("missing systemd directory")?;
         fs::create_dir_all(dir)?;
         let mut new = tempfile::NamedTempFile::new_in(dir)?;
         new.write_all(text.as_bytes())?;
         new.persist_noclobber(&path)?;
     }
+    // Separate enable from start. A failed enable can leave links on disk,
+    // while a failed start can mean the manager lost the reply.
+    let reloaded = ctl(&["daemon-reload"]);
+    let tried_enable = reloaded.is_ok();
+    let enabled = reloaded.and_then(|_| ctl(&["enable", unit]));
+    let tried_start = enabled.is_ok();
+    if let Err(error) = enabled.and_then(|_| ctl(&["start", unit])) {
+        if exists {
+            return Err(error);
+        }
+        if tried_start
+            && !ctl(&["show", "--property=ActiveState", "--value", unit])
+                .is_ok_and(|state| matches!(state.trim_ascii(), b"inactive" | b"failed"))
+        {
+            return Err(
+                error.context(format!("Kept {unit} because it may be running. Check systemctl --user status {unit}"))
+            );
+        }
+        if tried_enable && let Err(e) = ctl(&["disable", unit]) {
+            eprintln!("Warning: {e:#}. Check systemctl --user is-enabled {unit}.");
+        }
+        fs::remove_file(&path).with_context(|| format!("{error:#}. Could not remove {}", path.display()))?;
+        let _ = ctl(&["daemon-reload"]);
+        return Err(error);
+    }
     if let Err(e) = enable_linger(state) {
         eprintln!(
             "Warning: {e:#}. Boot and logout operation may be unavailable. Ask an administrator to run loginctl enable-linger for your account, for example sudo loginctl enable-linger \"$USER\"."
         );
     }
-    ctl(&["daemon-reload"])?;
-    ctl(&["enable", "--now", unit])?;
     println!("Installed {unit}. Read logs with journalctl --user -u {unit}");
     Ok(())
 }
 
 pub(super) fn start() -> Result<()> {
-    ctl(&["start", WORKER])
+    ctl(&["start", WORKER])?;
+    Ok(())
 }
 
 pub(super) fn status(state: &Path, unit: &str) -> Result<String> {

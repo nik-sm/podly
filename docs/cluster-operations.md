@@ -114,6 +114,8 @@ podly cluster join --install-services --cpus 2 --ram-gb 8 --save
 
 The systemd user manager starts the services for the current Linux account. Keep the Podly executable at the installation path. Podly explains and requests linger for this account. Linger starts the user service manager at boot and keeps all user services available after logout. If Linux refuses permission, Podly prints the command for the administrator. Foreground mode leaves linger unchanged.
 
+If installation fails before startup, Podly removes the new unit. After a failed start, Podly removes the new unit only if systemd confirms the service is inactive or failed. Podly keeps existing units. Check `systemctl --user status podly-worker.service` if Podly reports an uncertain start. After a successful registration, `podly worker start` uses the installed service or starts a foreground worker if no unit remains.
+
 ```sh
 podly cluster doctor
 podly worker doctor --json

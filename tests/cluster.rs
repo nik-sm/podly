@@ -147,11 +147,22 @@ exec {podman} \"$@\"
     }
 
     fn join_as(&self, server: &str, worker: &str, name: &str) {
+        let out = self.register(server, worker, name, "--no-start");
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    fn register(&self, server: &str, worker: &str, name: &str, mode: &str) -> Output {
         let invitation = self.run(server, &["cluster", "invite"]);
-        let mut join = self.command(worker, &["cluster", "join", "--no-start", "--name", name]);
-        let mut join = join.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut join = self
+            .command(worker, &["cluster", "join", mode, "--name", name])
+            .env("XDG_CONFIG_HOME", self.path(worker).join("xdg"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
         writeln!(join.stdin.take().unwrap(), "{invitation}").unwrap();
-        assert!(join.wait().unwrap().success());
+        join.wait_with_output().unwrap()
     }
 
     fn work(&mut self, machine: &str, slots: usize, crash: &str) {
@@ -834,6 +845,77 @@ fn a_remote_worker_registration_cannot_confirm_a_local_server_installation() {
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("server did not start"), "{out:?}");
     assert!(lab.path("xdg/systemd/user/podly-server.service").is_file());
     lab.run("oak", &["cluster", "workers"]);
+}
+
+#[test]
+fn a_failed_service_install_only_removes_a_new_inactive_unit() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "");
+    program::write_program(&lab.path("bin/loginctl"), "#!/bin/sh\necho yes\n");
+    program::write_program(
+        &lab.path("bin/systemctl"),
+        r#"#!/bin/sh
+set -eu
+cd "$PODLY_STATE_DIR"
+test "$1" = --user
+fail=$(cat fail)
+[ "$fail" != offline ]
+case "$2" in
+    show)
+        case "$fail" in
+            active|inactive) echo "$fail" ;;
+            unknown) [ "$3" != --property=ActiveState ] ;;
+        esac ;;
+    daemon-reload) [ "$fail" != reload ] ;;
+    enable) touch enabled; [ "$fail" != enable ] ;;
+    disable) rm -f enabled ;;
+    start) [ "$fail" = none ] ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    let install = |name: &str, failure: &str| {
+        fs::create_dir_all(lab.path(name)).unwrap();
+        fs::write(lab.path(name).join("fail"), failure).unwrap();
+        let out = lab.register("s1", name, name, "--install-services");
+        assert_eq!(out.status.success(), failure == "none", "{failure}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("joined"));
+    };
+    let unit = |name: &str| lab.path(name).join("xdg/systemd/user/podly-worker.service");
+    let start = |name: &str| {
+        let out = lab
+            .command(name, &["worker", "start"])
+            .env("XDG_CONFIG_HOME", lab.path(name).join("xdg"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        String::from_utf8(out.stderr).unwrap()
+    };
+    for failure in ["offline", "reload", "enable", "inactive"] {
+        install(failure, failure);
+        assert!(!unit(failure).exists(), "{failure}");
+        assert!(!lab.path(failure).join("enabled").exists(), "{failure}");
+        if failure == "offline" {
+            assert!(!lab.path("offline/xdg").exists());
+        }
+        // A foreground start reaches the simulated container check.
+        let error = start(failure);
+        assert!(error.contains("worker isolation check"), "{failure}: {error}");
+    }
+    for failure in ["active", "unknown"] {
+        install(failure, failure);
+        assert!(unit(failure).is_file() && lab.path(failure).join("enabled").exists());
+        let error = start(failure);
+        assert!(error.contains("systemctl --user start podly-worker.service"), "{failure}: {error}");
+    }
+    install("offline", "none");
+    let original = fs::read(unit("offline")).unwrap();
+    for failure in ["offline", "reload", "enable", "inactive"] {
+        install("offline", failure);
+        assert_eq!(fs::read(unit("offline")).unwrap(), original);
+        assert!(lab.path("offline/enabled").exists());
+    }
 }
 
 #[test]
