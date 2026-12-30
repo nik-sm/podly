@@ -34,6 +34,20 @@ Fate(j) ==
       [] state[j] = "queued" /\ \E u \in upstream : state[u] \in {"failed","canceled"} -> "blocked"
       [] OTHER -> "wait"
 
+\* A missing match for any one of these jobs starts the no-worker timer.
+\* The fault follows a single waiting producer, which can already be running.
+NeedsWorker(j) ==
+    IF state[j] # "queued" \/ Fate(j) # "wait" THEN {} ELSE
+    LET pending == {u \in Above(j) : state[u] \in {"running","queued"}}
+        seen == IF Fault = "oneProducer" /\ pending # {} THEN {CHOOSE u \in pending : TRUE} ELSE pending
+    IN {j} \cup {u \in seen : state[u] = "queued"}
+
+\* Waiting for a consumer must account for every job still needing a grant
+\* when waiting for each of its producers separately, in any order.
+AllBranches == \A j \in Used :
+    NeedsWorker(j) = IF state[j] # "queued" \/ Fate(j) = "blocked" THEN {} ELSE
+        {j} \cup UNION {NeedsWorker(u) : u \in Attempts(needs[j])}
+
 Add(k,wants,at) ==
     /\ k \in Jobs /\ k = Cardinality(Used) + 1
     /\ wants \subseteq Used /\ Cardinality(wants) <= 2

@@ -45,8 +45,9 @@ done
 depends() {
     run_tlc Depends "$4" "$5" "$6" "CONSTANTS Count = $1 Solo = $2 Fault = \"$3\""
 }
-depends 4 '{}' none Spec 'INVARIANT Safety
+depends 4 '{}' none Spec 'INVARIANT Safety AllBranches
 PROPERTY Steady Kept Stuck' 0
+depends 3 '{}' oneProducer Spec 'INVARIANT AllBranches' 12
 depends 4 '{2}' none Fair 'PROPERTY Scheduled Returns' 0
 depends 3 '{1,3}' none Fair 'PROPERTY Scheduled Returns' 0
 for fault in early ended again; do
