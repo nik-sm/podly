@@ -28,7 +28,17 @@ Done == \A j \in Jobs : state[j] \in {"queued","finished"}
 Quit ==
     /\ mode \in {"cancel","drain"} /\ (Done \/ Fault = "early")
     /\ mode' = "stopped" /\ UNCHANGED <<state,late,canceled>>
-Next == Stop \/ Quit \/ \E j \in Jobs : Grant(j) \/ Start(j) \/ End(j)
+\* Automatic starts after a crash or reboot retain an operator stop. Only
+\* an explicit start clears a completed stop.
+Boot ==
+    /\ mode # "run"
+    /\ mode' = IF Fault = "restart" THEN "run" ELSE mode
+    /\ late' = (mode' = "run")
+    /\ UNCHANGED <<state,canceled>>
+Resume ==
+    /\ mode = "stopped" /\ mode' = "run"
+    /\ UNCHANGED <<state,late,canceled>>
+Next == Boot \/ Resume \/ Stop \/ Quit \/ \E j \in Jobs : Grant(j) \/ Start(j) \/ End(j)
 Spec == Init /\ [][Next]_vars
 Safe == ~late /\ ~canceled /\ (mode = "stopped" => Done)
 =============================================================================
