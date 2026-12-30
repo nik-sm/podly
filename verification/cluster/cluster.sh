@@ -90,7 +90,7 @@ for fault in inPlace unsynced startup; do
     run_tlc Retire Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Membership Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
-for fault in keep ignore bare wait rejoin name retarget; do
+for fault in keep ignore bare wait rejoin name retarget late; do
     run_tlc Membership Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Rejoin Spec 'PROPERTY OnlyOffline' 0 'CONSTANT Fault = "none"'
