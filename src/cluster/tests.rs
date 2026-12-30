@@ -589,13 +589,15 @@ fn assigned_devices_survive_a_restart_and_cannot_be_changed() -> Result<()> {
     let (mut server, key) = Server::open(&path)?;
     server.submit(&key.id, "one", "job")?;
     let mut copy = memory();
-    copy.copy(&server.store().jobs()?)?;
+    let original = server.store().jobs()?;
+    copy.copy(&original)?;
     assert!(server.assign("one", "oak", vec![2, 5])?);
     drop(server);
     let (mut server, _) = Server::open(&path)?;
     let mut job = server.store().get("one")?.unwrap();
     assert_eq!(job.devices, [2, 5]);
     copy.copy(std::slice::from_ref(&job))?;
+    copy.copy(&original)?;
     assert_eq!(copy.get("one")?, Some(job.clone()));
     job.devices.pop();
     assert!(server.store.put(&job).is_err());
@@ -654,5 +656,19 @@ fn replacement_chain_keeps_place_and_never_redirects_a_started_job() -> anyhow::
     s.remove("oak")?;
     s.replace(me, "explicit", "d", &spec(""))?;
     assert_eq!(s.latest("d")?.id, "explicit");
+    Ok(())
+}
+
+#[test]
+fn an_unassigned_job_from_another_server_requires_explicit_replacement() -> Result<()> {
+    let mut s = server(memory(), 1);
+    let mut old = granted(0, 0);
+    old.worker = None;
+    old.spec = serde_json::to_string(&container::Spec::default())?;
+    s.store.put(&old)?;
+    assert!(!s.waits(&old));
+    s.replace(SERVERS[1], "new", ID, &container::Spec::default())?;
+    assert!(s.waits(&s.latest(ID)?));
+    assert_eq!(s.store.get(ID)?.unwrap(), old);
     Ok(())
 }

@@ -96,10 +96,10 @@ impl Job {
             self.spec.clone_from(&news.spec);
         }
         self.canceled |= news.canceled;
-        if self.worker.is_none() && news.worker.is_some() {
+        if self.worker.is_none() {
+            self.worker.clone_from(&news.worker);
             self.devices.clone_from(&news.devices);
         }
-        self.worker = self.worker.take().or_else(|| news.worker.clone());
         self.end = self.end.take().or_else(|| news.end.clone());
         Ok(())
     }

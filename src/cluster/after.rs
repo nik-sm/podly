@@ -270,3 +270,31 @@ impl Server {
         )
     }
 }
+
+#[test]
+fn selection_includes_the_exact_root_and_only_descendants() -> Result<()> {
+    let mut tree = Tree::default();
+    for name in ["one", "one/sub", "one-other", "one2", "two"] {
+        tree.0.insert(name.into(), Entry::Folder);
+    }
+    tree.0.insert("one/link".into(), Entry::Link("sub".into()));
+    let mut inputs = Tree::default();
+    let dep: After = "build/one:bundle".parse()?;
+    dep.select(&tree, &mut inputs)?;
+    assert_eq!(
+        inputs.0.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["input", "input/bundle", "input/bundle/link", "input/bundle/sub"]
+    );
+    assert!(check_names(std::slice::from_ref(&dep), &inputs).is_err());
+    assert!(dep.select(&tree, &mut inputs).is_err());
+    assert!("build/absent".parse::<After>()?.select(&tree, &mut Tree::default()).is_err());
+    assert!("build/one/link".parse::<After>()?.select(&tree, &mut Tree::default()).is_err());
+    let mut empty = Tree::default();
+    "build".parse::<After>()?.select(&tree, &mut empty)?;
+    assert!(empty.0.is_empty());
+    assert_eq!("build/sub/app".parse::<After>()?.target(), Some("app"));
+    for path in ["a:b", "a/../file", "./hi", "/root", "a\0b", "a//b", ""] {
+        assert!(!relative(path), "{path:?}");
+    }
+    Ok(())
+}
