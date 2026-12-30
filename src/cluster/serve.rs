@@ -247,13 +247,13 @@ pub struct History {
     pub recovered: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Worker {
     pub stats: super::metrics::Stats,
     pub name: String,
     pub online: bool,
-    pub last_seen_secs: u64,
+    pub last_seen_secs: Option<u64>,
     pub capacity: Option<super::placement::Capacity>,
     pub free: Option<super::placement::Free>,
     pub reserved: bool,
@@ -622,7 +622,19 @@ impl Service {
                 let jobs = self.server.lock().overview(project)?;
                 self.page(jobs.into_iter().skip(skip).collect(), skip)?
             }
-            Request::Workers => Reply::Workers(self.worker_list()),
+            Request::Workers => {
+                let server = self.server.lock();
+                let mut workers = self.worker_list();
+                for name in server.machines()? {
+                    if !workers.iter().any(|w| w.name == name) {
+                        let mut worker = Worker { name, ..Default::default() };
+                        worker.stats.state = "registered".into();
+                        workers.push(worker);
+                    }
+                }
+                workers.sort_by(|a, b| a.name.cmp(&b.name));
+                Reply::Workers(workers)
+            }
             Request::List { seen } => {
                 let (jobs, seen) = self.server.lock().store().project_changes(seen, project)?;
                 self.list(jobs, seen)?
@@ -1106,13 +1118,12 @@ impl Service {
 
     fn worker_list(&self) -> Vec<Worker> {
         let waiting = self.waiting.lock();
-        let mut workers: Vec<_> = self
-            .workers
+        self.workers
             .lock()
             .iter()
             .map(|(name, Seen { last, open, moving, capacity, free, stats, .. })| Worker {
                 stats: stats.clone(),
-                last_seen_secs: last.elapsed().as_secs(),
+                last_seen_secs: Some(last.elapsed().as_secs()),
                 capacity: capacity.clone(),
                 free: free.clone(),
                 reserved: waiting.values().any(|w| w.reserved.as_ref() == Some(name)),
@@ -1122,9 +1133,7 @@ impl Service {
                 open: open.clone(),
                 moving: moving.clone(),
             })
-            .collect();
-        workers.sort_by(|a, b| a.name.cmp(&b.name));
-        workers
+            .collect()
     }
 
     // An unchanged offset ends the list. A full page can contain fewer than

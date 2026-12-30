@@ -137,7 +137,10 @@ fn summary(job: &Line) -> String {
 fn worker(w: &Worker) -> String {
     let mut text = format!("{}  ", w.name);
     if !w.online {
-        return format!("{text}offline   last seen {}s ago", w.last_seen_secs);
+        return match w.last_seen_secs {
+            Some(age) => format!("{text}offline   last seen {age}s ago"),
+            None => format!("{text}registered   no report since server startup"),
+        };
     }
     text.push_str(&w.stats.state);
     if let (Some(cap), Some(free)) = (&w.capacity, &w.free) {
@@ -210,7 +213,9 @@ fn times(t: &Times) -> String {
 }
 
 fn worker_detail(w: &Worker, history: &History, now: Instant, width: usize) -> Vec<String> {
-    let mut rows = vec![worker(w), format!("Last contact {}s ago. Charts cover ten minutes.", w.last_seen_secs)];
+    let mut rows = vec![worker(w)];
+    let Some(age) = w.last_seen_secs else { return rows };
+    rows.push(format!("Last contact {age}s ago. Charts cover ten minutes."));
     rows.extend(charts(w, history, now, width));
     if let Some(cap) = &w.capacity {
         rows.push(format!("Tags   {}", cap.tags.iter().cloned().collect::<Vec<_>>().join(", ")));

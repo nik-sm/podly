@@ -748,6 +748,7 @@ fn names_cannot_transfer_an_old_workers_jobs() -> Result<()> {
     assert!(s.member("current")?.is_some());
     assert!(s.remove("local").is_err());
     assert!(s.member("admin")?.is_some());
+    assert_eq!(s.machines()?, ["oak", "pine"]);
     Ok(())
 }
 

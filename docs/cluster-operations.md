@@ -27,7 +27,7 @@ On each worker, run the next command and paste the invitation once at the prompt
 podly cluster join
 ```
 
-The worker verifies the server identity, saves a separate credential and starts in the foreground. Use `--no-start` to register a machine for inspection only. Joined machines can inspect all jobs, logs and results. Only the server and authorized project sandboxes can submit or change jobs.
+The worker verifies the server identity, saves a separate credential and starts in the foreground. Use `--no-start` to register a machine for inspection only. New worker settings with `--no-start` require `--save`. The workers list shows `registered` until the server receives a report after startup. A registered worker offers no capacity before the first report. Joined machines can inspect all jobs, logs and results. Only the server and authorized project sandboxes can submit or change jobs.
 
 If registration succeeds and startup fails, correct the reported problem and run `podly worker start` with the desired settings. The worker already has a credential.
 

@@ -43,15 +43,18 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
             ))
         })(),
     );
-    let default = (|| {
-        let c = client.as_mut().map_err(|e| anyhow::anyhow!("{e:#}"))?;
-        let Reply::ImageId(id) = c.ask(&Request::DefaultImage)?.0 else { bail!("unexpected answer") };
-        Ok(id)
-    })();
-    let pinned = default.as_ref().ok().cloned();
-    report("default image", default);
-    let unit = if worker { services::WORKER } else { services::SERVER };
-    report("service", services::status(state, unit));
+    let mut pinned = None;
+    if let Ok(c) = client.as_mut() {
+        let default = c.ask(&Request::DefaultImage).and_then(|(reply, _)| match reply {
+            Reply::ImageId(id) => Ok(id),
+            _ => bail!("unexpected answer"),
+        });
+        pinned = default.as_ref().ok().cloned();
+        report("default image", default);
+    }
+    let (label, unit) =
+        if worker { ("worker service", services::WORKER) } else { ("server service", services::SERVER) };
+    report(label, services::status(state, unit));
     report(
         "shared volume",
         (|| {

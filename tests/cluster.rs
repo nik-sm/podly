@@ -721,7 +721,12 @@ esac
     let doctor = failed(&["worker", "doctor", "--json"]);
     assert!(doctor.contains("--runtime=runc") && doctor.contains("saved settings") && !doctor.contains("takes none"));
     assert!(failed(&["worker", "start"]).contains("--runtime=runc"));
-    assert_eq!(lab.run("s1", &["cluster", "workers", "--json"]), "[]");
+    let workers = lab.run("s1", &["cluster", "workers", "--json"]);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&workers).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "oak");
+    assert_eq!(rows[0]["online"], false);
+    assert!(rows[0]["last_seen_secs"].is_null() && rows[0]["capacity"].is_null());
 }
 
 #[test]
@@ -750,7 +755,7 @@ fn a_listed_but_unusable_gpu_blocks_start_and_fails_doctor() {
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(!out.status.success() && text.contains("GPU 113") && text.contains("--gpus none"), "{text}");
     }
-    assert_eq!(lab.run("s1", &["cluster", "workers", "--json"]), "[]");
+    assert!(lab.run("s1", &["cluster", "workers"]).contains("registered"));
 }
 
 /// Whether a process ends by itself within a few seconds.

@@ -332,7 +332,9 @@ pub(super) fn print_workers(workers: Vec<Worker>, json: bool) -> Result<()> {
     let rows: Vec<_> = workers
         .into_iter()
         .map(|worker| {
-            let status = if !worker.online {
+            let status = if worker.last_seen_secs.is_none() {
+                "registered"
+            } else if !worker.online {
                 "offline"
             } else if worker.capacity.is_none() {
                 if worker.stats.state == "ready" { "recovering" } else { &worker.stats.state }
@@ -377,6 +379,8 @@ pub(super) struct Preview<'a> {
     resources: &'a crate::cluster::placement::Request,
     files: usize,
     bytes: u64,
+    #[serde(skip)]
+    online: bool,
     matching_workers: Vec<String>,
     available_workers: Vec<String>,
     mismatches: Vec<String>,
@@ -394,6 +398,7 @@ impl<'a> Preview<'a> {
             resources,
             files: tree.files().count(),
             bytes: tree.bytes(),
+            online: workers.iter().any(|w| w.online),
             matching_workers: vec![],
             available_workers: vec![],
             mismatches: vec![],
@@ -435,7 +440,7 @@ impl<'a> Preview<'a> {
         if !self.matching_workers.is_empty() {
             return None;
         }
-        Some(if self.mismatches.is_empty() {
+        Some(if !self.online {
             "No worker online".into()
         } else {
             format!("No online worker matches ({})", self.mismatches.join(", "))

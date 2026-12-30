@@ -403,6 +403,11 @@ impl Server {
         Ok(())
     }
 
+    pub(super) fn machines(&self) -> Result<Vec<String>> {
+        let mut query = self.store.0.prepare_cached("SELECT name FROM members WHERE role=? ORDER BY name")?;
+        Ok(query.query_map([to_text(Role::Machine)?], |row| row.get(0))?.collect::<Result<_, _>>()?)
+    }
+
     /// The names behind the IDs in job records.
     pub fn names(&self) -> Result<Vec<(String, String)>> {
         let mut query =
