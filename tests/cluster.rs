@@ -1316,6 +1316,30 @@ fn required_outputs_remain_accessible_and_executable_without_following_links() {
 
 #[test]
 #[ignore = "requires rootless Podman and the podly base image"]
+fn collect_reports_an_invalid_output_directory() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    for (name, script) in [
+        ("file", "rmdir output; echo bad >output"),
+        ("link", "rmdir output; echo secret >input/key; ln -s input output"),
+    ] {
+        let id = lab.id(name);
+        lab.run("s1", &["cluster", "submit", "--force", "--id", &id, "--cmd", script]);
+        let out = lab.collect("s1", name, name);
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("output/"), "{out:?}");
+        let row: serde_json::Value =
+            serde_json::from_str(&lab.run("s1", &["cluster", "status", &id, "--json"])).unwrap();
+        assert_eq!(row["state"], "succeeded", "{row}");
+        assert!(row["results"]["problem"].as_str().unwrap().contains("directory"), "{row}");
+        assert!(!lab.path(name).join("key").exists());
+    }
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
 fn files_travel_with_a_job_and_back() {
     let mut lab = Lab::new();
     lab.serve("s1", "");

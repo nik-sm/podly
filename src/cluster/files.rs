@@ -681,12 +681,15 @@ pub(super) fn sync_results(job: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) const INVALID_OUTPUT: &str = "output/ is not a directory";
+
 /// Find everything that a job left in this folder. The second list says what
 /// cannot be sent. Nothing may be running there any more.
 pub fn results(folder: &Path) -> Result<(Capture, Vec<String>)> {
     let (mut capture, mut problems, mut files) = (Capture::default(), Vec::new(), Vec::new());
-    if !output_type(folder)?.is_some_and(|kind| kind.is_dir()) {
-        return Ok((capture, problems));
+    let Some(kind) = output_type(folder)? else { return Ok((capture, problems)) };
+    if !kind.is_dir() {
+        return Ok((capture, vec![INVALID_OUTPUT.into()]));
     }
     open_folders(folder, false)?;
     for entry in walkdir::WalkDir::new(folder).min_depth(1).sort_by_file_name() {
@@ -1035,7 +1038,8 @@ mod tests {
         fs::write(dir.path().join("private/key"), "secret").unwrap();
         symlink("private", dir.path().join("output")).unwrap();
         let (capture, problems) = results(&dir.path().join("output")).unwrap();
-        assert!(capture.tree.0.is_empty() && problems.is_empty());
+        assert!(capture.tree.0.is_empty());
+        assert_eq!(problems, [INVALID_OUTPUT]);
         remove_all(&dir.path().join("output")).unwrap();
         assert!(dir.path().join("private/key").exists());
     }

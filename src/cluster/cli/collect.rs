@@ -107,7 +107,7 @@ impl Client {
                 folder.display()
             ));
         }
-        Ok(i32::from(failed))
+        Ok(i32::from(failed || results.problem.starts_with(crate::cluster::transfer::INCOMPLETE)))
     }
 
     /// Get files from the server into a new folder, which appears when it is complete.

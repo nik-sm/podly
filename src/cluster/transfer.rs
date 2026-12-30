@@ -271,6 +271,10 @@ fn retire(containers: &Containers, job: &str) -> Result<()> {
     remove_all(&retired)
 }
 
+// Ordinary skipped entries warn the client. An incomplete delivery also
+// makes collection fail, even when the recorded job exit was successful.
+pub(super) const INCOMPLETE: &str = "incomplete ";
+
 fn pack(folder: &Path) -> Result<Option<Parcel>> {
     if !folder.try_exists()? {
         return Ok(None);
@@ -279,6 +283,7 @@ fn pack(folder: &Path) -> Result<Option<Parcel>> {
     let list = capture.save(&folder.join("list"))?;
     let problem = match problems.as_slice() {
         [] => String::new(),
+        [one] if one == super::files::INVALID_OUTPUT => format!("{INCOMPLETE}results. {one}"),
         [one] => format!("not sent: {one}"),
         [one, more @ ..] => format!("not sent: {one}, and {} more", more.len()),
     };
