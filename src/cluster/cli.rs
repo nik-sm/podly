@@ -306,54 +306,6 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     },
 }
 
-#[derive(Debug, clap::Args, Default)]
-pub struct ResourceOptions {
-    /// Number of CPUs to reserve (default 1)
-    #[arg(long, value_parser=clap::value_parser!(u32).range(1..))]
-    pub cpus: Option<u32>,
-    /// Memory to reserve in GB (default 4)
-    #[arg(long, value_parser=clap::value_parser!(u32).range(1..))]
-    pub ram_gb: Option<u32>,
-    /// Reserve local scratch space in GB on workers with a scratch budget (default 1, no quota)
-    #[arg(long)]
-    pub scratch_gb: Option<u32>,
-    /// Number of whole GPUs to reserve (default 0). A worker uses --gpus to select indices.
-    #[arg(long)]
-    pub gpus: Option<u32>,
-    /// Require a GPU model, for example L4
-    #[arg(long)]
-    pub gpu_model: Option<String>,
-    /// Minimum memory in GB on each GPU
-    #[arg(long)]
-    pub gpu_memory_gb: Option<u32>,
-    /// Run on this worker only
-    #[arg(long)]
-    pub worker: Option<String>,
-    /// Require this tag on the worker (repeatable)
-    #[arg(long = "tag")]
-    pub tags: Vec<String>,
-    /// Keep other jobs off the worker for the duration of this job
-    #[arg(long)]
-    pub exclusive: bool,
-}
-
-impl From<ResourceOptions> for super::placement::Request {
-    fn from(options: ResourceOptions) -> Self {
-        let defaults = Self::default();
-        Self {
-            cpus: options.cpus.unwrap_or(defaults.cpus),
-            ram_gb: options.ram_gb.unwrap_or(defaults.ram_gb),
-            scratch_gb: options.scratch_gb.unwrap_or(defaults.scratch_gb),
-            gpus: options.gpus.unwrap_or(defaults.gpus),
-            gpu_model: options.gpu_model,
-            gpu_memory_gb: options.gpu_memory_gb,
-            worker: options.worker,
-            tags: options.tags,
-            exclusive: options.exclusive,
-        }
-    }
-}
-
 #[derive(Debug, clap::Args)]
 #[command(group(clap::ArgGroup::new("source").required(true).args(["script","cmd","entrypoint","image_entrypoint"])))]
 pub struct Submission {
@@ -373,7 +325,7 @@ pub struct Submission {
     /// Set a job environment variable (repeatable)
     #[arg(long, short = 'e', value_name = "NAME=VALUE")]
     env: Vec<String>,
-    /// Require a file relative to output/. Use --require-output app for output/app (repeatable)
+    /// Require a regular file relative to output/. Use --require-output app for output/app (repeatable)
     #[arg(long = "require-output", value_name = "PATH")]
     required: Vec<String>,
     /// Queue even when no online worker matches. Podly still warns.
@@ -398,7 +350,7 @@ pub struct Submission {
     #[arg(long, value_name = "ID[/PATH[:NAME]]")]
     after: Vec<super::after::After>,
     #[command(flatten)]
-    resources: ResourceOptions,
+    resources: super::placement::Request,
     /// Run an absolute container path without a shell. Put arguments after --
     #[arg(long, value_name = "PATH")]
     entrypoint: Option<String>,

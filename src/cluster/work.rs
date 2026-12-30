@@ -300,7 +300,7 @@ impl Worker {
                         for name in &spec.required {
                             if !super::after::relative(name) || !regular_output(&root, name) {
                                 gone.end = super::End::failed(format!(
-                                    "missing required output output/{name}. Give --require-output a path relative to output/"
+                                    "missing required output file output/{name}. Give --require-output a regular file path relative to output/"
                                 ));
                                 break;
                             }

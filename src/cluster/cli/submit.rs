@@ -26,7 +26,7 @@ impl Client {
             project: project_id(&crate::config::WorkspaceLocation::locate(&std::env::current_dir()?).ws),
             replaces: old,
             name: options.name,
-            resources: options.resources.into(),
+            resources: options.resources,
             timeout: options.time_limit,
             after: options.after,
             required: options.required,
