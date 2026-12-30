@@ -6,6 +6,8 @@
 
 **Upgrading from v0.3.0.** The new server cannot import jobs from the shared mailbox. Let queued and running jobs finish and copy the outputs you need. Use the old binary to stop each worker with `podly worker stop` and each sandbox with `podly stop`. Upgrade the server, workers and clients together to the same build. Podly cannot re-enter sandboxes that an older version started.
 
+**Upgrading from a development build.** Podly refuses earlier development versions of the server and worker databases. Finish jobs and collect results with the old build. Stop the old cluster and use a fresh `PODLY_STATE_DIR` on each machine. Never copy the old cluster state.
+
 - **Cluster setup.** A central server stores the queue in a local SQLite database. Workers connect over TLS on port 7312. `podly cluster init` and `podly cluster join` run in the foreground by default. Add `--install-services` to start at boot. See the [operator guide](docs/cluster-operations.md).
 - **Jobs.** Each job runs offline in a private container. The default request is 1 CPU, 4 GB RAM, 1 GB scratch space and no GPU. Set `--cpus` and `--ram-gb` for larger builds. Workers enforce `--time-limit` locally. Jobs have no default time limit.
 - **Builds.** Agents in `podly run --cluster` can build project images, submit commands and scripts, reuse named workspaces and pass results to other jobs with `--after`. The server pins the image ID at submission. Host and sandbox builds can share a workspace for the same checkout. See the [job guide](docs/jobs.md).

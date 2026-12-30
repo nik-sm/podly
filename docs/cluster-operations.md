@@ -2,6 +2,8 @@
 
 A trusted operator controls the server and workers. Use the same Podly build and rootless Podman on each Linux machine. Each machine needs a local `PODLY_STATE_DIR`. The default is `~/.local/state/podly`. Podly refuses network filesystems for the databases and worker locks.
 
+If you ran an earlier development build, v0.4.0 refuses the old SQLite databases on both the server and the workers. Use the old build to finish jobs, collect results and stop the cluster. Choose a fresh local `PODLY_STATE_DIR` on each machine, initialize a new server and join each worker again. Never copy the old state into the new directories.
+
 ## Start in the foreground
 
 On the server, build the default image once and start the server.

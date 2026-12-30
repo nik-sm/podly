@@ -1,5 +1,4 @@
-//! Records of jobs in a SQLite file. Every write is one statement. It happens
-//! completely or not at all, and is on disk before the call returns.
+//! Records of jobs in a SQLite file. A commit is on disk before the call returns.
 use std::{ffi::CString, io, mem::MaybeUninit, os::unix::ffi::OsStrExt, path::Path};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -7,23 +6,31 @@ use rusqlite::{Connection, OptionalExtension, Params, params};
 
 use super::Job;
 
-/// Change this with the tables, and convert older files.
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 
 /// The triggers hold even if the rest of podly has a mistake.
 const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS jobs (
+CREATE TABLE jobs (
     id TEXT PRIMARY KEY, server TEXT NOT NULL, spec TEXT NOT NULL,
     canceled INTEGER NOT NULL, worker TEXT, "end" TEXT,
-    changed INTEGER NOT NULL UNIQUE
+    changed INTEGER NOT NULL UNIQUE, devices TEXT NOT NULL,
+    project TEXT NOT NULL, producers TEXT NOT NULL
 ) STRICT;
-CREATE INDEX IF NOT EXISTS open_jobs ON jobs (id) WHERE "end" IS NULL;
-CREATE TRIGGER IF NOT EXISTS keep_jobs BEFORE DELETE ON jobs
+-- Equal keys keep open jobs in rowid order.
+CREATE INDEX open_jobs ON jobs ("end") WHERE "end" IS NULL;
+CREATE TRIGGER keep_jobs BEFORE DELETE ON jobs
 BEGIN SELECT raise(ABORT, 'a job is never deleted'); END;
-CREATE TRIGGER IF NOT EXISTS keep_facts BEFORE UPDATE ON jobs
+CREATE TRIGGER keep_facts BEFORE UPDATE ON jobs
 WHEN (old.worker IS NOT NULL AND new.worker IS NOT old.worker)
     OR (old."end" IS NOT NULL AND new."end" IS NOT old."end")
 BEGIN SELECT raise(ABORT, 'a grant or an end never changes'); END;
+CREATE TRIGGER keep_devices BEFORE UPDATE ON jobs
+WHEN old.worker IS NOT NULL AND old.devices IS NOT new.devices
+BEGIN SELECT raise(ABORT, 'a device assignment never changes'); END;
+CREATE TRIGGER keep_identity BEFORE UPDATE ON jobs
+WHEN (old.project <> '' AND old.project <> new.project)
+    OR (old.producers <> '[]' AND old.producers <> new.producers)
+BEGIN SELECT raise(ABORT, 'a project or assigned producer never changes'); END;
 "#;
 
 /// From linux/magic.h and the sources of the file systems. FUSE can be anything,
@@ -97,48 +104,24 @@ fn job((id, server, spec, canceled, worker, end, _, devices, project, producers)
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         local(path.parent().context("a database needs a folder")?)?;
-        let store = Connection::open(path)
-            .and_then(Self::set_up)
-            .with_context(|| format!("cannot open {}. Is podly already running there?", path.display()))?;
-        let version: i64 = store.0.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        ensure!(version == VERSION, "{} was made by another version of podly", path.display());
-        Ok(store)
+        Self::set_up(Connection::open(path)?).with_context(|| format!("cannot open {}", path.display()))
     }
 
-    pub(super) fn set_up(db: Connection) -> rusqlite::Result<Self> {
+    pub(super) fn set_up(mut db: Connection) -> Result<Self> {
         // One process at a time. The lock ends with the process, however it ends.
         db.pragma_update(None, "locking_mode", "exclusive")?;
+        let version: i64 =
+            db.pragma_query_value(None, "user_version", |row| row.get(0)).context("Is podly already running there?")?;
+        let fresh = version == 0 && !db.table_exists(None, "jobs")?;
+        ensure!(fresh || version == VERSION, "the database was made by another version of podly");
         db.pragma_update(None, "journal_mode", "wal")?;
         db.pragma_update(None, "synchronous", "full")?;
-        db.pragma_update(None, "fullfsync", true)?; // Only macOS needs this.
-        if !db.table_exists(None, "jobs")? {
-            db.execute_batch(SCHEMA)?;
-            db.pragma_update(None, "user_version", 1)?;
-        }
-        if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 1 {
-            db.execute_batch(
-                "BEGIN IMMEDIATE;
-                ALTER TABLE jobs ADD COLUMN devices TEXT NOT NULL DEFAULT '[]';
-                CREATE TRIGGER keep_devices BEFORE UPDATE ON jobs
-                WHEN old.worker IS NOT NULL AND old.devices IS NOT new.devices
-                BEGIN SELECT raise(ABORT, 'a device assignment never changes'); END;
-                PRAGMA user_version=2;
-                COMMIT;",
-            )?;
-        }
-        if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 2 {
-            db.execute_batch(
-                "BEGIN IMMEDIATE;
-                ALTER TABLE jobs ADD COLUMN project TEXT NOT NULL DEFAULT '';
-                ALTER TABLE jobs ADD COLUMN producers TEXT NOT NULL DEFAULT '[]';
-                UPDATE jobs SET project=coalesce(json_extract(spec,'$.project'),'') WHERE json_valid(spec);
-                CREATE TRIGGER keep_identity BEFORE UPDATE ON jobs
-                WHEN (old.project <> '' AND old.project <> new.project)
-                  OR (old.producers <> '[]' AND old.producers <> new.producers)
-                BEGIN SELECT raise(ABORT, 'a project or assigned producer never changes'); END;
-                PRAGMA user_version=3;
-                COMMIT;",
-            )?;
+        if fresh {
+            let tx = db.transaction()?;
+            tx.execute_batch(SCHEMA)?;
+            super::step("jobs-created");
+            tx.pragma_update(None, "user_version", VERSION)?;
+            tx.commit()?;
         }
         Ok(Self(db))
     }
@@ -283,30 +266,18 @@ fn pages_count_escaped_bytes_and_always_return_the_first_record() {
 }
 
 #[test]
-fn upgrading_keeps_old_grants_and_extracts_only_available_projects() -> Result<()> {
-    let db = Connection::open_in_memory()?;
-    db.execute_batch(SCHEMA)?;
-    db.execute_batch(
-        r#"
-        ALTER TABLE jobs ADD COLUMN devices TEXT NOT NULL DEFAULT '[]';
-        PRAGMA user_version=2;
-        INSERT INTO jobs VALUES ('a','head','{"project":"game","script":"true"}',0,'oak',NULL,1,'[2]');
-        INSERT INTO jobs VALUES ('b','head','',0,'elm',NULL,2,'[]');
-    "#,
-    )?;
-    let mut store = Store::set_up(db)?;
-    assert_eq!(store.0.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?, VERSION);
-    let (jobs, seen) = store.project_changes(0, Some("game"))?;
-    assert_eq!(seen, 1);
-    assert_eq!(jobs.len(), 1);
-    assert_eq!(jobs[0].project, "game");
-    assert_eq!(jobs[0].worker.as_deref(), Some("oak"));
-    assert_eq!(jobs[0].devices, [2]);
-    assert!(jobs[0].producers.is_empty());
-    assert!(store.get("b")?.unwrap().project.is_empty());
-    assert!(store.put(&Job { project: "other".into(), ..jobs[0].clone() }).is_err());
-    let pinned = Job { producers: vec!["x".into()], ..jobs[0].clone() };
-    store.put(&pinned)?;
-    assert!(store.put(&jobs[0]).is_err());
+fn unsupported_databases_remain_untouched() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for version in [0, 1, 2, 3, VERSION + 1] {
+        let path = dir.path().join(format!("{version}.db"));
+        let db = Connection::open(&path)?;
+        db.execute_batch("CREATE TABLE jobs (id TEXT)")?;
+        db.pragma_update(None, "user_version", version)?;
+        drop(db);
+        let before = std::fs::read(&path)?;
+        let error = Store::open(&path).err().unwrap();
+        assert!(format!("{error:#}").contains("another version"), "{error:#}");
+        assert_eq!(std::fs::read(&path)?, before);
+    }
     Ok(())
 }

@@ -92,13 +92,6 @@ impl Server {
     pub fn open(path: &Path) -> Result<(Self, Key)> {
         let store = Store::open(path)?;
         store.0.execute_batch(SCHEMA)?;
-        // The old database has no finish times. Give existing results the
-        // full retention interval starting at the upgrade.
-        store.0.execute(
-            r#"INSERT OR IGNORE INTO finished(job,at)
-            SELECT id,unixepoch() FROM jobs WHERE "end" IS NOT NULL AND id NOT IN (SELECT job FROM finished)"#,
-            [],
-        )?;
         let saved = || store.0.query_row("SELECT key FROM server", [], |row| row.get::<_, Vec<u8>>(0)).optional();
         if saved()?.is_none() {
             store.0.execute("INSERT INTO server (key) VALUES (?)", [Key::generate()?])?;

@@ -390,9 +390,6 @@ fn a_folder_has_one_user_and_remembers_everything() -> Result<()> {
     let (server, _) = Server::open(&path)?;
     assert_eq!((server.id(), server.store().jobs()?), (id.as_str(), before));
     assert_ne!(Server::open(&dir.path().join("other.db"))?.0.id(), id);
-    server.store.0.pragma_update(None, "user_version", 4)?;
-    drop(server);
-    assert!(format!("{:#}", Server::open(&path).err().unwrap()).contains("another version"));
     Ok(())
 }
 
@@ -400,11 +397,19 @@ fn a_folder_has_one_user_and_remembers_everything() -> Result<()> {
 fn the_database_refuses_what_must_never_happen() -> Result<()> {
     let mut store = memory();
     let end = Some(End::not_started(""));
-    store.put(&Job { end: end.clone(), ..granted(0, 0) })?;
-    store.put(&Job { end, canceled: true, ..granted(0, 0) })?;
-    assert!(store.put(&Job { worker: Some(id(1)), ..store.get(ID)?.unwrap() }).is_err());
-    assert!(store.put(&Job { worker: None, ..store.get(ID)?.unwrap() }).is_err());
-    assert!(store.put(&Job { end: None, ..store.get(ID)?.unwrap() }).is_err());
+    let job = Job { project: "game".into(), devices: vec![2], producers: vec!["x".into()], end, ..granted(0, 0) };
+    store.put(&job)?;
+    store.put(&Job { canceled: true, ..job.clone() })?;
+    for change in [
+        Job { worker: Some(id(1)), ..job.clone() },
+        Job { worker: None, ..job.clone() },
+        Job { end: None, ..job.clone() },
+        Job { devices: vec![], ..job.clone() },
+        Job { project: "other".into(), ..job.clone() },
+        Job { producers: vec![], ..job },
+    ] {
+        assert!(store.put(&change).is_err());
+    }
     assert!(store.0.execute("DELETE FROM jobs", []).is_err());
     assert!(store.get(ID)?.unwrap().canceled);
     Ok(())

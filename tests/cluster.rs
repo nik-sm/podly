@@ -305,6 +305,19 @@ fn succeeded(status: &Status) -> bool {
     status.state == "succeeded" && status.reason == "exit code 0"
 }
 
+#[test]
+fn a_crash_during_database_creation_allows_a_fresh_start() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.start("s1", &["cluster", "init", "--listen", "127.0.0.1:0"], "jobs-created");
+    lab.crashed("s1");
+    lab.serve("s1", "");
+    let id = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true"]);
+    lab.kill("s1");
+    lab.serve("s1", "");
+    lab.run("s1", &["cluster", "cancel", &id]);
+}
+
 /// This one needs no Podman.
 #[test]
 fn only_the_machine_of_the_server_can_change_anything() {
