@@ -92,6 +92,6 @@ The volume model assumes the mount stays stable while Podman creates the contain
 
 ### Replacement of a lost job
 
-The server can assign replacement B while worker Oak is offline. Original job A might still start or finish on Oak before Oak receives the cancellation. The server records cancellation of A in the same transaction as B. The server sends the cancellation when Oak reports the open job or asks for the undelivered assignment. After synchronization the worker refuses any new launch of A and stops a running A. A completed A keeps the recorded outcome.
+The server can assign replacement B while worker Oak is offline. Original job A might still start or finish on Oak before Oak receives the cancellation. A successor server may have only a copy of the queue from before the assignment. The server records cancellation of A in the same transaction as B, even when the server has no record of Oak yet. The server sends the cancellation when Oak reports the open job or asks for the undelivered assignment. After synchronization the worker refuses any new launch of A and stops a running A. A completed A keeps the recorded outcome.
 
 \`Rejoin.tla\` checks that a restart preserves cancellation and that A eventually stops after Oak rejoins. The progress check assumes that communication resumes and Podman can stop the container. The model allows A and B to overlap while Oak is disconnected. The model does not guarantee immediate remote cancellation.

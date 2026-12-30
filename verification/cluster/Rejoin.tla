@@ -7,18 +7,21 @@ vars == <<oak,a,b,canceled,received,startedLate>>
 Init ==
     /\ oak = "online" /\ a = "assigned" /\ b = "absent"
     /\ canceled = FALSE /\ received = FALSE /\ startedLate = FALSE
-Remove ==
-    /\ oak = "online" /\ oak' = "removed"
+\* A successor may have only a pre-assignment copy from another worker.
+\* The real assignment to Oak remains valid even if the successor cannot see it.
+LoseContact ==
+    /\ oak = "online" /\ oak' \in {"removed","unknown"}
     /\ UNCHANGED <<a,b,canceled,received,startedLate>>
 Replace ==
-    /\ oak = "removed" /\ b = "absent"
-    /\ b' = "queued" /\ canceled' = (Fault # "omit")
+    /\ oak \in {"removed","unknown"} /\ b = "absent"
+    /\ b' = "queued"
+    /\ canceled' = (Fault # "omit" /\ ~(Fault = "stale" /\ oak = "unknown"))
     /\ UNCHANGED <<oak,a,received,startedLate>>
 StartB ==
     /\ b = "queued" /\ b' = "running"
     /\ UNCHANGED <<oak,a,canceled,received,startedLate>>
 Rejoin ==
-    /\ oak = "removed" /\ b # "absent" /\ oak' = "joined"
+    /\ oak \in {"removed","unknown"} /\ b # "absent" /\ oak' = "joined"
     /\ UNCHANGED <<a,b,canceled,received,startedLate>>
 \* Oak reports a journal entry or learns of an assignment still in transit.
 \* The reply includes the durable cancellation for either case.
@@ -41,7 +44,7 @@ StopA ==
 Restart ==
     /\ canceled' = IF Fault = "forget" THEN FALSE ELSE canceled
     /\ UNCHANGED <<oak,a,b,received,startedLate>>
-Next == Remove \/ Replace \/ StartB \/ Rejoin \/ Sync \/ StartA \/ FinishA \/ StopA \/ Restart
+Next == LoseContact \/ Replace \/ StartB \/ Rejoin \/ Sync \/ StartA \/ FinishA \/ StopA \/ Restart
 Spec == Init /\ [][Next]_vars
 Fair == Spec /\ WF_vars(Sync) /\ WF_vars(StopA)
 Safe == ~startedLate /\ (b # "absent" => canceled)

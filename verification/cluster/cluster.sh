@@ -87,7 +87,7 @@ for fault in keep ignore; do
 done
 run_tlc Rejoin Fair 'INVARIANT Safe
 PROPERTY Settles' 0 'CONSTANT Fault = "none"'
-for fault in omit forget launch; do
+for fault in omit stale forget launch; do
     run_tlc Rejoin Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Rejoin Fair 'PROPERTY Settles' 13 'CONSTANT Fault = "ignore"'
