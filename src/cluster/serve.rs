@@ -817,12 +817,17 @@ impl Service {
     fn clean(self: &Arc<Self>, job: String, dry_run: bool, shared: bool, remove_logs: bool) -> Result<Reply> {
         let known = self.server.lock().store().get(&job)?.with_context(|| format!("there is no job {job}"))?;
         let end = known.end.as_ref().with_context(|| format!("job {job} is not over. Cancel it first"))?;
-        ensure!(
-            end.outcome == super::Outcome::NotStarted || self.server.lock().results(&job)?.is_some(),
-            "job {job} has ended but the worker has not finished sending logs and results. Retry cleanup after delivery"
-        );
+        let check = |server: &Server| {
+            ensure!(
+                end.outcome == super::Outcome::NotStarted
+                    || server.results(&job)?.is_some()
+                    || !server.has_owner(&known)?,
+                "job {job} has ended but the worker has not finished sending logs and results. Retry cleanup after delivery"
+            );
+            server.check_cleanup(&job)
+        };
         if shared {
-            self.server.lock().check_cleanup(&job)?;
+            check(&self.server.lock())?;
         }
         // Never hold the server lock while accessing a network file system.
         let shared =
@@ -830,7 +835,8 @@ impl Service {
         // Keep the manifests until the next sweep has them in its batch.
         let _using = self.using.read();
         let mut server = self.server.lock();
-        server.check_cleanup(&job)?;
+        // Recheck under the commit lock. The worker may have rejoined.
+        check(&server)?;
         let logs = remove_logs && !server.logs_deleted(&job)?;
         let lists = server.lists(&known)?;
         let present = !lists.is_empty() || server.results(&job)?.is_none();
@@ -1077,7 +1083,9 @@ impl Service {
         let path = self.output(job, stream)?;
         let server = self.server.lock();
         ensure!(server.had(member, job)?, "job {job} belongs to another worker");
-        if server.logs_deleted(job)? {
+        // A manifest or cleanup record closes both streams. Acknowledge
+        // retries without extending a retained prefix or recreating a file.
+        if server.results(job)?.is_some() {
             return Ok(LONGEST_OUTPUT as u64);
         }
         let mut file = File::options().create(true).append(true).open(path)?;

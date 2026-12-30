@@ -307,6 +307,18 @@ impl Client {
                 out.write_all(last_lines(&buffered, n))?;
             }
             out.flush()?;
+            if follow {
+                if let Some(result) = &line.results
+                    && result.state == "deleted"
+                    && result.problem == crate::cluster::server::INCOMPLETE_LOGS
+                {
+                    bail!("job {id}: {}", result.problem);
+                }
+                ensure!(
+                    line.state != "lost" && state != Some("lost"),
+                    "the log of job {id} may be incomplete. The remaining output is not on this server"
+                );
+            }
             ensure!(from > 0 || state != Some("lost"), "the output of job {id} is not on this server");
             if follow && line.state == "blocked" {
                 eprintln!("podly: job {id} {}", line.reason);
@@ -314,8 +326,8 @@ impl Client {
             }
             if !follow
                 || (line.state == "failed" && line.results.is_none())
-                || matches!(line.state, "not started" | "lost")
-                || matches!(state, Some("ready" | "deleted" | "lost"))
+                || line.state == "not started"
+                || matches!(state, Some("ready" | "deleted"))
             {
                 if line.reason.contains("omitted") {
                     eprintln!("{}", line.reason);

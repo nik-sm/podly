@@ -698,3 +698,34 @@ fn a_partial_recovery_reserves_the_workspace_before_the_full_job_arrives() -> Re
     assert_eq!(ids(&work(&again, &elm, sync(2)).0), ["next"]);
     Ok(())
 }
+
+#[test]
+fn cleanup_of_an_interrupted_delivery_requires_the_original_owner_to_be_absent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let s = service(dir.path());
+    let mut oak = member(&s, "oak", Role::Machine);
+    submit(&s, "lost");
+    let mut job = work(&s, &oak, sync(1)).0.remove(0);
+    job.end = Some(End::failed("failed"));
+    work(&s, &oak, Sync { news: vec![job], ..sync(1) });
+    s.save(&oak, "lost", Stream::Stdout, 0, b"prefix")?;
+    let clean = |preview| s.clean("lost".into(), preview, false, false);
+    assert!(clean(false).is_err());
+    s.server.lock().remove("oak")?;
+    assert!(matches!(clean(true)?, Reply::Cleaned { server: true, logs: false, .. }));
+    // A proven former credential can resume delivering even before the next report.
+    let pine = member(&s, "pine", Role::Machine);
+    s.server.lock().was(&pine, &oak.id)?;
+    assert!(clean(false).is_err());
+    s.server.lock().remove("pine")?;
+    assert!(matches!(clean(false)?, Reply::Cleaned { server: true, logs: false, .. }));
+    let tombstone = s.server.lock().results("lost")?.unwrap();
+    assert!(tombstone.list.is_none() && tombstone.problem.contains("incomplete"));
+    oak = member(&s, "oak", Role::Machine);
+    assert_eq!(s.save(&oak, "lost", Stream::Stdout, 6, b"late")?, LONGEST_OUTPUT as u64);
+    assert_eq!(s.read("lost", Stream::Stdout, 0)?, b"prefix");
+    let list = store(&s, &[("file", "late")]);
+    assert!(matches!(s.deliver(&oak, "lost".into(), list, String::new())?, Reply::Done));
+    assert_eq!(s.server.lock().results("lost")?, Some(tombstone));
+    Ok(())
+}

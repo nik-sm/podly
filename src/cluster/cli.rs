@@ -1214,8 +1214,8 @@ fn find_results(job: &str, results: Option<Results>, workers: &[Worker], had: Op
                 "moving"
             }
         }
-        // They stayed with an earlier server.
-        (Some(worker), None) if worker.online => "lost",
+        // Only an explicit report of an earlier delivery proves loss. A
+        // partial worker report is not proof of a missing result.
         (Some(_), _) => "away",
         // After a restart of the server, nobody knows until the worker asks again.
         (None, _) if had.is_some() => "away",

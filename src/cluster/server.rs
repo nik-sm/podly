@@ -41,6 +41,7 @@ pub struct Results {
     pub problem: String,
 }
 
+pub(super) const INCOMPLETE_LOGS: &str = "cleanup ended delivery. The logs may be incomplete";
 pub(super) const LOST_RESULTS: &str = "the worker already returned these files to the previous server";
 
 /// A worker proves ownership of former credentials when reporting to a new server.
@@ -334,12 +335,29 @@ impl Server {
             .query_row([id], |r| r.get(0))?)
     }
 
+    /// A registration can receive a delivery even if its last report is old.
+    pub(super) fn has_owner(&self, job: &Job) -> Result<bool> {
+        Ok(self.store.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM members
+             WHERE id=?1 OR id=(SELECT current_id FROM former_ids WHERE id=?1))",
+            [&job.worker],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Nobody needs the files of a job any more. Its record stays.
     pub fn clean(&mut self, job: &str, logs: bool) -> Result<()> {
-        ensure!(self.is_over(job)?, "job {job} is not over. Cancel it first");
+        let end = self
+            .store
+            .get(job)?
+            .and_then(|j| j.end)
+            .with_context(|| format!("job {job} is not over. Cancel it first"))?;
+        // Only a missing manifest gets a new diagnostic. The first delivery
+        // keeps its recorded counts and any warnings after deletion.
+        let problem = if end.outcome == super::Outcome::NotStarted { "" } else { INCOMPLETE_LOGS };
         self.store.together(|store| {
-            let sql = "INSERT INTO results VALUES (?, NULL, 0, 0, '') ON CONFLICT (job) DO UPDATE SET list = NULL";
-            store.0.execute(sql, [job])?;
+            let sql = "INSERT INTO results VALUES (?, NULL, 0, 0, ?) ON CONFLICT (job) DO UPDATE SET list = NULL";
+            store.0.execute(sql, [job, problem])?;
             if logs {
                 store.0.execute("UPDATE finished SET logs_deleted=1 WHERE job=?", [job])?;
             }
