@@ -1,0 +1,389 @@
+//! An incremental workspace is private to one project, worktree and name.
+//! The grant records the only previous job whose files may be reused.
+use std::{
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Job, Outcome, Server,
+    container::Spec,
+    digest,
+    files::{Entry, Files, Tree, remove_all},
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Workspace {
+    pub name: String,
+    pub worktree: String,
+}
+
+impl Spec {
+    pub fn workspace(&self) -> Result<Option<String>> {
+        let Some(space) = &self.incremental else { return Ok(None) };
+        ensure!(
+            !space.name.is_empty() && !space.worktree.is_empty() && self.input.is_some(),
+            "--incremental NAME requires a worktree"
+        );
+        Ok(Some(digest(&serde_json::to_vec(&(&self.project, space))?)))
+    }
+}
+
+impl Server {
+    pub fn previous_build(&self, key: &str) -> Result<Option<Job>> {
+        let id: Option<String> =
+            self.store.0.query_row("SELECT job FROM workspaces WHERE key=?", [key], |r| r.get(0)).optional()?;
+        match id {
+            Some(id) => self.store.get(&id),
+            None => Ok(None),
+        }
+    }
+
+    pub fn busy(&self, prior: Option<&Job>) -> Result<bool> {
+        let Some(active) = prior.filter(|p| p.end.is_none()) else { return Ok(false) };
+        Ok(self.names()?.iter().any(|(id, _)| Some(id) == active.worker.as_ref()))
+    }
+
+    pub fn reuse(&self, job: &str) -> Result<Option<String>> {
+        Ok(self
+            .store
+            .0
+            .query_row("SELECT previous FROM workspaces WHERE job=?", [job], |r| r.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    /// A lost worker can still finish its own job. It cannot write to the
+    /// next worker's directory, and its late report cannot change this row.
+    pub fn assign_build(&mut self, job: &Job, worker: &str, devices: Vec<u32>, key: &str) -> Result<bool> {
+        self.remembers()?;
+        if !self.store.get(&job.id)?.is_some_and(|current| self.waits(&current)) {
+            return Ok(false);
+        }
+        let prior = self.previous_build(key)?;
+        if self.busy(prior.as_ref())? {
+            return Ok(false);
+        }
+        let reuse = prior
+            .filter(|p| {
+                p.worker.as_deref() == Some(worker)
+                    && p.end.as_ref().is_some_and(|end| end.outcome == Outcome::Succeeded)
+            })
+            .map(|p| p.id);
+        let record = Job { worker: Some(worker.into()), devices, ..job.clone() };
+        self.store.together(|store| {
+            store.put(&record)?;
+            store.0.execute("INSERT OR REPLACE INTO workspaces VALUES (?,?,?)", params![key, job.id, reuse])?;
+            Ok(true)
+        })
+    }
+}
+
+#[test]
+fn projects_and_worktrees_never_share_a_key() -> Result<()> {
+    let key = |project: &str, worktree: &str, name: &str| {
+        Spec {
+            input: Some(super::files::Content { hash: String::new(), size: 0 }),
+            project: project.into(),
+            incremental: Some(Workspace { worktree: worktree.into(), name: name.into() }),
+            ..Default::default()
+        }
+        .workspace()
+    };
+    assert_ne!(key("a", "b", "c")?, key("b", "b", "c")?);
+    assert_ne!(key("a", "b", "c")?, key("a", "c", "c")?);
+    assert_ne!(key("a", "b", "c")?, key("a", "b", "d")?);
+    assert!(key("a", "", "c").is_err());
+    assert!(key("a", "b", "").is_err());
+    let invalid =
+        Spec { incremental: Some(Workspace { name: "x".into(), worktree: "y".into() }), ..Default::default() };
+    assert!(invalid.workspace().is_err());
+    assert!(Spec::default().workspace()?.is_none());
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+struct Snapshot {
+    job: String,
+    server: String,
+    image: Option<String>,
+    boot: String,
+    sources: Tree,
+}
+
+fn cache(folder: &Path, key: &str) -> Result<PathBuf> {
+    let worker = folder.parent().and_then(Path::parent).context("missing worker folder")?;
+    Ok(worker.join("workspaces").join(key))
+}
+
+/// Start from a freshly unpacked source tree. Keep generated paths only
+/// from a confirmed previous job. Never follow a link in the old tree.
+pub fn restore(folder: &Path, job: &Job, spec: &Spec, tree: &Tree, files: &Files, prior: Option<&str>) -> Result<bool> {
+    let Some(key) = spec.workspace()? else { return Ok(false) };
+    let saved = cache(folder, &key)?;
+    let current = Snapshot {
+        job: job.id.clone(),
+        server: job.server.clone(),
+        image: spec.image.clone(),
+        boot: fs::read_to_string("/proc/sys/kernel/random/boot_id")?,
+        sources: tree.clone(),
+    };
+    let root = folder.join("files");
+    let mut reused = false;
+    if let Some(expected) = prior
+        && saved.exists()
+    {
+        let previous = folder.join("previous");
+        fs::rename(&saved, &previous)?;
+        let merge = || -> Result<()> {
+            let old: Snapshot = serde_json::from_slice(&fs::read(previous.join("snapshot"))?)?;
+            ensure!(
+                old.job == expected
+                    && old.image == current.image
+                    && old.server == current.server
+                    && old.boot == current.boot,
+                "different workspace"
+            );
+            merge_sources(&previous, &old.sources, &root, tree)
+        };
+        if merge().is_ok() {
+            reused = true;
+        } else {
+            // A partial merge must never become the next build.
+            remove_all(&root)?;
+            fs::create_dir(&root)?;
+            files.unpack(tree, &root)?;
+        }
+        remove_all(&previous)?;
+    }
+    fs::write(folder.join("snapshot"), serde_json::to_vec(&current)?)?;
+    Ok(reused)
+}
+
+fn merge_sources(old: &Path, before: &Tree, new: &Path, after: &Tree) -> Result<()> {
+    let worktree = |p: &str| p == "worktree" || p.starts_with("worktree/");
+    // A different external input may invalidate an arbitrary generated file.
+    ensure!(
+        before.0.iter().filter(|(p, _)| !worktree(p)).eq(after.0.iter().filter(|(p, _)| !worktree(p))),
+        "changed inputs"
+    );
+    for (name, entry) in before.0.iter().filter(|(p, _)| worktree(p)) {
+        let from = old.join(name);
+        let meta = from.symlink_metadata()?;
+        let same = after.0.get(name) == Some(entry);
+        match entry {
+            Entry::Folder => {
+                ensure!(meta.is_dir(), "source folder replaced");
+                if same {
+                    for item in fs::read_dir(&from)? {
+                        let item = item?;
+                        let file = item.file_name();
+                        let path = format!("{name}/{}", file.to_str().context("non-UTF8 generated path")?);
+                        if !before.0.contains_key(&path) && !after.0.contains_key(&path) {
+                            fs::rename(item.path(), new.join(path))?;
+                        }
+                    }
+                }
+            }
+            Entry::File { content, run } => {
+                ensure!(
+                    meta.is_file() && (meta.mode() & 0o111 != 0) == *run && Files::matches(&from, content)?,
+                    "previous job modified a source file"
+                );
+                if same {
+                    fs::rename(from, new.join(name))?;
+                }
+            }
+            Entry::Link(to) => {
+                ensure!(meta.is_symlink() && fs::read_link(&from)? == Path::new(to), "source link replaced");
+                if same {
+                    fs::rename(from, new.join(name))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Called only after the worker knows no process can write the job files.
+pub fn save(folder: &Path, spec: &Spec) -> Result<()> {
+    let Some(key) = spec.workspace()? else { return Ok(()) };
+    let path = cache(folder, &key)?;
+    let tree = folder.join("files/worktree");
+    ensure!(folder.join("files").symlink_metadata()?.is_dir() && tree.symlink_metadata()?.is_dir(), "worktree removed");
+    // A job can hard-link a build product into output/. Another build must
+    // never change bytes that the worker is about to return to the server.
+    for item in walkdir::WalkDir::new(folder.join("files/output")).follow_root_links(false) {
+        let item = item?;
+        ensure!(item.file_type().is_dir() || item.metadata()?.nlink() == 1, "linked result");
+    }
+    remove_all(&path)?;
+    fs::create_dir_all(&path)?;
+    fs::rename(tree, path.join("worktree"))?;
+    fs::rename(folder.join("snapshot"), path.join("snapshot"))?;
+    Ok(())
+}
+
+#[test]
+fn only_the_last_success_on_the_same_worker_is_reusable() -> Result<()> {
+    use super::{End, Role};
+    let root = tempfile::tempdir()?;
+    let db = root.path().join("server");
+    let (mut server, _) = Server::open(&db)?;
+    let id = server.id().to_owned();
+    server.add("a", "oak", Role::Machine)?;
+    server.add("b", "pine", Role::Machine)?;
+    let jobs: Vec<_> = (0..7)
+        .map(|n| -> Result<Job> {
+            let job = format!("build{n}");
+            server.submit(&id, &job, "{}")?;
+            Ok(server.store().get(&job)?.unwrap())
+        })
+        .collect::<Result<_>>()?;
+    let key = "game";
+    assert!(server.previous_build(key)?.is_none());
+    assert!(server.assign_build(&jobs[0], "a", vec![2], key)?);
+    assert_eq!(server.previous_build(key)?.unwrap().devices, [2]);
+    assert!(server.reuse(&jobs[0].id)?.is_none());
+    assert!(!server.assign_build(&jobs[0], "b", vec![], "other")?);
+    drop(server);
+    let (mut server, _) = Server::open(&db)?;
+    assert!(!server.assign_build(&jobs[1], "b", vec![], key)?);
+    for (n, worker, outcome, next, reuse) in [
+        (0, "a", Outcome::Succeeded, "a", true),
+        (1, "a", Outcome::Failed, "a", false),
+        (2, "a", Outcome::Succeeded, "b", false),
+        (3, "b", Outcome::Failed, "a", false),
+    ] {
+        let mut job = server.previous_build(key)?.unwrap();
+        assert_eq!(job.id, jobs[n].id);
+        assert_eq!(job.worker.as_deref(), Some(worker));
+        job.end = Some(End { outcome, reason: String::new() });
+        server.learn(&[job], &[worker.to_owned()])?;
+        assert!(server.assign_build(&jobs[n + 1], next, vec![], key)?);
+        assert_eq!(server.reuse(&jobs[n + 1].id)?, reuse.then(|| jobs[n].id.clone()));
+    }
+    server.remove("oak")?;
+    assert!(server.assign_build(&jobs[5], "b", vec![], key)?);
+    assert!(server.reuse(&jobs[5].id)?.is_none());
+    assert!(server.cancel(&jobs[6].id)?);
+    assert!(!server.assign_build(&jobs[6], "b", vec![], "other")?);
+    Ok(())
+}
+
+#[test]
+fn refresh_sources_and_keep_private_build_products() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::files::Capture;
+    let root = tempfile::tempdir()?;
+    let old = root.path().join("old");
+    let new = root.path().join("new");
+    let mut trees = vec![];
+    for (dir, names) in [(&old, ["same", "changed", "deleted"]), (&new, ["same", "changed", "added"])] {
+        fs::create_dir_all(dir.join("worktree"))?;
+        let mut manifest = Capture::default();
+        manifest.insert("worktree".into(), Entry::Folder)?;
+        for name in names {
+            let path = format!("worktree/{name}");
+            let file = dir.join(&path);
+            fs::write(&file, if name == "changed" { dir.to_str().unwrap() } else { name })?;
+            manifest.add(vec![(path, file)])?;
+        }
+        symlink("same", dir.join("worktree/link"))?;
+        manifest.insert("worktree/link".into(), Entry::Link("same".into()))?;
+        trees.push(manifest.tree);
+    }
+    let before = &trees[0];
+    let after = &trees[1];
+    let same = old.join("worktree/same");
+    let changed = new.join("worktree/changed");
+    let inode = same.metadata()?.ino();
+    let old_link = old.join("worktree/link");
+    let link_inode = old_link.symlink_metadata()?.ino();
+    fs::write(old.join("worktree/product"), "built")?;
+    fs::write(old.join("worktree/added"), "obsolete")?;
+    let mut external = after.clone();
+    external.0.insert("input".into(), Entry::Folder);
+    assert!(merge_sources(&old, before, &new, &external).is_err());
+    fs::set_permissions(&same, fs::Permissions::from_mode(0o755))?;
+    assert!(merge_sources(&old, before, &new, after).is_err());
+    fs::set_permissions(&same, fs::Permissions::from_mode(0o644))?;
+    fs::rename(new.join("worktree/product"), old.join("worktree/product"))?;
+    fs::rename(new.join("worktree/link"), &old_link)?;
+    merge_sources(&old, before, &new, after)?;
+    assert_eq!(new.join("worktree/same").metadata()?.ino(), inode);
+    assert_eq!(new.join("worktree/link").symlink_metadata()?.ino(), link_inode);
+    assert_eq!(fs::read_to_string(changed)?, new.to_str().unwrap());
+    assert_eq!(fs::read_to_string(new.join("worktree/product"))?, "built");
+    assert_eq!(fs::read_to_string(new.join("worktree/added"))?, "added");
+    assert!(!new.join("worktree/deleted").exists());
+    Ok(())
+}
+
+#[test]
+fn a_snapshot_has_one_owner_and_cannot_alias_returned_files() -> Result<()> {
+    use super::files::Content;
+    let mut spec = Spec {
+        input: Some(Content { hash: String::new(), size: 0 }),
+        incremental: Some(Workspace { name: "game".into(), worktree: "a".into() }),
+        image: Some("image".into()),
+        ..Default::default()
+    };
+    let mut job = Job {
+        id: "id".into(),
+        server: "s".into(),
+        spec: String::new(),
+        worker: None,
+        devices: vec![],
+        canceled: false,
+        end: None,
+    };
+    let root = tempfile::tempdir()?;
+    let folder = root.path().join("jobs/id");
+    let files = Files::open(&root.path().join("store"), false)?;
+    let tree = Tree([("worktree".into(), Entry::Folder), ("output".into(), Entry::Folder)].into());
+    let dir = folder.join("files");
+    fs::create_dir_all(&dir)?;
+    files.unpack(&tree, &dir)?;
+    assert!(!restore(&folder, &job, &spec, &tree, &files, None)?);
+    for case in ["success", "image", "server", "job", "boot", "missing"] {
+        let file = dir.join("worktree/file");
+        fs::write(&file, case)?;
+        let out = dir.join("output/out");
+        fs::hard_link(&file, &out)?;
+        assert!(save(&folder, &spec).is_err());
+        fs::remove_file(&out)?;
+        fs::write(&out, "a result")?;
+        save(&folder, &spec)?;
+        if case == "boot" {
+            let path = cache(&folder, &spec.workspace()?.unwrap())?.join("snapshot");
+            let mut old: Snapshot = serde_json::from_slice(&fs::read(&path)?)?;
+            old.boot = "other".into();
+            fs::write(path, serde_json::to_vec(&old)?)?;
+        }
+        remove_all(&dir)?;
+        fs::create_dir(&dir)?;
+        files.unpack(&tree, &dir)?;
+        if case == "image" {
+            spec.image = Some("new".into());
+        }
+        if case == "server" {
+            job.server = "new".into();
+        }
+        let expected = match case {
+            "job" => Some("other"),
+            "missing" => None,
+            _ => Some("id"),
+        };
+        assert_eq!(restore(&folder, &job, &spec, &tree, &files, expected)?, case == "success", "{case}");
+        assert_eq!(file.exists(), case == "success");
+    }
+    Ok(())
+}

@@ -37,6 +37,9 @@ const ONLINE: Duration = Duration::from_secs(10);
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    Previous {
+        job: String,
+    },
     DefaultImage,
     Image {
         id: String,
@@ -151,6 +154,7 @@ pub struct Moving {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
+    Previous(Option<String>),
     Image(super::images::Image),
     ImageId(String),
     Workers(Vec<Worker>),
@@ -394,7 +398,8 @@ impl Service {
                 | Request::Read { .. } => true,
                 Request::Have(_) | Request::Put(_) | Request::Get(_) => true,
                 Request::Publish { .. } => false,
-                Request::Image { .. }
+                Request::Previous { .. }
+                | Request::Image { .. }
                 | Request::Sources { .. }
                 | Request::Sync(_)
                 | Request::Save { .. }
@@ -410,6 +415,11 @@ impl Service {
         };
         ensure!(allowed, "only the machine of the server can do this. Other machines can look at jobs and run them");
         let mut reply = match request {
+            Request::Previous { job } => {
+                let server = self.server.lock();
+                ensure!(server.had(member, &job)?, "not assigned to this worker");
+                Reply::Previous(server.reuse(&job)?)
+            }
             Request::DefaultImage => Reply::ImageId(self.default_image.clone()),
             Request::Image { id } => Reply::Image(self.export_image(&id)?),
             Request::Publish { name, image } => {
@@ -489,6 +499,7 @@ impl Service {
                 let mut settings: Spec = serde_json::from_str(&spec).context("cannot understand the job")?;
                 settings.resources.check()?;
                 settings.runtime.check()?;
+                settings.workspace()?;
                 if let Some(project) = project {
                     settings.project = project.to_owned();
                 }
@@ -707,11 +718,23 @@ impl Service {
                 waiting.remove(&job.id);
                 continue;
             }
+            let key = spec.workspace()?;
+            if let Some(key) = &key
+                && server.busy(server.previous_build(key)?.as_ref())?
+            {
+                waiting.remove(&job.id);
+                continue;
+            }
             let request = spec.resources;
             let wait = waiting.entry(job.id.clone()).or_default();
             let since = *wait.since.get_or_insert(now);
             if let Some(devices) = free.allocate(&member.name, &request) {
-                if server.assign(&job.id, &member.id, devices.clone())? {
+                let assigned = if let Some(key) = &key {
+                    server.assign_build(job, &member.id, devices.clone(), key)?
+                } else {
+                    server.assign(&job.id, &member.id, devices.clone())?
+                };
+                if assigned {
                     free.hold(&request, &devices);
                     waiting.remove(&job.id);
                     step("granted");

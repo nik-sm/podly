@@ -49,8 +49,19 @@ pub fn stage(
     let mut tries = 0;
     loop {
         ensure!(!canceled.load(Ordering::Relaxed), "canceled");
-        let error = match fetch(files, server, &job.id, &spec, canceled) {
-            Ok(tree) => match containers.prepare(job, Some((files, &tree))) {
+        let result = fetch(files, server, &job.id, &spec, canceled).and_then(|tree| {
+            let prior = if spec.incremental.is_some() {
+                let Reply::Previous(id) = call(server, &Request::Previous { job: job.id.clone() }, &[])?.0 else {
+                    bail!("unexpected answer")
+                };
+                id
+            } else {
+                None
+            };
+            Ok((tree, prior))
+        });
+        let error = match result {
+            Ok((tree, prior)) => match containers.prepare_build(job, Some((files, &tree)), prior.as_deref()) {
                 Ok(prepared) => return Ok(prepared),
                 Err(error) => error,
             },

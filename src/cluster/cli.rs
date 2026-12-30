@@ -267,6 +267,9 @@ impl ResourceOptions {
 
 #[derive(Debug, clap::Args)]
 pub struct Submission {
+    /// Reuse a private build workspace for this --worktree. Builds are fresh by default.
+    #[arg(long, value_name = "NAME")]
+    incremental: Option<String>,
     /// Project image name or immutable sha256:ID (default: the cluster image)
     #[arg(long)]
     image: Option<String>,
@@ -810,7 +813,15 @@ impl Client {
         for path in &options.input {
             sources::input(path, &mut capture)?;
         }
+        if let Some(name) = options.incremental {
+            ensure!(!name.is_empty(), "provide a workspace name");
+            let dir = options.worktree.as_ref().context("--incremental needs --worktree DIR")?;
+            spec.incremental = Some(super::workspace::Workspace { name, worktree: project_id(&dir.canonicalize()?) });
+        }
         if let Some(dir) = &options.worktree {
+            if let Some(space) = &mut spec.incremental {
+                space.worktree = project_id(&dir.canonicalize()?);
+            }
             for path in sources::worktree(dir, &options.exclude, &mut capture)? {
                 notice(format_args!("left out {path}, which is a repository of its own"));
             }

@@ -40,6 +40,8 @@ pub struct Spec {
     #[serde(default)]
     pub project: String,
     #[serde(default)]
+    pub incremental: Option<super::workspace::Workspace>,
+    #[serde(default)]
     pub image: Option<String>,
     #[serde(default)]
     pub runtime: super::runtime::Runtime,
@@ -132,13 +134,19 @@ impl Containers {
     /// Write the files of a job. Do this before the worker accepts it, so that
     /// a full disk costs nothing.
     pub fn prepare(&self, job: &Job, input: Option<(&Files, &Tree)>) -> Result<Prepared> {
+        self.prepare_build(job, input, None)
+    }
+
+    pub fn prepare_build(&self, job: &Job, input: Option<(&Files, &Tree)>, prior: Option<&str>) -> Result<Prepared> {
         let spec: Spec = serde_json::from_str(&job.spec).context("cannot understand the job")?;
         let folder = self.job(&job.id);
         // Left by a worker that ended before it accepted the job.
         remove_all(&folder)?;
         fs::create_dir_all(folder.join("files"))?;
+        let mut reused = false;
         if let Some((files, tree)) = input {
             files.unpack(tree, &folder.join("files"))?;
+            reused = super::workspace::restore(&folder, job, &spec, tree, files, prior)?;
         }
         spec.runtime.check()?;
         let mut guard = self.volume.as_ref().map(|v| v.prepare(&job.id, &job.server)).transpose()?.unwrap_or_default();
@@ -163,6 +171,9 @@ impl Containers {
             format!("--env=PODLY_CPUS={}", r.cpus),
             format!("--env=PODLY_RAM_GB={}", r.ram_gb),
         ];
+        if spec.incremental.is_some() {
+            options.push(format!("--env=PODLY_INCREMENTAL={}", if reused { "reused" } else { "fresh" }));
+        }
         if self.enforced {
             options.extend([format!("--cpus={}", r.cpus), format!("--memory={}", u64::from(r.ram_gb) * 1_000_000_000)]);
         }

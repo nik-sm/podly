@@ -286,11 +286,17 @@ impl Worker {
                     if gone.end.outcome == super::Outcome::Succeeded {
                         let spec: super::container::Spec = serde_json::from_str(&job.spec)?;
                         let root = self.containers.job(&job.id).join("files/output");
-                        for name in spec.required {
-                            if !super::after::relative(&name) || !regular_output(&root, &name) {
+                        for name in &spec.required {
+                            if !super::after::relative(name) || !regular_output(&root, name) {
                                 gone.end = super::End::failed(format!("missing required output {name:?}"));
                                 break;
                             }
+                        }
+                        if gone.end.outcome == super::Outcome::Succeeded
+                            && spec.incremental.is_some()
+                            && let Err(e) = super::workspace::save(&self.containers.job(&job.id), &spec)
+                        {
+                            eprintln!("Cannot reuse workspace for {}: {e:#}", job.id);
                         }
                     }
                     self.journal.finish(gone)?;

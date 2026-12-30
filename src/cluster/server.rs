@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS former (id TEXT PRIMARY KEY, name TEXT NOT NULL) STRI
 CREATE TABLE IF NOT EXISTS results (
     job TEXT PRIMARY KEY, list TEXT, files INTEGER NOT NULL, bytes INTEGER NOT NULL, problem TEXT NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS workspaces (key TEXT PRIMARY KEY,job TEXT UNIQUE NOT NULL,previous TEXT) STRICT;
 CREATE TABLE IF NOT EXISTS images (id TEXT PRIMARY KEY, description TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS project_images (project TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(project,id)) STRICT;
 CREATE TABLE IF NOT EXISTS image_names (project TEXT NOT NULL,name TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(project,name)) STRICT;
@@ -91,7 +92,7 @@ impl Server {
 
     /// A server that forgot something must not grant anything any more. It could
     /// start a job a second time.
-    fn remembers(&self) -> Result<()> {
+    pub(super) fn remembers(&self) -> Result<()> {
         let forgot: Option<String> = self.store.0.query_row("SELECT forgot FROM server", [], |row| row.get(0))?;
         match forgot {
             Some(id) => bail!("this server forgot what it did with job {id}. {OLD_COPY}. Set up a new server"),

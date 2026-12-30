@@ -31,6 +31,7 @@ mod tests;
 pub mod transfer;
 mod volume;
 pub mod work;
+pub mod workspace;
 
 pub use journal::{Gone, Journal, Membership, Permit};
 pub use server::{Member, Results, Role, Server};

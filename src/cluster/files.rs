@@ -345,6 +345,10 @@ impl Files {
         Ok(self.missing(tree.contents())?.is_empty().then_some(tree))
     }
 
+    pub(super) fn matches(path: &Path, want: &Content) -> Result<bool> {
+        Ok(copy(File::open(path)?, io::sink())? == *want)
+    }
+
     /// Fill an empty folder.
     pub fn unpack(&self, tree: &Tree, folder: &Path) -> Result<()> {
         make_folders(tree, folder)?;

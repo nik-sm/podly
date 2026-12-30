@@ -1417,3 +1417,71 @@ fn two_real_sandboxes_only_control_their_own_jobs() {
     assert!(other.status.success(), "{other:?}");
     assert!(lab.collect("s1", "alpha", "host-result").status.success());
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn private_workspaces_serialize_and_keep_only_successful_builds() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    let repo = lab.path("repo");
+    fs::create_dir(&repo).unwrap();
+    assert!(Command::new("git").arg("init").arg("-q").arg(&repo).status().unwrap().success());
+    fs::write(repo.join(".gitignore"), "generated\n").unwrap();
+    let src = repo.join("src");
+    let submit = |lab: &Lab, id: &str, name: &str| {
+        lab.run(
+            "s1",
+            &[
+                "cluster",
+                "submit",
+                "--force",
+                "--id",
+                &lab.id(id),
+                "--worktree",
+                repo.to_str().unwrap(),
+                "--incremental",
+                name,
+                "--cmd",
+                r#"
+cd worktree
+echo "$PODLY_INCREMENTAL $(cat generated 2>/dev/null || echo empty) $(cat src)" >../output/result
+cat src >generated
+if grep -q BAD src; then exit 3; fi
+if grep -q LINK src; then rm src; ln -s /etc/passwd src; fi
+sleep .1"#,
+            ],
+        );
+    };
+    let result = |lab: &Lab, id: &str| {
+        let out = lab.collect("s1", id, id);
+        assert_eq!(out.status.success(), id != "fail", "{out:?}");
+        fs::read_to_string(lab.path(id).join("result")).unwrap()
+    };
+    fs::write(&src, "AAA").unwrap();
+    submit(&lab, "a", "game");
+    fs::write(&src, "BBB").unwrap();
+    fs::File::open(&src).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    submit(&lab, "b", "game");
+    submit(&lab, "other", "other");
+    lab.work("oak", 3, "");
+    assert_eq!(result(&lab, "a"), "fresh empty AAA\n");
+    assert_eq!(result(&lab, "b"), "reused AAA BBB\n");
+    assert_eq!(result(&lab, "other"), "fresh empty BBB\n");
+    lab.kill("oak");
+    lab.work("oak", 2, "");
+    fs::write(&src, "BAD").unwrap();
+    submit(&lab, "fail", "game");
+    assert_eq!(result(&lab, "fail"), "reused BBB BAD\n");
+    fs::write(&src, "LINK").unwrap();
+    submit(&lab, "link", "game");
+    assert_eq!(result(&lab, "link"), "fresh empty LINK\n");
+    fs::write(&src, "ok").unwrap();
+    submit(&lab, "safe", "game");
+    assert_eq!(result(&lab, "safe"), "fresh empty ok\n");
+    let clean = lab.run(
+        "s1",
+        &["cluster", "submit", "--worktree", repo.to_str().unwrap(), "--cmd", "test ! -f worktree/generated"],
+    );
+    lab.run("s1", &["cluster", "wait", &clean]);
+}
