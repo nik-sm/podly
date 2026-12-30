@@ -380,12 +380,13 @@ impl Worker {
 
     /// Tell the server what is new, and do what it says.
     fn sync(&mut self, dir: &Path) -> Result<(bool, bool)> {
-        // Alternate acknowledged pages when both queues have records. Neither
-        // ongoing work nor a long history can hold up the other indefinitely.
+        // Alternate which queue goes first. Fill the rest of the page from
+        // the other queue so a successor can learn small histories at once.
         let replay = !self.history.is_empty() && (self.news.is_empty() || self.history_next);
-        let pending = if replay { &self.history } else { &self.news };
+        let (first, second) = if replay { (&self.history, &self.news) } else { (&self.news, &self.history) };
+        let pending = first.iter().chain(second);
         let mut news = Vec::new();
-        for (own, id) in pending.iter().take(500) {
+        for (own, id) in pending.clone().take(500) {
             let store = if *own { self.journal.store() } else { &self.copies };
             news.push(store.get(id)?.context("missing worker record")?);
         }
@@ -402,6 +403,8 @@ impl Worker {
             }
         }
         let count = news.len();
+        let first_count = count.min(first.len());
+        let live_count = if replay { count - first_count } else { first_count };
         let mut open = Vec::new();
         let mut workspaces = Vec::new();
         for job in self.journal.store().open_jobs()? {
@@ -458,8 +461,8 @@ impl Worker {
             }
         }
         self.update_mode(dir)?;
-        let sent = if replay { &mut self.history } else { &mut self.news };
-        sent.drain(..count);
+        self.news.drain(..live_count);
+        self.history.drain(..count - live_count);
         self.history_next = !replay;
         self.copies.copy(&list)?;
         self.seen = seen;

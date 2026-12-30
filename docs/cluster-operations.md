@@ -218,3 +218,5 @@ Podly restricts the cluster directory to the owner on creation and restart. Neve
 **Rejoin an existing worker only to a trusted successor.** The worker sends earlier credentials, job commands and environment values to the new server during recovery. For an unrelated cluster, use a fresh local `PODLY_STATE_DIR` on each machine.
 
 Restart a failed server with the same state and address. If the server disk is lost, start a new server with fresh state and rejoin the workers. Workers report known jobs. The new server has no record of the previous server’s removal decisions. Rejoin only workers you trust. The new server marks unclaimed waiting jobs as lost. The old server's finished results may be gone. Remove a permanently lost machine only after checking whether the original jobs can still run. The server never retries a job automatically. See [cluster design](cluster-design.md) for the recovery rules.
+
+Workers report job history in batches. A replacement server can show a running job before the producer jobs appear. If the server does not recognize an old job ID, allow time for recovery and check `podly cluster status JOB_ID` again.
