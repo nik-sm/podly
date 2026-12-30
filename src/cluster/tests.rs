@@ -960,6 +960,8 @@ fn removal_blocks_existing_grants_as_producers_but_never_rewrites_their_inputs()
         Ok(())
     };
     check(&s)?;
+    let reason = s.pending(&["current".parse()?], None)?.unwrap().blocker().unwrap();
+    assert!(reason.contains("current") && reason.contains("removed"));
     s.add("current", "pine", Role::Machine)?;
     // A successor may learn an assignment on a later page than the credential.
     let mut delayed = s.latest("old")?;
