@@ -538,6 +538,7 @@ fn an_invitation_lets_machines_join_for_a_while() -> Result<()> {
     let mut server = server(memory(), 0);
     let secret = server.invite()?;
     assert!(server.admit("guess", "1", "oak").is_err() && server.member("1")?.is_none());
+    assert!(server.admit(&secret, "1", "local").unwrap_err().to_string().contains("--name"));
     let oak = Member { id: "1".into(), name: "oak".into(), role: Role::Machine };
     assert_eq!(server.admit(&secret, "1", "oak")?, oak);
     assert_eq!(server.admit(&secret, "1", "oak")?, oak, "the first answer may have been lost");
@@ -760,7 +761,7 @@ fn names_cannot_transfer_an_old_workers_jobs() -> Result<()> {
     assert!(s.member("old-admin")?.is_none());
     assert_eq!(s.member("admin")?.unwrap().role, Role::Admin);
     assert!(s.member("current")?.is_some());
-    assert!(s.remove("local").is_err());
+    assert!(s.remove("local").unwrap_err().to_string().contains("reserved"));
     assert!(s.member("admin")?.is_some());
     assert_eq!(s.machines()?, ["oak", "pine"]);
     Ok(())

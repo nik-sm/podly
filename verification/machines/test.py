@@ -309,6 +309,14 @@ def services(podly):
             def ready():
                 return oak.machine.ask("podly cluster workers | grep -q online", user="dev")[0] == 0
             wait("first start", ready)
+            elm.machine.cut_cable()
+            wait("remove disconnected worker", lambda: oak.machine.ask("podly cluster remove elm", user="dev")[0] == 0)
+            elm.machine.mend_cable()
+            # The old supervisor cannot drain against a revoked registration.
+            elm.do("systemctl --user stop podly-worker.service")
+            elm.join(oak)
+            elm.do("podly worker start")
+            wait("service rejoins", ready)
             oak.do("podly cluster doctor")
             code, text = elm.machine.ask("podly cluster doctor --json", user="dev")
             assert code and any(item["name"] == "server" and not item["ok"] and "podly worker doctor" in item["detail"]

@@ -121,6 +121,10 @@ impl Job {
     }
 }
 
+const REJOIN: &str = "After removal the server cannot confirm a drain. Press Ctrl-C in the foreground worker terminal. \
+    Running jobs continue. For a service, let jobs finish before running systemctl --user stop podly-worker.service. \
+    Use a new invitation and the original PODLY_STATE_DIR with podly cluster join --no-start, then run podly worker start";
+
 /// The one thing that can break the rules from outside.
 const OLD_COPY: &str = "The folder of a server or worker was restored from a copy, or is used twice";
 

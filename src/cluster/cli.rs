@@ -117,7 +117,7 @@ pub enum ClusterCommand {
         save: bool,
         #[command(flatten)]
         offer: super::resources::Offer,
-        /// Name in the cluster (default: the host name)
+        /// Name in the cluster (default: the host name). The server reserves local for administration.
         #[arg(long)]
         name: Option<String>,
         /// Local path of the shared folder that the server uses
@@ -467,6 +467,7 @@ pub enum WorkerCommand {
     /// After a crash, stop contacts the server to check outstanding assignments.
     /// Stop never starts a worker. Unconfirmed stops return an error.
     /// The next explicit start handles pending work before offering capacity.
+    /// A removed worker cannot confirm a stop. Rejoin with a new invitation.
     Stop {
         /// Finish jobs already assigned to this worker
         #[arg(long)]
@@ -766,9 +767,12 @@ fn join(worker: &Path, client: &Path, name: &str, shared: Option<&Path>) -> Resu
     if interactive {
         eprintln!("Connecting to {} …", crate::output::plain(&addresses));
     }
-    let mut journal = Journal::open(&worker.join("journal.db")).context(
-        "cannot open the worker journal. If the worker is running, use podly worker stop --drain --wait first",
-    )?;
+    let mut journal = Journal::open(&worker.join("journal.db")).with_context(|| {
+        format!(
+            "cannot open the worker journal. For a running, registered worker, use podly worker stop --drain --wait first. {}",
+            super::REJOIN
+        )
+    })?;
     let mut member = journal.join(&server, &addresses)?;
     let file = worker.join(format!("volume-{}.json", member.id()));
     let volume = match shared {

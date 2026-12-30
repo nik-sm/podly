@@ -29,6 +29,8 @@ podly cluster join
 
 The worker verifies the server identity, saves a separate credential and starts in the foreground. Use `--no-start` to register a machine for inspection only. New worker settings with `--no-start` require `--save`. The workers list shows `registered` until the server receives a report after startup. A registered worker offers no capacity before the first report. Joined machines can inspect all jobs, logs and results. Only the server and authorized project sandboxes can submit or change jobs.
 
+The worker name defaults to the host name. The server reserves `local` for administration. Use `--name oak` to choose another name.
+
 If registration succeeds and startup fails, correct the reported problem and run `podly worker start` with the desired settings. The worker already has a credential.
 
 For a worker on the server itself, use a second terminal on the server.
@@ -169,6 +171,22 @@ Keep the shared filesystem mounted at a stable path while Podman creates contain
 For maintenance, stop the worker and keep the registration. For retirement, run `podly worker stop --drain --wait` on the worker. To cancel the jobs, use `podly worker stop --wait`. After the worker stops, wait for `podly cluster workers` to show the worker offline. On the server, run `podly cluster remove NAME` to revoke the registration and free the name. The server refuses removal for ten seconds after the last worker report. A restart protects existing registrations for ten seconds even if the worker list shows `registered`. Each new report starts another ten-second interval. A worker registered after startup with `--no-start` can be removed immediately before the first report.
 
 Use removal after permanent machine loss or a reinstall. A disconnected worker can still run jobs and write to the shared volume. The server marks unfinished assignments lost. Removal leaves shared files in place. Check the original machine before resubmitting work. If the original machine returns, rejoin the worker with the original state directory to report surviving jobs and results.
+
+### Rejoin a removed worker
+
+A removed worker cannot confirm a drain. Interrupt any pending `podly worker stop --wait` with Ctrl-C. Stop the old supervisor before rejoining.
+
+- In the foreground worker terminal, press Ctrl-C. Running jobs continue.
+- For an installed worker, let jobs finish before running `systemctl --user stop podly-worker.service`. Stopping the service can interrupt job helpers.
+
+On the server, run `podly cluster invite`. On the worker, use the original `PODLY_STATE_DIR` and paste the new invitation when prompted. Replace `oak` with an available name.
+
+```sh
+podly cluster join --no-start --name oak
+podly worker start
+```
+
+The worker resumes supervision and handles any pending stop before offering capacity. Check the original jobs before resubmitting.
 
 ## Failure and recovery
 

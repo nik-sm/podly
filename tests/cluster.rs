@@ -654,6 +654,53 @@ fn a_job_is_lost_if_its_worker_is_gone_for_good() {
 }
 
 #[test]
+fn local_is_reserved_for_the_server_administrator() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "");
+    let out = lab.register("s1", "oak", "local", "--no-start");
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && message.contains("reserved") && message.contains("--name"), "{message}");
+    assert!(!message.contains("remove"));
+    lab.join("s1", "oak");
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_revoked_worker_can_rejoin_without_waiting_for_a_drain() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let script = "echo once >>/witness/starts; while [ ! -e /witness/go ]; do sleep 0.1; done; echo done >output/value";
+    let job = lab.run("s1", &["cluster", "submit", "--force", "--cmd", script]);
+    lab.started("once");
+    let pid = lab.running.iter().find(|(name, _)| name == "oak").unwrap().1.id().to_string();
+    let signal = |what: &str| assert!(Command::new("kill").args([what, &pid]).status().unwrap().success());
+    signal("-STOP");
+    lab.remove_offline("s1", "oak");
+    signal("-CONT");
+    wait("the server rejects the old registration", || {
+        lab.log("oak").contains("podly cluster join --no-start").then_some(())
+    });
+    let out = lab.register("s1", "oak", "oak", "--no-start");
+    let advice = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    for text in ["cannot confirm", "Ctrl-C", "systemctl --user stop podly-worker.service", "podly cluster join"] {
+        assert!(advice.contains(text), "{advice}");
+    }
+    signal("-INT");
+    let mut worker = lab.running.pop().unwrap().1;
+    assert!(wait_or_kill(&mut worker) && worker.wait().unwrap().success());
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    fs::write(lab.path("witness/go"), "").unwrap();
+    lab.run("s1", &["cluster", "collect", &job, lab.path("copy").to_str().unwrap(), "--timeout", "15s"]);
+    assert_eq!(fs::read_to_string(lab.path("copy/value")).unwrap(), "done\n");
+    assert_eq!(lab.seen("starts", "once"), 1);
+}
+
+#[test]
 #[ignore = "requires rootless Podman and the podly base image"]
 fn replacing_a_lost_job_stops_the_original_when_its_worker_rejoins() {
     for running in [false, true] {

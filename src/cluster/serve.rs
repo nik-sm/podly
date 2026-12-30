@@ -445,6 +445,9 @@ impl Service {
 
     fn join(&self, token: &str, request: Request) -> Result<String> {
         let Request::Join { secret, name, volume } = request else {
+            if matches!(request, Request::Sync(_)) {
+                bail!("this server does not know the worker. {}", super::REJOIN)
+            }
             bail!("this server does not know you. Ask for an invitation and join it")
         };
         ensure!(token.len() == 64, "invalid token");

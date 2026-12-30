@@ -75,6 +75,8 @@ CREATE TABLE IF NOT EXISTS replacements (old TEXT PRIMARY KEY, new TEXT UNIQUE N
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS invitations (secret TEXT PRIMARY KEY, until INTEGER NOT NULL) STRICT;
 ";
+const ADMIN_NAME: &str = "local";
+
 /// Long enough to walk to the other machines.
 const INVITATION_SECS: i64 = 600;
 
@@ -380,6 +382,10 @@ impl Server {
         let invited: bool =
             self.store.0.query_row(sql, params![digest(secret.as_bytes()), now()?], |row| row.get(0))?;
         ensure!(invited, "this invitation is wrong or too old. Ask for a new one");
+        ensure!(
+            name != ADMIN_NAME,
+            "{name} is reserved for the server administrator. Use --name NAME to choose another worker name"
+        );
         self.add(id, name, Role::Machine)
     }
 
@@ -403,13 +409,14 @@ impl Server {
 
     pub(super) fn set_admin(&mut self, id: &str) -> Result<()> {
         self.store.0.execute("DELETE FROM members WHERE role=?", [to_text(Role::Admin)?])?;
-        self.add(id, "local", Role::Admin)?;
+        self.add(id, ADMIN_NAME, Role::Admin)?;
         Ok(())
     }
 
     /// A worker may rejoin with the same credential. Invalidate only its
     /// existing assignments. Their outcomes and delivered files stay intact.
     pub fn remove(&mut self, name: &str) -> Result<()> {
+        ensure!(name != ADMIN_NAME, "{name} is reserved for the server administrator");
         self.store.together(|store| {
             let id: String = store
                 .0
