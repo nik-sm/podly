@@ -69,3 +69,8 @@ run_tlc Workspace Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
 for fault in overlap reuse failed; do
     run_tlc Workspace Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
+run_tlc Affinity Spec 'INVARIANT Safe
+PROPERTY Progress' 0 'CONSTANT Fault = "none"'
+for fault in skip age; do
+    run_tlc Affinity Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
+done
