@@ -909,14 +909,14 @@ mod tests {
         open_folders(&output, false)?;
         assert_eq!(app.metadata()?.mode() & 0o777, 0o111);
         for dir in [&nested, &output, &files] {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0))?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o000))?;
         }
         sync_results(job.path())?;
         assert_eq!(app.metadata()?.mode() & 0o777, 0o511);
         assert_eq!(fs::read(&app)?, b"code");
         fs::rename(&output, files.join("input"))?;
         symlink("input", &output)?;
-        fs::set_permissions(&app, fs::Permissions::from_mode(0))?;
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o000))?;
         sync_results(job.path())?;
         assert_eq!(app.metadata()?.mode() & 0o777, 0);
         Ok(())

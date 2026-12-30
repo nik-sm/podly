@@ -25,7 +25,7 @@ use super::{
     serve::{Moving, Reply, Request, Sync},
     step,
     store::shorten,
-    transfer::{Delivery, stage},
+    transfer::{Delivery, Finished, stage},
     volume::{Probe, Volume},
 };
 
@@ -73,7 +73,7 @@ pub struct Worker {
     helpers: Vec<Child>,
     stopping: HashMap<String, Child>,
     /// Jobs that are over, but the server may not have all of their output.
-    outputs: VecDeque<String>,
+    outputs: VecDeque<Finished>,
     /// How much of each output the server has.
     sent: HashMap<(String, Stream), u64>,
     /// What keeps this worker from its work, so that it says so only once.
@@ -157,8 +157,15 @@ impl Worker {
         }
         let mut outputs = VecDeque::new();
         for job in own {
-            if leftovers.remove(&containers.job(&job.id)) && job.end.is_some() {
-                outputs.push_back(job.id);
+            if leftovers.remove(&containers.job(&job.id))
+                && let Some(end) = job.end
+            {
+                let required = if end.outcome == super::Outcome::Succeeded {
+                    Some(serde_json::from_str::<super::container::Spec>(&job.spec)?.required)
+                } else {
+                    None
+                };
+                outputs.push_back(Finished { id: job.id, required });
             }
         }
         for path in leftovers {
@@ -302,6 +309,7 @@ impl Worker {
             };
             match observed {
                 Ok(Some(mut gone)) => {
+                    let mut required = None;
                     if gone.end.outcome == super::Outcome::Succeeded {
                         let spec: super::container::Spec = serde_json::from_str(&job.spec)?;
                         if !checking && let Some(gb) = spec.shared_output_gb {
@@ -317,18 +325,20 @@ impl Worker {
                                 break;
                             }
                         }
-                        if gone.end.outcome == super::Outcome::Succeeded
-                            && spec.incremental.is_some()
-                            && let Err(e) = super::workspace::save(&self.containers.job(&job.id), &spec)
-                        {
-                            eprintln!("Cannot reuse workspace for {}: {e:#}", job.id);
+                        if gone.end.outcome == super::Outcome::Succeeded {
+                            if spec.incremental.is_some()
+                                && let Err(e) = super::workspace::save(&self.containers.job(&job.id), &spec)
+                            {
+                                eprintln!("Cannot reuse workspace for {}: {e:#}", job.id);
+                            }
+                            required = Some(spec.required);
                         }
                     }
                     self.monitor.finish(&job.id, gone.end.outcome == super::Outcome::Succeeded);
                     self.journal.finish(gone)?;
                     step("finished");
                     self.news.push_back((true, job.id.clone()));
-                    self.outputs.push_back(job.id.clone());
+                    self.outputs.push_back(Finished { id: job.id, required });
                 }
                 Ok(None) if !self.stopping.contains_key(&job.id) => {
                     let why = if self.mode == Mode::Cancel || self.canceled.contains(&job.id) {
@@ -390,7 +400,7 @@ impl Worker {
         let capacity = (self.mode == Mode::Run && available && !self.is_full()?).then(|| self.capacity.clone());
         let volume = self.containers.volume.as_ref().map(|v| v.id.clone());
         let mut moving = self.delivery.moving();
-        moving.extend(self.outputs.iter().map(|job| Moving::unknown(job)));
+        moving.extend(self.outputs.iter().map(|job| Moving::unknown(&job.id)));
         let former = self.former.clone();
         let load = self.monitor.read(
             &self.containers.folder,
@@ -562,17 +572,18 @@ impl Worker {
             self.send_both(&job.id)?;
         }
         for _ in 0..self.outputs.len().min(16) {
-            let Some(id) = self.outputs.pop_front() else { break };
-            match self.send_both(&id) {
+            let Some(job) = self.outputs.pop_front() else { break };
+            let id = &job.id;
+            match self.send_both(id) {
                 Ok(true) => {
                     self.sent.remove(&(id.clone(), Stream::Stdout));
                     self.sent.remove(&(id.clone(), Stream::Stderr));
-                    self.canceled.remove(&id);
-                    self.delivery.push(id);
+                    self.canceled.remove(id);
+                    self.delivery.push(job);
                 }
-                Ok(false) => self.outputs.push_back(id),
+                Ok(false) => self.outputs.push_back(job),
                 Err(error) => {
-                    self.outputs.push_back(id);
+                    self.outputs.push_back(job);
                     return Err(error);
                 }
             }

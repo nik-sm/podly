@@ -16,8 +16,8 @@ use parking_lot::Mutex;
 
 use super::{
     Job, Membership,
-    container::{Containers, Prepared, Spec},
-    files::{Content, Files, Tree, Upload, download, remove_all, results},
+    container::{Containers, Prepared, Spec, Stream},
+    files::{Content, Entry, Files, Tree, Upload, download, remove_all, results},
     serve::{Away, Moving, Reply, Request, call, have},
     step,
 };
@@ -144,9 +144,15 @@ pub struct Delivery {
     shared: Arc<Mutex<Shared>>,
 }
 
+pub(super) struct Finished {
+    pub id: String,
+    /// Only a successful job promises both log files and all required results.
+    pub required: Option<Vec<String>>,
+}
+
 #[derive(Default)]
 struct Shared {
-    waiting: Vec<String>,
+    waiting: Vec<Finished>,
     moving: Vec<Moving>,
     trouble: Option<String>,
 }
@@ -172,14 +178,14 @@ impl Delivery {
 
     /// Send the results of a job, and then delete its folder. Nothing of the
     /// job may be running, and its end must be in the journal.
-    pub fn push(&self, job: String) {
+    pub(super) fn push(&self, job: Finished) {
         self.shared.lock().waiting.push(job);
     }
 
     /// All results that the server does not have yet.
     pub fn moving(&self) -> Vec<Moving> {
         let shared = self.shared.lock();
-        let waiting = shared.waiting.iter().map(|job| Moving::unknown(job));
+        let waiting = shared.waiting.iter().map(|job| Moving::unknown(&job.id));
         shared.moving.iter().cloned().chain(waiting).collect()
     }
 
@@ -197,15 +203,15 @@ fn deliver(containers: &Containers, mut server: Membership, shared: &Mutex<Share
         let new = {
             let mut shared = shared.lock();
             let new = std::mem::take(&mut shared.waiting);
-            shared.moving.extend(new.iter().map(|job| Moving::unknown(job)));
+            shared.moving.extend(new.iter().map(|job| Moving::unknown(&job.id)));
             new
         };
         for job in new {
-            match pack(&containers.job(&job)) {
-                Ok(Some(parcel)) => parcels.push(Parcel { job, ..parcel }),
+            match pack(&containers.job(&job.id), job.required.as_deref()) {
+                Ok(Some(parcel)) => parcels.push(Parcel { job: job.id, ..parcel }),
                 Ok(None) => {}
                 Err(error) => {
-                    shared.lock().trouble = Some(format!("cannot read the results of job {job}: {error:#}"));
+                    shared.lock().trouble = Some(format!("cannot read the results of job {}: {error:#}", job.id));
                     later.push(job);
                 }
             }
@@ -275,18 +281,42 @@ fn retire(containers: &Containers, job: &str) -> Result<()> {
 // makes collection fail, even when the recorded job exit was successful.
 pub(super) const INCOMPLETE: &str = "incomplete ";
 
-fn pack(folder: &Path) -> Result<Option<Parcel>> {
+/// Any missing streams come first, before diagnostics containing job paths.
+pub(super) fn missing_log(problem: &str, stream: Stream) -> bool {
+    problem
+        .strip_prefix(INCOMPLETE)
+        .is_some_and(|what| what.starts_with(stream.file()) || what.starts_with("stdout and stderr"))
+}
+
+fn pack(folder: &Path, required: Option<&[String]>) -> Result<Option<Parcel>> {
     if !folder.try_exists()? {
         return Ok(None);
     }
     let (mut capture, problems) = results(&folder.join("files/output"))?;
     let list = capture.save(&folder.join("list"))?;
-    let problem = match problems.as_slice() {
-        [] => String::new(),
-        [one] if one == super::files::INVALID_OUTPUT => format!("{INCOMPLETE}results. {one}"),
-        [one] => format!("not sent: {one}"),
-        [one, more @ ..] => format!("not sent: {one}, and {} more", more.len()),
-    };
+    let mut issues = Vec::new();
+    if let Some(required) = required {
+        let mut missing = Vec::new();
+        for stream in [Stream::Stdout, Stream::Stderr] {
+            if !folder.join(stream.file()).try_exists()? {
+                missing.push(stream.file());
+            }
+        }
+        if !missing.is_empty() {
+            issues.push(format!("{INCOMPLETE}{}", missing.join(" and ")));
+        }
+        if let Some(name) = required.iter().find(|name| !matches!(capture.tree.0.get(*name), Some(Entry::File { .. })))
+        {
+            issues.push(format!("{INCOMPLETE}results. Missing required file output/{name}"));
+        }
+    }
+    match problems.as_slice() {
+        [] => {}
+        [one] if one == super::files::INVALID_OUTPUT => issues.push(format!("{INCOMPLETE}results. {one}")),
+        [one] => issues.push(format!("not sent: {one}")),
+        [one, more @ ..] => issues.push(format!("not sent: {one}, and {} more", more.len())),
+    }
+    let problem = issues.join(". ");
     let upload = Upload::new(capture);
     Ok(Some(Parcel { job: String::new(), list, problem, upload, compared: false, paused: false }))
 }
@@ -328,6 +358,29 @@ impl Parcel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packing_checks_the_files_and_streams_promised_by_success() -> Result<()> {
+        let job = tempfile::tempdir()?;
+        let folder = job.path();
+        fs::create_dir_all(folder.join("files/output"))?;
+        let problem = |required| pack(folder, required).unwrap().unwrap().problem;
+        assert!(problem(None).is_empty(), "a job may have failed before launch");
+        let both = problem(Some(&[]));
+        assert!(missing_log(&both, Stream::Stdout) && missing_log(&both, Stream::Stderr));
+        fs::write(folder.join("stdout"), "")?;
+        let stderr = problem(Some(&[]));
+        assert!(!missing_log(&stderr, Stream::Stdout) && missing_log(&stderr, Stream::Stderr));
+        fs::write(folder.join("stderr"), "")?;
+        assert!(problem(Some(&[])).is_empty(), "empty streams are complete");
+        let required = ["stdout".into()];
+        let missing = problem(Some(&required));
+        assert!(missing.starts_with(INCOMPLETE) && missing.contains("output/stdout"));
+        assert!(!missing_log(&missing, Stream::Stdout), "a result name is not a log");
+        fs::write(folder.join("files/output/stdout"), "")?;
+        assert!(problem(Some(&required)).is_empty());
+        Ok(())
+    }
 
     #[test]
     fn a_worker_waits_for_the_files_of_a_job_until_somebody_cancels_it() {

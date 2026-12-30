@@ -1340,6 +1340,44 @@ fn collect_reports_an_invalid_output_directory() {
 
 #[test]
 #[ignore = "requires rootless Podman and the podly base image"]
+fn recovery_reports_missing_results_and_logs_after_success() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "finished");
+    let id = lab.id("lost");
+    let script = "echo lost >>/witness/starts; echo message; echo error >&2; mkdir output/pkg;
+                  echo important >output/pkg/file; echo safe >output/other";
+    lab.run("s1", &["cluster", "submit", "--force", "--id", &id, "--require-output", "pkg/file", "--cmd", script]);
+    lab.crashed("oak");
+    // Simulate damage to the only copy after the worker committed success.
+    let folder = lab.path("oak/cluster/worker/jobs").join(&id);
+    fs::remove_file(folder.join("files/output/pkg/file")).unwrap();
+    fs::remove_file(folder.join("stdout")).unwrap();
+    lab.work("oak", 1, "");
+    let out = lab.collect("s1", "lost", "got");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(fs::read(lab.path("got/other")).unwrap(), b"safe\n");
+    let selected = lab.path("selected");
+    let selection =
+        lab.ask("s1", &["cluster", "collect", &id, selected.to_str().unwrap(), "--only", "other", "--json"]);
+    assert_eq!(selection.status.code(), Some(1), "{selection:?}");
+    assert_eq!(fs::read(selected.join("other")).unwrap(), b"safe\n");
+    let row: serde_json::Value = serde_json::from_str(&lab.run("s1", &["cluster", "status", &id, "--json"])).unwrap();
+    assert_eq!(row["state"], "succeeded", "{row}");
+    let problem = row["results"]["problem"].as_str().unwrap();
+    assert!(problem.contains("pkg/file") && problem.contains("stdout"), "{row}");
+    let report: serde_json::Value = serde_json::from_slice(&selection.stdout).unwrap();
+    assert_eq!(report["results"]["problem"], problem);
+    let stdout = lab.ask("s1", &["cluster", "logs", "--follow", &id]);
+    assert_eq!(stdout.status.code(), Some(1), "{stdout:?}");
+    assert!(String::from_utf8_lossy(&stdout.stderr).contains("incomplete"), "{stdout:?}");
+    assert_eq!(lab.run("s1", &["cluster", "logs", "--follow", "--stderr", &id]), "error");
+    assert_eq!(lab.seen("starts", "lost"), 1);
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
 fn files_travel_with_a_job_and_back() {
     let mut lab = Lab::new();
     lab.serve("s1", "");

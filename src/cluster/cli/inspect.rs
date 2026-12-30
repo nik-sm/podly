@@ -318,12 +318,11 @@ impl Client {
             out.flush()?;
             let incomplete = if line.state == "lost" || state == Some("lost") {
                 Some("log delivery is incomplete or unconfirmed. The results are not on this server")
-            } else if line
-                .results
-                .as_ref()
-                .is_some_and(|r| r.state == "deleted" && r.problem == crate::cluster::server::INCOMPLETE_LOGS)
+            } else if let Some(r) = &line.results
+                && (r.problem == crate::cluster::server::INCOMPLETE_LOGS
+                    || crate::cluster::transfer::missing_log(&r.problem, stream))
             {
-                Some(crate::cluster::server::INCOMPLETE_LOGS)
+                Some(r.problem.as_str())
             } else {
                 None
             };
