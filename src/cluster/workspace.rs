@@ -66,18 +66,28 @@ impl ActiveBuilds {
         Ok(self.0.insert(known))
     }
 
+    /// The build that holds the same workspace now.
+    fn holder(&mut self, server: &Server, key: Option<&str>) -> Result<Option<String>> {
+        let Some(key) = key else { return Ok(None) };
+        Ok(self.occupied(server)?.get(key).cloned())
+    }
+
+    pub(super) fn ready(&mut self, server: &Server, spec: &Spec, key: Option<&str>) -> Result<bool> {
+        Ok(server.ready(&spec.after)? && self.holder(server, key)?.is_none())
+    }
+
+    /// Why a job is not ready, for people.
     pub(super) fn pending(
         &mut self,
         server: &Server,
         spec: &Spec,
         key: Option<&str>,
-        workers: Option<&[super::serve::Worker]>,
+        workers: &[super::serve::Worker],
     ) -> Result<Option<Pending>> {
-        if let Some(reason) = server.dependencies(&spec.after, None, workers)? {
+        if let Some(reason) = server.dependencies(&spec.after, None, Some(workers))? {
             return Ok(Some(reason));
         }
-        let Some(key) = key else { return Ok(None) };
-        Ok(self.occupied(server)?.get(key).cloned().map(Pending::Waiting))
+        Ok(self.holder(server, key)?.map(Pending::Waiting))
     }
 }
 
@@ -371,7 +381,7 @@ fn only_the_last_success_on_the_same_worker_is_reusable() -> Result<()> {
     assert!(server.previous_build(key)?.is_none());
     let mut builds = ActiveBuilds::default();
     assert!(server.assign_build(&jobs[0], "a", vec![2], key, &mut builds)?);
-    assert_eq!(builds.pending(&server, &Spec::default(), Some(key), None)?, Some(Pending::Waiting(jobs[0].id.clone())));
+    assert_eq!(builds.pending(&server, &Spec::default(), Some(key), &[])?, Some(Pending::Waiting(jobs[0].id.clone())));
     assert!(!server.assign_build(&jobs[1], "b", vec![], key, &mut builds)?);
     assert_eq!(server.previous_build(key)?.unwrap().devices, [2]);
     assert!(server.reuse(&jobs[0].id)?.is_none());

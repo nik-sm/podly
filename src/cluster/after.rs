@@ -156,6 +156,13 @@ impl Pending {
     }
 }
 
+/// What one producer means for a job that needs it.
+enum Supply {
+    Ready,
+    Waiting,
+    Blocked(Pending),
+}
+
 impl Server {
     pub fn latest(&self, id: &str) -> Result<Job> {
         use rusqlite::OptionalExtension;
@@ -165,6 +172,34 @@ impl Server {
             next = new;
         }
         self.store.get(&next)?.with_context(|| format!("unknown upstream job {next}"))
+    }
+
+    fn supply(&self, need: &After, producer: &Job) -> Result<Supply> {
+        let id = || producer.id.clone();
+        if self.invalidated(&producer.id)? {
+            return Ok(Supply::Blocked(Pending::Removed(id())));
+        }
+        Ok(match producer.end.as_ref().map(|end| end.outcome) {
+            Some(Outcome::Succeeded) if need.target().is_none() => Supply::Ready,
+            Some(Outcome::Succeeded) => match self.results(&producer.id)? {
+                Some(results) if results.list.is_some() => Supply::Ready,
+                Some(_) => Supply::Blocked(Pending::Blocked(id())),
+                None => Supply::Waiting,
+            },
+            None if !self.lost(producer)? => Supply::Waiting,
+            _ => Supply::Blocked(Pending::Blocked(id())),
+        })
+    }
+
+    /// Whether a job has all that it needs. The scheduler asks this for every
+    /// queued job, so it looks no further than the direct producers.
+    pub(super) fn ready(&self, after: &[After]) -> Result<bool> {
+        for need in after {
+            if !matches!(self.supply(need, &self.latest(&need.job)?)?, Supply::Ready) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Walk all unfinished predecessors so a distant failure is visible immediately.
@@ -196,40 +231,31 @@ impl Server {
                 }
                 continue;
             }
-            if self.invalidated(&job.id)? {
-                blocked = Some(Pending::Removed(job.id));
+            match self.supply(&need, &job)? {
+                Supply::Ready => continue,
+                Supply::Blocked(why) => {
+                    blocked = Some(why);
+                    continue;
+                }
+                Supply::Waiting => {}
+            }
+            if !seen.insert(job.id.clone()) {
                 continue;
             }
-            match job.end.as_ref().map(|end| end.outcome) {
-                Some(Outcome::Succeeded) => {
-                    if need.target().is_some() {
-                        match self.results(&job.id)? {
-                            Some(result) if result.list.is_none() => blocked = Some(Pending::Blocked(job.id)),
-                            Some(_) => {}
-                            None => waiting = Some(job.id),
-                        }
-                    }
+            waiting = Some(job.id.clone());
+            // A granted job already received its producers. A successor can
+            // lack the history that made those producers eligible.
+            if job.worker.is_none() && !job.spec.is_empty() {
+                let spec: Spec = serde_json::from_str(&job.spec)?;
+                if workers.is_some_and(|workers| !workers.iter().any(|w| w.matches(&spec.resources))) {
+                    // Prefer a leaf, breaking ties by ID regardless of --after order.
+                    let candidate = (!spec.after.is_empty(), job.id, spec.resources.worker);
+                    unmatched = Some(match unmatched {
+                        None => candidate,
+                        Some(previous) => candidate.min(previous),
+                    });
                 }
-                Some(_) => blocked = Some(Pending::Blocked(job.id)),
-                None if self.lost(&job)? => blocked = Some(Pending::Blocked(job.id)),
-                None if seen.insert(job.id.clone()) => {
-                    // A granted job already received its producers. A successor
-                    // can lack the history that made those producers eligible.
-                    if job.worker.is_none() && !job.spec.is_empty() {
-                        let spec: Spec = serde_json::from_str(&job.spec)?;
-                        if workers.is_some_and(|workers| !workers.iter().any(|w| w.matches(&spec.resources))) {
-                            // Prefer a leaf, breaking ties by ID regardless of --after order.
-                            let candidate = (!spec.after.is_empty(), job.id.clone(), spec.resources.worker);
-                            unmatched = Some(match unmatched {
-                                None => candidate,
-                                Some(previous) => candidate.min(previous),
-                            });
-                        }
-                        stack.extend(spec.after);
-                    }
-                    waiting = Some(job.id);
-                }
-                None => {}
+                stack.extend(spec.after);
             }
         }
         Ok(blocked

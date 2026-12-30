@@ -356,6 +356,73 @@ fn only_one_worker_holds_capacity_for_an_older_job() {
 }
 
 #[test]
+fn a_job_holds_back_only_a_worker_that_could_run_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(dir.path());
+    let (oak, elm) = (member(&service, "oak", Role::Machine), member(&service, "elm", Role::Machine));
+    let add = |id: &str, cpus, worker: Option<&str>| {
+        let mut spec: Spec = serde_json::from_str(&spec(None)).unwrap();
+        (spec.resources.cpus, spec.resources.worker) = (cpus, worker.map(str::to_owned));
+        let mut server = service.server.lock();
+        let origin = server.id().to_owned();
+        server.submit(&origin, id, &serde_json::to_string(&spec).unwrap()).unwrap();
+    };
+    let aged = |id: &str| {
+        let mut waiting = service.waiting.lock();
+        waiting.get_mut(id).unwrap().since = Instant::now().checked_sub(super::super::placement::GRACE);
+    };
+    let holds = |id: &str| service.waiting.lock().get(id).and_then(|w| w.reserved.clone());
+    for worker in [&oak, &elm] {
+        submit(&service, &format!("on-{}", worker.name));
+        work(&service, worker, sync(2));
+    }
+    // This waits for elm however long it takes, and one that fits nowhere.
+    add("pinned", 2, Some("elm"));
+    add("huge", 100, None);
+    submit(&service, "small");
+    assert!(ids(&work(&service, &oak, sync(1)).0) == ["on-oak"], "no CPU is left");
+    aged("pinned");
+    aged("huge");
+    assert_eq!(ids(&work(&service, &oak, sync(2)).0), ["on-oak", "small"]);
+    assert_eq!((holds("pinned"), holds("huge")), (None, None));
+
+    // Oak would drain for this one, but it stops reporting. Elm takes over.
+    service.server.lock().cancel("pinned").unwrap();
+    add("wide", 2, None);
+    work(&service, &oak, sync(2));
+    aged("wide");
+    work(&service, &oak, sync(2));
+    assert_eq!(holds("wide").as_deref(), Some("oak"));
+    work(&service, &elm, sync(2));
+    assert_eq!(holds("wide").as_deref(), Some("oak"));
+    service.workers.lock().get_mut("oak").unwrap().last = Instant::now().checked_sub(ONLINE).unwrap();
+    work(&service, &elm, sync(2));
+    assert_eq!(holds("wide").as_deref(), Some("elm"));
+}
+
+#[test]
+fn a_long_chain_of_jobs_does_not_slow_down_the_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = service(dir.path());
+    let oak = member(&service, "oak", Role::Machine);
+    {
+        let mut server = service.server.lock();
+        let id = server.id().to_owned();
+        server.store.0.execute_batch("BEGIN").unwrap();
+        for n in 0..3000 {
+            let mut spec: Spec = serde_json::from_str(&spec(None)).unwrap();
+            spec.after = (n > 0).then(|| format!("job-{}", n - 1).parse().unwrap()).into_iter().collect();
+            server.submit(&id, &format!("job-{n}"), &serde_json::to_string(&spec).unwrap()).unwrap();
+        }
+        server.store.0.execute_batch("COMMIT").unwrap();
+    }
+    let start = Instant::now();
+    assert_eq!(ids(&work(&service, &oak, sync(2)).0), ["job-0"]);
+    // Workers ask twice a second. Walking each chain took many times longer.
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+}
+
+#[test]
 fn recovery_waits_for_the_journal_and_ignores_unaccepted_copies() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let service = service(dir.path());

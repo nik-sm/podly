@@ -1010,7 +1010,7 @@ impl Service {
         for job in queue.iter().filter(|j| queued.contains(&j.id)) {
             let spec: Spec = serde_json::from_str(&job.spec)?;
             let key = spec.workspace()?;
-            if builds.pending(server, &spec, key.as_deref(), None)?.is_some() {
+            if !builds.ready(server, &spec, key.as_deref())? {
                 waiting.remove(&job.id);
                 continue;
             }
@@ -1299,7 +1299,7 @@ impl Service {
             history.insert(job.id.clone(), info);
             if server.waits(job) && !job.spec.is_empty() {
                 let key = spec.workspace()?;
-                if let Some(reason) = builds.pending(&server, &spec, key.as_deref(), Some(&workers))? {
+                if let Some(reason) = builds.pending(&server, &spec, key.as_deref(), &workers)? {
                     pending.insert(job.id.clone(), reason);
                 } else if key.is_some()
                     && let Some(name) = self

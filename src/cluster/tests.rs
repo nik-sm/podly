@@ -943,8 +943,8 @@ fn an_open_workspace_is_reserved_before_the_complete_job_description_arrives() -
     s.add("current", "oak", Role::Machine)?;
     s.store.0.execute("INSERT INTO recovering VALUES (?,?,?)", [ID, "current", "build"])?;
     let mut builds = workspace::ActiveBuilds::default();
-    assert_eq!(builds.pending(&s, &Default::default(), Some("build"), None)?, Some(after::Pending::Waiting(ID.into())));
-    assert_eq!(builds.pending(&s, &Default::default(), Some("other"), None)?, None);
+    assert_eq!(builds.pending(&s, &Default::default(), Some("build"), &[])?, Some(after::Pending::Waiting(ID.into())));
+    assert_eq!(builds.pending(&s, &Default::default(), Some("other"), &[])?, None);
     s.submit(SERVERS[1], "new", "{}")?;
     let next = s.latest("new")?;
     assert!(!s.assign_build(&next, "another", vec![], "build", &mut Default::default())?);
