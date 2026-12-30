@@ -527,17 +527,16 @@ fn startup_reclaims_interrupted_uploads_but_keeps_published_images() -> Result<(
     let s = service(dir.path());
     let list = store(&s, &[("config", "cfg"), ("layer", "layer"), ("unique", "unshared")]);
     let tree = s.files.tree(&list)?;
-    let blob = |name: &str, kind: &str| {
-        let (_, file, _) = tree.files().find(|(path, _, _)| *path == name).unwrap();
-        serde_json::json!({
-            "mediaType": format!("application/vnd.oci.image.{kind}"),
-            "digest": format!("sha256:{}", file.hash), "size": file.size,
-        })
-    };
-    let image = serde_json::from_value(serde_json::json!({
-        "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
-        "config": blob("config", "config.v1+json"), "layers": [blob("layer", "layer.v1.tar")],
-    }))?;
+    let hash = |name: &str| &tree.files().find(|(path, _, _)| *path == name).unwrap().1.hash;
+    let image = serde_json::from_str(&format!(
+        r#"{{
+        "schemaVersion":2, "mediaType":"application/vnd.oci.image.manifest.v1+json",
+        "config":{{"mediaType":"application/vnd.oci.image.config.v1+json","size":3,"digest":"sha256:{}"}},
+        "layers":[{{"mediaType":"application/vnd.oci.image.layer.v1.tar","size":5,"digest":"sha256:{}"}}]
+    }}"#,
+        hash("config"),
+        hash("layer")
+    ))?;
     s.server.lock().register_image("project", Some("tools"), &image)?;
 
     // Only the former manifest disappeared before the server crashed.
