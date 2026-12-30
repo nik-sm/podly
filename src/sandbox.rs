@@ -1072,6 +1072,12 @@ fn launch_fresh_session(
         // Only the agent sandbox gets these capabilities. Jobs remain
         // separate containers with no capabilities or Podman socket.
         args.extend_str(["--cap-add=SETUID", "--cap-add=SETGID", "--cap-add=SYS_CHROOT"]);
+        // Overlay storage cannot live in the agent container's overlay.
+        // A Podman anonymous volume follows this sandbox's --rm lifecycle.
+        const STORE: &str = "/home/dev/.local/share/containers";
+        if !settings.volumes.iter().any(|v| v.dest == STORE) {
+            args.push(format!("--volume={STORE}"));
+        }
         args.vol(&directory, "/run/podly-cluster", "ro")
             .vol(&std::env::current_exe()?, "/usr/local/bin/podly", "ro")
             .env("PODLY_CLUSTER_DIR=/run/podly-cluster");

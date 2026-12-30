@@ -1,0 +1,85 @@
+"""Test the image builder in an ordinary sandbox with its own PID namespace."""
+import sys
+
+from lab import Lab
+from test import Podly
+
+podly, base, proxy = sys.argv[1:]
+with Lab(podly, **{"base.tar": base, "proxy.tar": proxy}) as lab:
+    host, mirror = lab.machines("oak","elm")
+    mirror.do(r"""cat >/mirror.py <<'END'
+import socket
+with socket.create_server(("",8000)) as server:
+    while True:
+        client, _ = server.accept()
+        with client:
+            if client.recv(4096):
+                client.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 8\r\n\r\napproved")
+END
+setsid python3 /mirror.py >/server.log 2>&1 </dev/null &""")
+    oak = Podly(host)
+    oak.set_up(load_image=False)
+    host.do("""
+        rm /usr/local/bin/podman
+        mkdir -p /home/dev/.local/share/containers
+        mount -t tmpfs -o size=5G tmpfs /home/dev/.local/share/containers
+        chown -R dev:dev /home/dev/.local
+        : >/etc/resolv.conf
+    """)
+    oak.do("podman load -q -i /lab/image.tar && podman load -q -i /lab/base.tar && podman load -q -i /lab/proxy.tar", seconds=150)
+    oak.serve()
+    assert not mirror.do("cat /server.log")
+    oak.do("""mkdir project && cd project
+cp /lab/image.tar .
+mkdir game
+printf 'hello' >game/marker
+cat >game/Containerfile <<'END'
+FROM docker.io/library/debian:trixie-slim AS prepare
+COPY marker /marker
+RUN cat /marker >/test
+FROM scratch AS export
+COPY --from=prepare /test /test
+FROM prepare AS final
+ENTRYPOINT ["cat", "/test"]
+END
+cat >run <<'END'
+set -euo pipefail
+podman load -q -i image.tar
+image_id=$(podly cluster build --image game game)
+test "$image_id" = "$(podly cluster build --image second game)"
+podly cluster build --target export --output type=local,dest=./artifacts game
+test "$(cat artifacts/test)" = hello
+podly cluster submit --force --id test-build --image "$image_id" --image-entrypoint
+END
+""")
+    print(oak.do("cd project && podly tmp --offline --cluster -- bash run", seconds=100), flush=True)
+    oak.do(r"""cd project
+mkdir online
+cat >online/request <<'END'
+set -euo pipefail
+proxy=$(echo "$http_proxy" | cut -d/ -f3 | cut -d: -f1)
+fetch() {
+    exec 3<>"/dev/tcp/$proxy/3128"
+    printf 'GET http://10.7.0.2:%s/asset HTTP/1.0\r\nHost: 10.7.0.2:%s\r\n\r\n' "$1" "$1" >&3
+    cat <&3
+    exec 3>&-
+}
+fetch 8000 > /allowed
+grep -q approved /allowed
+fetch 8001 > /denied
+grep -q '403 Forbidden' /denied
+if timeout 3 bash -c 'echo GET >/dev/tcp/10.7.0.2/8000'; then exit 1; fi
+END
+cat >online/Containerfile <<'END'
+FROM docker.io/library/debian:trixie-slim
+COPY request /request
+RUN bash /request
+END
+""")
+    print(oak.do("""cd project && podly tmp --cluster --offline --allow 10.7.0.2:8000 -- bash -euc '
+podman load -q -i image.tar
+podly cluster build --image network online'""",seconds=120),flush=True)
+    oak.join(oak)
+    oak.work()
+    oak.do("podly cluster wait --timeout 60 test-build")
+    assert oak.do("podly cluster logs --follow test-build") == "hello"

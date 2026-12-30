@@ -175,7 +175,8 @@ class Lab:
 
     NAMES = ("oak", "elm", "fir")  # 10.7.0.1 and so on. The machines do not know each other's names.
 
-    def __init__(self, podly):
+    def __init__(self, podly, **extra):
+        self.extra = extra
         self.podly = Path(podly).resolve()
 
     def __enter__(self):
@@ -188,9 +189,11 @@ class Lab:
         files = self.folder / "files"
         files.mkdir()
         shutil.copy(self.podly, files / "podly")
+        for name, source in self.extra.items():
+            shutil.copy(source, files / name)
         run("podman", "save", "-q", "-o", files / "image.tar", JOB_IMAGE)
         self.data = self.folder / "data.img"
-        size = sum(file.stat().st_size for file in files.iterdir()) // 1000000 + 40
+        size = sum(file.stat().st_size for file in files.iterdir()) // 950000 + 40
         make_disk(files, self.data, f"{size}M")
         shutil.rmtree(files)
         return self
