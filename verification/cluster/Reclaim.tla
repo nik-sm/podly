@@ -1,6 +1,8 @@
 --------------------------- MODULE Reclaim ------------------------------
 \* Cleanup drops a job's manifest in SQLite. Its shared file is also an
 \* input of a live job. Its layer belongs to a published image.
+\* A worker left "partial" before a project finished uploading "shared"
+\* with the same digest through a separate file.
 CONSTANT Fault
 VARIABLES cleaned, deleted, disk, phase, uploading
 vars == <<cleaned,deleted,disk,phase,uploading>>
@@ -8,7 +10,7 @@ Files == {"manifest","unique","shared","layer"}
 Logs == {"stdout","stderr"}
 Init ==
     /\ cleaned = FALSE /\ deleted = FALSE /\ uploading = FALSE
-    /\ disk = Files \cup Logs /\ phase = "idle"
+    /\ disk = Files \cup Logs \cup {"partial"} /\ phase = "idle"
 Clean ==
     /\ phase = "idle" /\ ~cleaned
     /\ cleaned' = TRUE /\ deleted' \in BOOLEAN
@@ -34,9 +36,10 @@ Restart ==
 Needed ==
     (IF ~cleaned THEN Files ELSE {})
     \cup (IF Fault = "shared" THEN {} ELSE {"shared"})
+    \cup (IF Fault = "duplicate" THEN {"partial"} ELSE {})
     \cup (IF Fault = "image" THEN {} ELSE {"layer"})
     \cup (IF deleted THEN {} ELSE Logs)
-    \cup (IF phase = "restart" THEN {} ELSE {"upload"})
+    \cup (IF phase = "restart" THEN {} ELSE {"upload","partial"})
 Candidates ==
     IF phase = "restart" /\ (Fault = "forget" \/ (Fault = "manifest" /\ "manifest" \notin disk))
     THEN {} ELSE disk \ Needed
@@ -48,6 +51,7 @@ Sweep ==
             /\ UNCHANGED phase
     /\ UNCHANGED <<cleaned,deleted,uploading>>
 Spec == Init /\ [][Clean \/ DeleteLogs \/ EarlyUnlink \/ Upload \/ Restart \/ Sweep]_vars
+NoDuplicate == [][(phase = "restart" /\ phase' = "idle") => "partial" \notin disk']_vars
 Safe ==
     /\ {"shared","layer"} \subseteq disk
     /\ (~cleaned => Files \subseteq disk)

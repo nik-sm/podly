@@ -129,6 +129,7 @@ The server can assign replacement B while worker Oak is offline. Original job A 
 | A worker sends a partially deleted result after a crash | Retire `inPlace`, `unsynced`, `startup` | `a_worker_never_sends_partially_deleted_results` |
 | A failed deletion after delivery keeps the worker from stopping | Retire `hold` | `a_failed_removal_after_delivery_does_not_block_drain` |
 | Restart forgets cleanup or needs an already deleted manifest | Reclaim `forget`, `manifest`, `shared` | `cleanup_never_reports_a_confirmed_skip_after_losing_the_reply` |
+| A live file keeps a worker’s partial upload with the same digest after restart | Reclaim `duplicate` | [The duplicate upload test](../../src/cluster/files.rs) |
 | A deleted log appears to be complete | Reclaim `logs` | `interrupted_log_cleanup_never_exposes_a_partial_pair_of_streams` |
 | The worker checks a surviving job against a different volume | SharedOutput `wrongVolume` | `a_surviving_job_uses_its_original_shared_volume_for_the_final_check` |
 | A short job exceeds the limit between periodic scans | SharedOutput `skip` | `shared_output_limits_apply_to_new_jobs_even_after_a_server_restart` |

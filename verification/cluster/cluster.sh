@@ -116,7 +116,9 @@ run_tlc Delivery Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
 for fault in empty early retry redeliver append prefix deleted; do
     run_tlc Delivery Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
-run_tlc Reclaim Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
+run_tlc Reclaim Spec 'INVARIANT Safe
+PROPERTY NoDuplicate' 0 'CONSTANT Fault = "none"'
+run_tlc Reclaim Spec 'PROPERTY NoDuplicate' 13 'CONSTANT Fault = "duplicate"'
 for fault in forget manifest shared image logs race; do
     run_tlc Reclaim Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
