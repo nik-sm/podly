@@ -1658,6 +1658,11 @@ fn explicit_stop_cancels_and_drain_finishes_without_taking_another_job() {
     assert_eq!(lab.status("s1", "second").unwrap().state, "queued");
     assert_eq!(lab.end("s1", "first", 15).state, "succeeded");
     lab.kill("oak");
+    assert!(!lab.ask("oak", &["worker", "start", "--tag", "", "--save"]).status.success());
+    let mut service = lab.command("oak", &["worker", "service"]).spawn().unwrap();
+    assert!(wait_or_kill(&mut service), "automatic start ignored the stop");
+    assert!(service.wait().unwrap().success());
+    assert_eq!(lab.status("s1", "second").unwrap().state, "queued");
     lab.work("oak", 1, "");
     lab.started("second");
     lab.run("oak", &["worker", "stop", "--wait"]);

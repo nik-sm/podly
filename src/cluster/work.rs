@@ -41,7 +41,7 @@ const PIECE: u64 = 1 << 20;
 
 mod control;
 use control::Mode;
-pub(super) use control::{running, stop};
+pub(super) use control::{activate, running, stop};
 
 pub struct Worker {
     mode: Mode,
@@ -193,6 +193,9 @@ impl Worker {
                 let result = self.watch()?;
                 self.note(PODMAN, result);
                 looked = Some(Instant::now());
+            }
+            if self.update_mode(dir)? {
+                synced = None;
             }
             self.start_prepared()?;
             let trouble = self.delivery.trouble();

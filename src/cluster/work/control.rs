@@ -17,6 +17,9 @@ struct Control {
     mode: Mode,
     /// The operator requested a start with a prior stop still unconfirmed.
     resume: bool,
+    /// A stop during preflight revokes this start before the worker can offer capacity.
+    #[serde(default)]
+    starting: bool,
 }
 
 fn read(dir: &Path) -> Result<Control> {
@@ -64,18 +67,28 @@ pub(crate) fn running(dir: &Path, explicit: bool) -> Result<Option<File>> {
     let lock = lock_file(dir)?;
     let mode = update(dir, |state| {
         lock.try_lock().context("a worker is already running")?;
-        if explicit {
+        state.starting = explicit;
+        Ok(())
+    })?;
+    if !explicit && mode == Mode::Stopped {
+        return Ok(None);
+    }
+    Ok(Some(lock))
+}
+
+/// Commit an explicit start only after the worker has validated its settings.
+pub(crate) fn activate(dir: &Path) -> Result<bool> {
+    let mode = update(dir, |state| {
+        if state.starting {
+            state.starting = false;
             match state.mode {
-                Mode::Run | Mode::Stopped => *state = Control::default(),
+                Mode::Run | Mode::Stopped => state.mode = Mode::Run,
                 Mode::Cancel | Mode::Drain => state.resume = true,
             }
         }
         Ok(())
     })?;
-    if mode == Mode::Stopped {
-        return Ok(None);
-    }
-    Ok(Some(lock))
+    Ok(mode != Mode::Stopped)
 }
 
 pub(crate) fn stop(dir: &Path, drain: bool, wait: bool) -> Result<()> {
@@ -91,6 +104,7 @@ pub(crate) fn stop(dir: &Path, drain: bool, wait: bool) -> Result<()> {
             state.mode = if drain && state.mode != Mode::Cancel { Mode::Drain } else { Mode::Cancel };
         }
         state.resume = false;
+        state.starting = false;
         Ok(())
     })?;
     if active {
@@ -184,6 +198,7 @@ fn an_explicit_restart_cannot_discard_a_pending_stop_or_override_a_later_stop() 
     stop(dir, true, false)?;
     drop(first);
     let second = running(dir, true)?.unwrap();
+    assert!(activate(dir)?);
     assert!(mode(dir)? == Mode::Drain);
     assert!(confirmed(dir)? == Mode::Run);
     stop(dir, false, false)?;
@@ -192,10 +207,16 @@ fn an_explicit_restart_cannot_discard_a_pending_stop_or_override_a_later_stop() 
     assert!(mode(dir)? == Mode::Cancel);
     stop(dir, true, false)?;
     assert!(mode(dir)? == Mode::Cancel);
+    assert!(activate(dir)?);
     assert!(confirmed(dir)? == Mode::Stopped);
     drop(third);
     assert!(running(dir, false)?.is_none());
+    let interrupted = running(dir, true)?.unwrap();
+    stop(dir, false, false)?;
+    assert!(!activate(dir)?);
+    drop(interrupted);
     let _last = running(dir, true)?.unwrap();
+    assert!(activate(dir)?);
     assert!(mode(dir)? == Mode::Run);
     Ok(())
 }

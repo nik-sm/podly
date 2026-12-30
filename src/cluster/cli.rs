@@ -106,7 +106,7 @@ pub enum ClusterCommand {
         /// Install the worker as a systemd user service. Use --save with new worker settings.
         #[arg(long, conflicts_with = "no_start")]
         install_services: bool,
-        /// Register this machine without starting the worker
+        /// Register this machine without starting the worker. Use --save with new worker settings.
         #[arg(long)]
         no_start: bool,
         /// Remember these worker settings for later runs
@@ -495,7 +495,7 @@ pub enum WorkerCommand {
     },
     /// Stop taking jobs and cancel current jobs, or finish them with --drain
     ///
-    /// A running worker acknowledges the request before finishing the stop.
+    /// Without --wait, stop returns as soon as a running worker has a pending request.
     /// After a crash, stop contacts the server to check outstanding assignments.
     /// Stop never starts a worker. Unconfirmed stops return an error.
     /// The next explicit start handles pending work before offering capacity.
@@ -578,7 +578,9 @@ pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
                     offer.save(&dir)?;
                 }
                 if install_services {
-                    drop(super::work::running(&dir, true)?);
+                    let lock = super::work::running(&dir, true)?;
+                    ensure!(super::work::activate(&dir)?, "worker start canceled by stop");
+                    drop(lock);
                     services::install(state, services::WORKER, &["worker", "service"])?;
                 }
             }
@@ -606,13 +608,14 @@ pub fn worker(command: WorkerCommand, state: &Path) -> Result<()> {
                     "use --save to change worker settings for the installed service"
                 );
                 let dir = folder(state, "worker")?;
-                let _lock = super::work::running(&dir, true)?;
+                let lock = super::work::running(&dir, true)?;
+                let offer = offer.resolve(&dir)?;
+                offer.capacity()?;
                 if save {
-                    let offer = offer.resolve(&dir)?;
-                    offer.capacity()?;
                     offer.save(&dir)?;
                 }
-                drop(_lock);
+                ensure!(super::work::activate(&dir)?, "worker start canceled by stop");
+                drop(lock);
                 return services::start();
             }
             run_worker(state, offer, save, true)
@@ -632,6 +635,9 @@ fn run_worker(state: &Path, offer: super::resources::Offer, save: bool, explicit
         offer.save(&dir)?;
     } else {
         checked?;
+    }
+    if explicit && !super::work::activate(&dir)? {
+        return Ok(());
     }
     worker.run(&dir, &crate::cli::install_stop_flag())
 }
