@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
-use super::{End, Job, Outcome, Store, check_id, digest};
+use super::{Cause, End, Job, Message, Outcome, Store, check_id, digest};
 
 /// The right to start one job, once. It exists only in memory. It cannot be
 /// copied, and nothing on disk can bring it back.
@@ -107,8 +107,8 @@ impl Journal {
     }
 
     /// Never start this granted job.
-    pub fn refuse(&mut self, job: &Job, reason: &str) -> Result<bool> {
-        self.enter(job, Some(End::not_started(reason)))
+    pub fn refuse(&mut self, job: &Job, cause: Cause, message: impl Into<Message>) -> Result<bool> {
+        self.enter(job, Some(End::not_started(cause, message)))
     }
 
     fn enter(&mut self, job: &Job, end: Option<End>) -> Result<bool> {
@@ -122,8 +122,8 @@ impl Journal {
 
     /// End a job without starting it.
     #[cfg(test)]
-    pub fn give_up(&mut self, permit: Permit, reason: &str) -> Result<()> {
-        self.end(&permit.job, End::not_started(reason))
+    pub fn give_up(&mut self, permit: Permit) -> Result<()> {
+        self.end(&permit.job, End::canceled())
     }
 
     /// Write down how a job ended.

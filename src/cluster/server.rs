@@ -9,7 +9,13 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use super::{End, Job, OLD_COPY, Store, check_id, container::Spec, digest, files::Content, link::Key};
+use super::{
+    End, Job, Message, OLD_COPY, Store, check_id,
+    container::{Spec, Stream},
+    digest,
+    files::Content,
+    link::Key,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +35,28 @@ pub struct Member {
     pub role: Role,
 }
 
+/// Whether the server got everything that a job left behind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    #[default]
+    Complete,
+    /// A required file, the output folder or a log is missing.
+    Incomplete,
+    /// The worker gave the files to an earlier server.
+    Lost,
+}
+
+/// What a worker says about the files of a job.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Report {
+    pub delivery: Delivery,
+    pub missing_logs: Vec<Stream>,
+    /// What could not be sent.
+    pub problem: Message,
+}
+
 /// The files that a job left in its folder `output`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,12 +66,8 @@ pub struct Results {
     pub list: Option<Content>,
     pub files: u64,
     pub bytes: u64,
-    /// What could not be sent.
-    pub problem: String,
+    pub report: Report,
 }
-
-pub(super) const INCOMPLETE_LOGS: &str = "cleanup ended delivery. The logs may be incomplete";
-pub(super) const LOST_RESULTS: &str = "the worker already returned these files to the previous server";
 
 /// A worker proves ownership of former credentials when reporting to a new server.
 pub(super) const SCHEMA: &str = "
@@ -55,7 +79,7 @@ CREATE TABLE IF NOT EXISTS invalidated_former (id TEXT PRIMARY KEY) STRICT;
 CREATE TABLE IF NOT EXISTS survivors (job TEXT PRIMARY KEY) STRICT;
 CREATE TABLE IF NOT EXISTS recovering (job TEXT PRIMARY KEY, member TEXT NOT NULL, workspace TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS results (
-    job TEXT PRIMARY KEY, list TEXT, files INTEGER NOT NULL, bytes INTEGER NOT NULL, problem TEXT NOT NULL
+    job TEXT PRIMARY KEY, list TEXT, files INTEGER NOT NULL, bytes INTEGER NOT NULL, report TEXT NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS finished (job TEXT PRIMARY KEY, at INTEGER NOT NULL, logs_deleted INTEGER NOT NULL DEFAULT 0) STRICT;
 CREATE TRIGGER IF NOT EXISTS finish_update AFTER UPDATE OF \"end\" ON jobs
@@ -163,7 +187,7 @@ impl Server {
         };
         job.canceled = true;
         if job.server == self.id && job.worker.is_none() {
-            job.end = Some(End::not_started("canceled"));
+            job.end = Some(End::canceled());
         }
         self.store.put(&job)?;
         Ok(true)
@@ -286,24 +310,29 @@ impl Server {
     /// Write down that the results of a job are here. The first list counts.
     pub fn deliver(&mut self, results: &Results) -> Result<()> {
         ensure!(self.is_over(&results.job)?, "job {} is not over", results.job);
-        let Results { job, list, files, bytes, problem } = results;
+        let Results { job, list, files, bytes, report } = results;
         let list = list.as_ref().map(serde_json::to_string).transpose()?;
-        let row = params![job, list, i64::try_from(*files)?, i64::try_from(*bytes)?, problem];
+        let row = params![job, list, i64::try_from(*files)?, i64::try_from(*bytes)?, serde_json::to_string(report)?];
         self.store.0.execute("INSERT OR IGNORE INTO results VALUES (?, ?, ?, ?, ?)", row)?;
         Ok(())
     }
 
     pub fn results(&self, job: &str) -> Result<Option<Results>> {
-        let mut query = self.store.0.prepare_cached("SELECT list, files, bytes, problem FROM results WHERE job = ?")?;
+        let mut query = self.store.0.prepare_cached("SELECT list, files, bytes, report FROM results WHERE job = ?")?;
         let row = query
             .query_row([job], |row| {
-                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get(3)?))
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
             })
             .optional()?;
-        let Some((list, files, bytes, problem)) = row else { return Ok(None) };
+        let Some((list, files, bytes, report)) = row else { return Ok(None) };
         let list = list.map(|list| serde_json::from_str(&list)).transpose()?;
         let (files, bytes) = (files.try_into()?, bytes.try_into()?);
-        Ok(Some(Results { job: job.into(), list, files, bytes, problem }))
+        Ok(Some(Results { job: job.into(), list, files, bytes, report: serde_json::from_str(&report)? }))
     }
 
     pub fn older_than(&self, age: u32, after: &str, project: Option<&str>, logs: bool) -> Result<Vec<(String, bool)>> {
@@ -348,10 +377,19 @@ impl Server {
             .with_context(|| format!("job {job} is not over. Cancel it first"))?;
         // Only a missing manifest gets a new diagnostic. The first delivery
         // keeps its recorded counts and any warnings after deletion.
-        let problem = if end.outcome == super::Outcome::NotStarted { "" } else { INCOMPLETE_LOGS };
+        let report = if end.outcome == super::Outcome::NotStarted {
+            Report::default()
+        } else {
+            Report {
+                delivery: Delivery::Incomplete,
+                missing_logs: vec![Stream::Stdout, Stream::Stderr],
+                problem: "cleanup ended delivery. The logs may be incomplete".into(),
+            }
+        };
+        let report = serde_json::to_string(&report)?;
         self.store.together(|store| {
             let sql = "INSERT INTO results VALUES (?, NULL, 0, 0, ?) ON CONFLICT (job) DO UPDATE SET list = NULL";
-            store.0.execute(sql, [job, problem])?;
+            store.0.execute(sql, [job, &report])?;
             if logs {
                 store.0.execute("UPDATE finished SET logs_deleted=1 WHERE job=?", [job])?;
             }

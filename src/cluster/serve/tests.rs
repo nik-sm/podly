@@ -1,6 +1,6 @@
 use super::*;
 use crate::cluster::{
-    End, Store,
+    Cause, End, Outcome, Store,
     files::{Capture, Upload},
 };
 
@@ -108,7 +108,7 @@ fn log_cleanup_discards_late_uploads_even_after_a_server_restart() -> Result<()>
         let oak = member(&s, "oak", Role::Machine);
         submit(&s, "test");
         let job = work(&s, &oak, sync(1)).0.remove(0);
-        let news = vec![Job { end: Some(End::failed("")), ..job }];
+        let news = vec![Job { end: Some(End::test(Outcome::Failed)), ..job }];
         work(&s, &oak, Sync { news, ..sync(1) });
         let clean = |dry_run| {
             let request = Request::Clean { job: "test".into(), dry_run, shared: false, logs: true };
@@ -120,7 +120,7 @@ fn log_cleanup_discards_late_uploads_even_after_a_server_restart() -> Result<()>
         }
         s.save(&oak, "test", Stream::Stdout, 5, b"last")?;
         let list = store(&s, &[("result", "delivered")]);
-        s.deliver(&oak, "test".into(), list, String::new())?;
+        s.deliver(&oak, "test".into(), list, Report::default())?;
         assert!(matches!(clean(true)?, Reply::Cleaned { logs: true, .. }));
         assert_eq!(s.read("test", Stream::Stdout, 0)?, b"startlast");
         assert!(matches!(clean(false)?, Reply::Cleaned { logs: true, .. }));
@@ -165,7 +165,7 @@ fn a_role_allows_some_requests_and_no_others() {
         (3, &|| Request::Have(vec![])),
         (3, &|| Request::Put(vec![])),
         (3, &|| Request::Get(vec![])),
-        (1, &|| Request::Deliver { job: "job".into(), list: none(), problem: text() }),
+        (1, &|| Request::Deliver { job: "job".into(), list: none(), report: Report::default() }),
         (2, &|| Request::Clean { logs: false, dry_run: false, shared: false, job: "job".into() }),
     ];
     for (bit, role) in [(1, Role::Machine), (2, Role::Admin)] {
@@ -201,7 +201,7 @@ fn a_worker_gets_jobs_in_their_order_and_as_many_as_it_takes() {
     let old = Sync { open: vec!["x".into(), "y".into(), "z".into()], ..sync(3) };
     assert_eq!(ids(&work(&service, &oak, old).0), ["a", "b"]);
     // A job that has ended makes room.
-    let over = Job { end: Some(End::failed("")), ..jobs[0].clone() };
+    let over = Job { end: Some(End::test(Outcome::Failed)), ..jobs[0].clone() };
     assert_eq!(ids(&work(&service, &oak, Sync { news: vec![over], ..sync(2) }).0), ["b", "d"]);
 }
 
@@ -286,14 +286,7 @@ fn prefer_the_recent_worker_only_while_eligible_and_within_grace() -> Result<()>
         enqueue("second", &build)?;
         assert!(work(&service, &pine, sync(2)).0.is_empty());
         assert!(service.waiting.lock().is_empty());
-        first.end = Some(End {
-            outcome: if scenario == "failed" {
-                crate::cluster::Outcome::Failed
-            } else {
-                crate::cluster::Outcome::Succeeded
-            },
-            reason: String::new(),
-        });
+        first.end = Some(End::test(if scenario == "failed" { Outcome::Failed } else { Outcome::Succeeded }));
         service.server.lock().learn(&[first], std::slice::from_ref(&oak.id))?;
         if matches!(scenario, "removed" | "rejoined") {
             service.server.lock().remove("oak")?;
@@ -354,11 +347,11 @@ fn only_one_worker_holds_capacity_for_an_older_job() {
     assert_eq!(ids(&work(&service, &oak, sync(2)).0), ["a", "small"]);
     service.waiting.lock().get_mut("big").unwrap().since = Instant::now().checked_sub(super::super::placement::GRACE);
     submit(&service, "other");
-    let over = Job { end: Some(End::failed("")), ..a };
+    let over = Job { end: Some(End::test(Outcome::Failed)), ..a };
     assert_eq!(ids(&work(&service, &oak, Sync { news: vec![over], ..sync(2) }).0), ["small"]);
     assert_eq!(ids(&work(&service, &elm, sync(2)).0), ["b", "other"]);
     let small = work(&service, &oak, sync(2)).0.remove(0);
-    let over = Job { end: Some(End::failed("")), ..small };
+    let over = Job { end: Some(End::test(Outcome::Failed)), ..small };
     assert_eq!(ids(&work(&service, &oak, Sync { news: vec![over], ..sync(2) }).0), ["big"]);
 }
 
@@ -386,7 +379,7 @@ fn recovery_waits_for_the_journal_and_ignores_unaccepted_copies() -> Result<()> 
     assert!(work(&service, &oak, report(vec![job.clone()])).0.is_empty());
     assert_eq!(service.worker_list(&service.server.lock())?[0].free.as_ref().unwrap().left.cpus, 0);
     assert!(!service.server.lock().lost(&job)?);
-    let ended = Job { end: Some(End::failed("finished")), ..job };
+    let ended = Job { end: Some(End::failed(Cause::Other, "finished")), ..job };
     assert_eq!(ids(&work(&service, &oak, Sync { open: vec![], ..report(vec![ended]) }).0), ["new"]);
     Ok(())
 }
@@ -410,7 +403,7 @@ fn old_jobs_belong_to_whoever_shows_the_old_token() {
         end: None,
     };
     store.copy(std::slice::from_ref(&job)).unwrap();
-    let over = Job { end: Some(End::failed("")), ..job };
+    let over = Job { end: Some(End::test(Outcome::Failed)), ..job };
     let news = || vec![over.clone()];
     let known = || service.server.lock().store().get("a").unwrap().unwrap().end;
     work(&service, &elm, Sync { former: vec!["guess".into()], news: news(), ..sync(0) });
@@ -517,14 +510,14 @@ fn reused_files_need_a_directory_sync_before_submission_or_delivery() -> Result<
     let oak = member(&s, "oak", Role::Machine);
     submit(&s, "producer");
     let job = work(&s, &oak, sync(1)).0.remove(0);
-    let news = vec![Job { end: Some(End::failed("")), ..job }];
+    let news = vec![Job { end: Some(End::test(Outcome::Failed)), ..job }];
     work(&s, &oak, Sync { news, ..sync(0) });
 
     let list = store(&s, &[("x", "shared")]);
     let tree = s.files.tree(&list)?;
     let file = tree.files().next().unwrap().1;
     let accept = || s.submit(None, false, s.key.id.clone(), "next".into(), spec(Some(list.clone())));
-    let deliver = || s.deliver(&oak, "producer".into(), list.clone(), String::new());
+    let deliver = || s.deliver(&oak, "producer".into(), list.clone(), Report::default());
     for content in [file, &list] {
         deny_directory_sync(dir.path(), content, || {
             assert_eq!(s.files.have(content)?, content.size);
@@ -564,19 +557,32 @@ fn files_stay_as_long_as_a_job_needs_them() {
 
     // Results count when everything is here, and only from the worker that had the job.
     let deliver = |who: &Member, list: &Content, problem: &str| {
-        ask(who, Request::Deliver { job: "a".into(), list: list.clone(), problem: problem.into() })
+        ask(
+            who,
+            Request::Deliver {
+                job: "a".into(),
+                list: list.clone(),
+                report: Report { problem: problem.into(), ..Default::default() },
+            },
+        )
     };
     let (jobs, _) = work(&service, &oak, sync(1));
     let made = store(&service, &[("result", "made")]);
     assert!(deliver(&oak, &made, "").unwrap_err().to_string().contains("not over"));
-    let over = Job { end: Some(End::failed("")), ..jobs[0].clone() };
+    let over = Job { end: Some(End::test(Outcome::Failed)), ..jobs[0].clone() };
     work(&service, &oak, Sync { news: vec![over], ..sync(0) });
     assert!(deliver(&elm, &made, "").unwrap_err().to_string().contains("another worker"));
     assert!(matches!(deliver(&oak, &nothing, "").unwrap(), Reply::Missing));
     assert!(matches!(deliver(&oak, &made, "note").unwrap(), Reply::Done));
     assert!(matches!(deliver(&oak, &second, "").unwrap(), Reply::Done), "the first answer may have been lost");
     let results = |job: &str| service.server.lock().results(job).unwrap();
-    let expected = Results { job: "a".into(), list: Some(made.clone()), files: 1, bytes: 4, problem: "note".into() };
+    let expected = Results {
+        job: "a".into(),
+        list: Some(made.clone()),
+        files: 1,
+        bytes: 4,
+        report: Report { problem: "note".into(), ..Default::default() },
+    };
     assert_eq!(results("a"), Some(expected.clone()));
     let Reply::List { results: shown, .. } = ask(&elm, Request::Look { job: "a".into() }).unwrap() else { panic!() };
     assert_eq!(shown, [expected]);
@@ -632,10 +638,10 @@ fn a_successor_can_reclaim_files_without_the_original_inputs() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let s = service(dir.path());
     let worker = member(&s, "oak", Role::Machine);
-    job.end = Some(End::failed("build failed"));
+    job.end = Some(End::failed(Cause::Other, "build failed"));
     work(&s, &worker, Sync { former: vec!["previous".into()], news: vec![job], ..sync(0) });
     let output = store(&s, &[("report", "compiler errors")]);
-    s.deliver(&worker, "build".into(), output.clone(), String::new())?;
+    s.deliver(&worker, "build".into(), output.clone(), Report::default())?;
     let orphan = store(&s, &[("unclaimed", "interrupted upload")]);
     drop(s);
 
@@ -812,13 +818,13 @@ fn a_partial_recovery_reserves_the_workspace_before_the_full_job_arrives() -> Re
     assert!(work(&again, &elm, sync(2)).0.is_empty());
     work(&again, &oak, report(vec![recovered.clone()]));
     assert!(work(&again, &elm, sync(2)).0.is_empty());
-    recovered.end = Some(End::failed("failed"));
+    recovered.end = Some(End::failed(Cause::Other, "failed"));
     work(&again, &oak, Sync { former: vec!["previous".into()], news: vec![recovered.clone()], ..sync(0) });
     let list = store(&again, &[("app", "data")]);
-    assert!(again.deliver(&oak, "old".into(), list.clone(), String::new()).is_err());
+    assert!(again.deliver(&oak, "old".into(), list.clone(), Report::default()).is_err());
     recovered.spec = serde_json::to_string(&spec)?;
     work(&again, &oak, Sync { former: vec!["previous".into()], news: vec![recovered], ..sync(0) });
-    again.deliver(&oak, "old".into(), list.clone(), String::new())?;
+    again.deliver(&oak, "old".into(), list.clone(), Report::default())?;
     assert_eq!(again.access(Some("alpha"), &[list])?, [true]);
     assert_eq!(ids(&work(&again, &elm, sync(2)).0), ["next"]);
     Ok(())
@@ -831,7 +837,7 @@ fn cleanup_of_an_interrupted_delivery_requires_the_original_owner_to_be_absent()
     let mut oak = member(&s, "oak", Role::Machine);
     submit(&s, "lost");
     let mut job = work(&s, &oak, sync(1)).0.remove(0);
-    job.end = Some(End::failed("failed"));
+    job.end = Some(End::failed(Cause::Other, "failed"));
     work(&s, &oak, Sync { news: vec![job], ..sync(1) });
     s.save(&oak, "lost", Stream::Stdout, 0, b"prefix")?;
     let clean = |preview| s.clean("lost".into(), preview, false, false);
@@ -845,12 +851,13 @@ fn cleanup_of_an_interrupted_delivery_requires_the_original_owner_to_be_absent()
     s.server.lock().remove("pine")?;
     assert!(matches!(clean(false)?, Reply::Cleaned { server: true, logs: false, .. }));
     let tombstone = s.server.lock().results("lost")?.unwrap();
-    assert!(tombstone.list.is_none() && tombstone.problem.contains("incomplete"));
+    assert!(tombstone.list.is_none() && tombstone.report.delivery == Delivery::Incomplete);
+    assert_eq!(tombstone.report.missing_logs, [Stream::Stdout, Stream::Stderr]);
     oak = member(&s, "oak", Role::Machine);
     assert_eq!(s.save(&oak, "lost", Stream::Stdout, 6, b"late")?, LONGEST_OUTPUT as u64);
     assert_eq!(s.read("lost", Stream::Stdout, 0)?, b"prefix");
     let list = store(&s, &[("file", "late")]);
-    assert!(matches!(s.deliver(&oak, "lost".into(), list, String::new())?, Reply::Done));
+    assert!(matches!(s.deliver(&oak, "lost".into(), list, Report::default())?, Reply::Done));
     assert_eq!(s.server.lock().results("lost")?, Some(tombstone));
     Ok(())
 }

@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
 use super::{
-    Job, Journal, Membership, Outcome, Results, Server, container,
+    Cause, Delivery, Job, Journal, Membership, Message, Outcome, Report, Results, Server, container,
     container::{Spec, Stream},
     files::{Capture, Content, Entry, Files, Upload, download, stays_inside},
     link::ask,
@@ -255,7 +255,8 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     ///
     /// The client never overwrites a directory. The client copies available
     /// files and exits 1 for an unsuccessful job or incomplete delivery.
-    /// Check results.problem in the JSON for missing files or logs.
+    /// In the JSON, results.delivery is incomplete if a promised file or log is
+    /// missing. Read results.problem for the details.
     /// A blocked dependency returns 5 and leaves the destination absent.
     Collect {
         /// ID of the job
@@ -922,15 +923,24 @@ struct Line {
     finished_at: Option<i64>,
     replaced_by: Option<String>,
     resolved_after: Vec<super::after::After>,
+    #[serde(serialize_with = "cause_name")]
+    cause: Option<Cause>,
     exit_code: Option<i32>,
+    #[serde(skip)]
+    logs: Message,
     #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<Spec>,
     id: String,
     state: &'static str,
     worker: Option<String>,
-    reason: String,
+    reason: Message,
     #[serde(skip_serializing_if = "Option::is_none")]
     results: Option<ResultsLine>,
+}
+
+/// The exit code has a field of its own.
+fn cause_name<S: serde::Serializer>(cause: &Option<Cause>, to: S) -> Result<S::Ok, S::Error> {
+    cause.map(Cause::name).serialize(to)
 }
 
 /// Where the files are that a job left in `output/`.
@@ -942,7 +952,10 @@ struct ResultsLine {
     files: Option<u64>,
     bytes: Option<u64>,
     sent: Option<u64>,
-    problem: String,
+    /// Known once the files are here or gone.
+    delivery: Option<Delivery>,
+    missing_logs: Vec<Stream>,
+    problem: Message,
 }
 
 impl ResultsLine {
@@ -961,11 +974,7 @@ impl ResultsLine {
             "deleted" => "files deleted".into(),
             _ => "results are not on this server".into(),
         };
-        [text.as_str(), self.problem.as_str()]
-            .into_iter()
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join(", ")
+        Message::join(&[&text.into(), &self.problem], ", ").to_string()
     }
 }
 
@@ -1186,25 +1195,26 @@ impl Client {
         let holder = workers.iter().find(|worker| worker.open.contains(&job.id));
         let granted = names.iter().find(|(id, _)| Some(id) == job.worker.as_ref()).map(|(_, name)| name.clone());
         let (state, reason) = match (&job.end, holder) {
-            (Some(end), _) => match end.outcome {
-                Outcome::Succeeded => ("succeeded", end.reason.clone()),
-                Outcome::Failed => ("failed", end.reason.clone()),
-                Outcome::NotStarted if end.reason.starts_with(super::transfer::DEPENDENCY_ERROR) => {
-                    ("failed", end.reason.clone())
-                }
-                Outcome::NotStarted => ("not started", end.reason.clone()),
-            },
-            (None, Some(worker)) if worker.online => ("running", String::new()),
+            (Some(end), _) => {
+                let state = match end.outcome {
+                    Outcome::Succeeded => "succeeded",
+                    Outcome::Failed => "failed",
+                    Outcome::NotStarted if end.cause == Cause::MissingDependency => "failed",
+                    Outcome::NotStarted => "not started",
+                };
+                (state, end.text())
+            }
+            (None, Some(worker)) if worker.online => ("running", Message::default()),
             (None, Some(_)) => ("running", "its worker does not answer now".into()),
-            (None, None) if own && job.worker.is_none() => ("queued", String::new()),
-            (None, None) if own && granted.is_some() => ("starting", String::new()),
+            (None, None) if own && job.worker.is_none() => ("queued", Message::default()),
+            (None, None) if own && granted.is_some() => ("starting", Message::default()),
             (None, None) if job.worker.is_some() && granted.is_none() => {
                 ("lost", "its worker was removed or has not joined this server".into())
             }
             (None, None) => {
                 let joined: Vec<_> = workers.iter().map(|worker| worker.name.as_str()).collect();
                 let not_on = if joined.is_empty() { "no worker has joined yet".into() } else { joined.join(" and ") };
-                ("lost", format!("from an earlier server. These workers do not have it: {not_on}"))
+                ("lost", format!("from an earlier server. These workers do not have it: {not_on}").into())
             }
         };
         let worker = holder.map(|worker| worker.name.clone()).or(granted);
@@ -1212,11 +1222,12 @@ impl Client {
         let results = ran.then(|| find_results(&job.id, results, workers, worker.as_deref()));
         let details = serde_json::from_str::<Spec>(&job.spec).ok();
         let name = details.as_ref().and_then(|s| s.name.clone());
-        let exit_code = reason
-            .strip_prefix("exit code ")
-            .and_then(|s| s.split_whitespace().next()?.trim_end_matches(',').parse().ok());
+        let cause = job.end.as_ref().map(|end| end.cause);
+        let exit_code = if let Some(Cause::Exited(code)) = cause { Some(code) } else { None };
+        let logs = job.end.map(|end| end.logs).unwrap_or_default();
+        let id = job.id;
         let mut line =
-            Line { id: job.id, state, worker, reason, results, name, exit_code, details, ..Default::default() };
+            Line { id, state, worker, reason, results, name, cause, exit_code, logs, details, ..Default::default() };
         line.history(history);
         line.explain(pending.remove(&line.id), workers);
         line
@@ -1234,15 +1245,17 @@ mod terminal;
 use inspect::{print_lines, print_workers};
 
 fn find_results(job: &str, results: Option<Results>, workers: &[Worker], had: Option<&str>) -> ResultsLine {
-    if let Some(Results { list, files, bytes, problem, .. }) = results {
+    if let Some(Results { list, files, bytes, report, .. }) = results {
         let state = if list.is_some() {
             "ready"
-        } else if problem == super::server::LOST_RESULTS {
+        } else if report.delivery == Delivery::Lost {
             "lost"
         } else {
             "deleted"
         };
-        return ResultsLine { state, files: Some(files), bytes: Some(bytes), sent: Some(bytes), problem };
+        let Report { delivery, missing_logs, problem } = report;
+        let (files, bytes) = (Some(files), Some(bytes));
+        return ResultsLine { state, files, bytes, sent: bytes, delivery: Some(delivery), missing_logs, problem };
     }
     let worker = workers.iter().find(|worker| Some(worker.name.as_str()) == had);
     let moving = worker.and_then(|worker| worker.moving.iter().find(|moving| moving.job == job));
@@ -1263,7 +1276,15 @@ fn find_results(job: &str, results: Option<Results>, workers: &[Worker], had: Op
     };
     // Without a size, nobody has looked at them yet.
     let (bytes, sent) = moving.filter(|moving| moving.bytes > 0).map(|moving| (moving.bytes, moving.sent)).unzip();
-    ResultsLine { state, files: None, bytes, sent, problem: String::new() }
+    ResultsLine {
+        state,
+        files: None,
+        bytes,
+        sent,
+        delivery: None,
+        missing_logs: Vec::new(),
+        problem: Message::default(),
+    }
 }
 
 fn is_new(folder: &Path) -> Result<()> {

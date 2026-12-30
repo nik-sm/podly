@@ -30,6 +30,7 @@ struct Lab {
 struct Status {
     state: String,
     reason: String,
+    cause: String,
 }
 
 /// Gives up after 40 seconds, or after `PODLY_TEST_PATIENCE`.
@@ -248,7 +249,8 @@ exec {podman} \"$@\"
         let all: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).ok()?;
         let job = all.into_iter().find(|job| job["id"] == self.id(id).as_str())?;
         let text = |key: &str| job[key].as_str().unwrap().to_owned();
-        Some(Status { state: text("state"), reason: text("reason") })
+        let cause = job["cause"].as_str().unwrap_or_default().to_owned();
+        Some(Status { state: text("state"), reason: text("reason"), cause })
     }
 
     /// Wait for the end of a job, and check that it is true.
@@ -605,9 +607,15 @@ fn a_job_ends_when_it_is_canceled_or_takes_too_long() {
     lab.run("s1", &["cluster", "cancel", &lab.id("unwanted")]);
     let end = |id| lab.end("s1", id, 0);
     // Both ended with exit code 0 when they were told to stop. That is no success.
-    assert_eq!(end("slow"), Status { state: "failed".into(), reason: "stopped at its time limit".into() });
-    assert_eq!(end("unwanted"), Status { state: "failed".into(), reason: "canceled".into() });
-    assert_eq!(end("never"), Status { state: "not started".into(), reason: "canceled".into() });
+    assert_eq!(
+        end("slow"),
+        Status { state: "failed".into(), reason: "stopped at its time limit".into(), cause: "timed_out".into() }
+    );
+    assert_eq!(end("unwanted"), Status { state: "failed".into(), reason: "canceled".into(), cause: "canceled".into() });
+    assert_eq!(
+        end("never"),
+        Status { state: "not started".into(), reason: "canceled".into(), cause: "canceled".into() }
+    );
     assert!(!lab.ask("s1", &["cluster", "cancel", &lab.id("never")]).status.success());
     // Nothing is left of the processes that the worker started.
     let worker = lab.running.iter().find(|(name, _)| name == "oak").unwrap().1.id();
@@ -1404,6 +1412,7 @@ fn collect_reports_an_invalid_output_directory() {
             serde_json::from_str(&lab.run("s1", &["cluster", "status", &id, "--json"])).unwrap();
         assert_eq!(row["state"], "succeeded", "{row}");
         assert!(row["results"]["problem"].as_str().unwrap().contains("directory"), "{row}");
+        assert_eq!((&row["results"]["delivery"], &row["cause"]), (&"incomplete".into(), &"exited".into()), "{row}");
         assert!(!lab.path(name).join("key").exists());
     }
 }
@@ -1438,7 +1447,9 @@ fn recovery_reports_missing_results_and_logs_after_success() {
     let problem = row["results"]["problem"].as_str().unwrap();
     assert!(problem.contains("pkg/file") && problem.contains("stdout"), "{row}");
     let report: serde_json::Value = serde_json::from_slice(&selection.stdout).unwrap();
-    assert_eq!(report["results"]["problem"], problem);
+    assert_eq!(report["results"], row["results"]);
+    assert_eq!(row["results"]["delivery"], "incomplete");
+    assert_eq!(row["results"]["missing_logs"].as_array().unwrap(), &["stdout"]);
     let stdout = lab.ask("s1", &["cluster", "logs", "--follow", &id]);
     assert_eq!(stdout.status.code(), Some(1), "{stdout:?}");
     assert!(String::from_utf8_lossy(&stdout.stderr).contains("incomplete"), "{stdout:?}");
@@ -1812,6 +1823,7 @@ fn waiting_for_a_canceled_job_still_exits_two_after_log_truncation() {
     let output = submit.wait_with_output().unwrap();
     let row: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(row["reason"].as_str().unwrap().starts_with("canceled, stdout: omitted"), "{row}");
+    assert_eq!((&row["cause"], &row["exit_code"]), (&"canceled".into(), &serde_json::Value::Null));
     assert_eq!(output.status.code(), Some(2), "{row}");
     for options in [&["--json"][..], &["--any", "--json"]] {
         let out = lab.ask("s1", &[&["cluster", "wait", &id][..], options].concat());
@@ -1842,7 +1854,7 @@ fn long_logs_keep_the_error_at_the_end_without_inserting_text() {
     assert_eq!(lab.collect("s1", "noisy", "out").status.code(), Some(1));
     assert!(lab.status("s1", "noisy").unwrap().reason.contains("stdout: omitted 8 bytes"));
     let row: serde_json::Value = serde_json::from_str(&lab.run("s1", &["cluster", "status", &id, "--json"])).unwrap();
-    assert_eq!(row["exit_code"], 1);
+    assert_eq!((&row["cause"], &row["exit_code"]), (&"exited".into(), &1.into()));
     let saved = lab.ask("s1", &["cluster", "logs", &id]);
     assert!(saved.status.success());
     assert_eq!(saved.stdout.len(), 64 << 20);
@@ -1869,6 +1881,7 @@ fn missing_required_output_preserves_log_truncation_warnings() {
     assert_eq!(row["state"], "failed");
     let reason = row["reason"].as_str().unwrap();
     assert!(reason.contains("missing required output") && reason.contains(warning), "{row}");
+    assert_eq!((&row["cause"], &row["exit_code"]), (&"missing_output".into(), &serde_json::Value::Null));
 }
 
 impl Lab {
@@ -2315,6 +2328,8 @@ fn build_once_pass_selected_results_to_multiple_workers_and_block_on_failure() {
     assert_eq!(finished.status.code(), Some(1), "{finished:?}");
     let why = lab.run("s1", &["cluster", "status", &missing]);
     assert!(why.contains("failed") && why.contains("no output absent"), "{why}");
+    let row = lab.run("s1", &["cluster", "status", &missing, "--json"]);
+    assert!(row.contains(r#""cause":"missing_dependency""#), "{row}");
     assert_eq!(lab.run("s1", &["cluster", "logs", "-f", &missing]), "");
     lab.run("s1", &["cluster", "cleanup", &build]);
     assert_eq!(lab.status("s1", "blocked").unwrap().state, "blocked");
@@ -4080,7 +4095,10 @@ exec "$dir/original" "$@"
         lab.run("s1", &["cluster", "wait", &a, "--timeout", "25s"]);
         assert_eq!(lab.seen("starts", "a"), 1);
         assert_eq!(lab.ask("s1", &["cluster", "wait", &b, "--timeout", "10s"]).status.code(), Some(2));
-        assert_eq!(lab.status("s1", "b").unwrap(), Status { state: "not started".into(), reason: "canceled".into() });
+        assert_eq!(
+            lab.status("s1", "b").unwrap(),
+            Status { state: "not started".into(), reason: "canceled".into(), cause: "canceled".into() }
+        );
         assert_eq!(lab.seen("starts", "b"), 0);
     }
 }

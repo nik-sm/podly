@@ -18,14 +18,14 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 
 use super::{
-    Job, Journal, Membership, Store,
+    Cause, End, Job, Journal, Membership, Message, Store,
     container::{Containers, Prepared, Stream},
     files::{Files, almost_full, remove_all},
     link::ask,
     serve::{Moving, Reply, Request, Sync},
     step,
     store::shorten,
-    transfer::{Delivery, Finished, stage},
+    transfer::{Finished, Sender, stage},
     volume::{Probe, Volume},
 };
 
@@ -55,7 +55,7 @@ pub struct Worker {
     files: Arc<Files>,
     /// Jobs that are not started yet, because their files are still on the way.
     preparing: HashMap<String, Preparing>,
-    delivery: Delivery,
+    delivery: Sender,
     capacity: super::placement::Capacity,
     probe: Probe,
     monitor: super::metrics::Monitor,
@@ -180,7 +180,7 @@ impl Worker {
             remove_all(&path)?;
         }
         let files = Arc::new(Files::open(&folder.join("files"), false)?);
-        let delivery = Delivery::start(containers.clone(), server.clone());
+        let delivery = Sender::start(containers.clone(), server.clone());
         let (seen, canceled, helpers, stopping) = (0, HashSet::new(), Vec::new(), HashMap::new());
         let (sent, problems) = (HashMap::new(), HashMap::new());
         Ok(Self {
@@ -331,8 +331,9 @@ impl Worker {
                         let root = self.containers.job(&job.id).join("files/output");
                         for name in &spec.required {
                             if !super::after::relative(name) || !regular_output(&root, name) {
-                                gone.end = gone.end.failed_after(format!(
-                                    "missing required output file output/{name}. Give --require-output a regular file path relative to output/"
+                                gone.end = gone.end.then(End::failed(
+                                    Cause::MissingOutput,
+                                    format!("missing required output file output/{name}. Give --require-output a regular file path relative to output/"),
                                 ));
                                 break;
                             }
@@ -353,16 +354,16 @@ impl Worker {
                     self.outputs.push_back(Finished { id: job.id, required });
                 }
                 Ok(None) if !self.stopping.contains_key(&job.id) => {
-                    let why = if self.mode == Mode::Cancel || self.canceled.contains(&job.id) {
-                        "canceled"
+                    let (cause, why) = if self.mode == Mode::Cancel || self.canceled.contains(&job.id) {
+                        (Cause::Canceled, "canceled")
                     } else if self.sizes.exceeded.contains(&job.id) {
-                        "shared output exceeded its limit"
+                        (Cause::Other, super::volume::TOO_LARGE)
                     } else if self.containers.overdue(&job).unwrap_or(false) {
-                        "stopped at its time limit"
+                        (Cause::TimedOut, super::container::LATE)
                     } else {
                         continue;
                     };
-                    self.stopping.insert(job.id.clone(), self.containers.stop(&job.id, why)?);
+                    self.stopping.insert(job.id.clone(), self.containers.stop(&job.id, &End::failed(cause, why))?);
                 }
                 Ok(None) => {}
                 Err(error) => problem = Err(error.context(format!("cannot tell what became of job {}", job.id))),
@@ -497,10 +498,10 @@ impl Worker {
             return Ok(());
         }
         if self.mode == Mode::Cancel || job.canceled {
-            return self.refuse(job, "canceled");
+            return self.refuse(job, Cause::Canceled, "canceled");
         }
         if !self.fits_here(job)? {
-            return self.refuse(job, "the job exceeds the resources offered by this worker");
+            return self.refuse(job, Cause::Other, "the job exceeds the resources offered by this worker");
         }
         let canceled = Arc::new(AtomicBool::new(false));
         let (containers, files, mut server) = (self.containers.clone(), self.files.clone(), self.server.clone());
@@ -519,11 +520,8 @@ impl Worker {
         for id in ready.map(|(id, _)| id.clone()).collect::<Vec<_>>() {
             let Some(Preparing { job, canceled, thread, progress }) = self.preparing.remove(&id) else { continue };
             let result = thread.join().unwrap_or_else(|_| Err(anyhow!("podly failed to prepare the job")));
-            let prepared = match result {
-                _ if canceled.load(Ordering::Relaxed) => Err(anyhow!("canceled")),
-                result => result,
-            };
-            match prepared {
+            match result {
+                _ if canceled.load(Ordering::Relaxed) => self.refuse(&job, Cause::Canceled, "canceled")?,
                 Ok(prepared) => {
                     if progress.lock().fetched_image {
                         self.monitor.builds.fetched_images += 1;
@@ -532,15 +530,19 @@ impl Worker {
                     }
                     self.start(&job, prepared)?;
                 }
-                Err(why) => self.refuse(&job, &format!("{why:#}"))?,
+                Err(why) => {
+                    let missing = why.is::<super::transfer::NoDependency>();
+                    let cause = if missing { Cause::MissingDependency } else { Cause::Other };
+                    self.refuse(&job, cause, format!("{why:#}"))?;
+                }
             }
         }
         Ok(())
     }
 
-    fn refuse(&mut self, job: &Job, why: &str) -> Result<()> {
+    fn refuse(&mut self, job: &Job, cause: Cause, why: impl Into<Message>) -> Result<()> {
         self.canceled.remove(&job.id);
-        if self.journal.refuse(job, why)? {
+        if self.journal.refuse(job, cause, why)? {
             self.news.push_back((true, job.id.clone()));
         }
         remove_all(&self.containers.job(&job.id))
@@ -560,7 +562,10 @@ impl Worker {
                     self.helpers.push(child);
                     step("launched");
                 }
-                Err(error) => super::container::note_stop(&self.containers.job(&job.id), &format!("{error:#}"))?,
+                Err(error) => super::container::note_stop(
+                    &self.containers.job(&job.id),
+                    &End::failed(Cause::Other, format!("{error:#}")),
+                )?,
             }
         }
         Ok(())

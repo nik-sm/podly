@@ -388,7 +388,7 @@ fn only_the_last_success_on_the_same_worker_is_reusable() -> Result<()> {
         let mut job = server.previous_build(key)?.unwrap();
         assert_eq!(job.id, jobs[n].id);
         assert_eq!(job.worker.as_deref(), Some(worker));
-        job.end = Some(End { outcome, reason: String::new() });
+        job.end = Some(End::test(outcome));
         server.learn(&[job], &[worker.to_owned()])?;
         assert!(server.assign_build(&jobs[n + 1], next, vec![], key, &mut Default::default())?);
         assert_eq!(server.reuse(&jobs[n + 1].id)?, reuse.then(|| jobs[n].id.clone()));
@@ -398,7 +398,7 @@ fn only_the_last_success_on_the_same_worker_is_reusable() -> Result<()> {
     assert!(server.reuse(&jobs[5].id)?.is_none());
     // The original worker returns with no journal entry for its old grant.
     let mut newer = server.previous_build(key)?.unwrap();
-    newer.end = Some(End { outcome: Outcome::Succeeded, reason: String::new() });
+    newer.end = Some(End::test(Outcome::Succeeded));
     server.learn(&[newer], &["b".into()])?;
     server.add("a", "oak", Role::Machine)?;
     assert_eq!(server.held(&["a".into()], &[])?[0].id, jobs[4].id);

@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Params, params};
 
 use super::Job;
 
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 
 /// The triggers hold even if the rest of podly has a mistake.
 const SCHEMA: &str = r#"
@@ -268,7 +268,7 @@ fn pages_count_escaped_bytes_and_always_return_the_first_record() {
 #[test]
 fn unsupported_databases_remain_untouched() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    for version in [0, 1, 2, 3, VERSION + 1] {
+    for version in (0..VERSION).chain([VERSION + 1]) {
         let path = dir.path().join(format!("{version}.db"));
         let db = Connection::open(&path)?;
         db.execute_batch("CREATE TABLE jobs (id TEXT)")?;

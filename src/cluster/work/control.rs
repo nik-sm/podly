@@ -137,7 +137,7 @@ pub(crate) fn stop(dir: &Path, drain: bool, wait: bool) -> Result<()> {
             for job in &open {
                 let folder = jobs.join(&job.id);
                 while Containers::look_in(&folder, &job.id)?.is_none() {
-                    Containers::stop_in(&folder, &job.id, "canceled")?.wait()?;
+                    Containers::stop_in(&folder, &job.id, &End::failed(Cause::Canceled, "canceled"))?.wait()?;
                     thread::sleep(TICK);
                 }
             }
@@ -187,7 +187,7 @@ fn withdraw(dir: &Path, journal: &mut Journal, mode: Mode) -> Result<()> {
         news = Vec::new();
         for job in jobs {
             if mode == Mode::Cancel {
-                journal.refuse(&job, "canceled")?;
+                journal.refuse(&job, Cause::Canceled, "canceled")?;
             }
             let record = journal.store().get(&job.id)?.context("an assigned job still needs to run for the drain")?;
             news.push(record);

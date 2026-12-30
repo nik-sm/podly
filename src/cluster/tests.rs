@@ -199,11 +199,9 @@ fn granted(origin: usize, token: usize) -> Job {
 fn ask_worker(journal: &mut Journal, call: Call) -> bool {
     match call {
         Call::Accept(origin, token) => journal.accept(&granted(origin, token)).unwrap().is_some(),
-        Call::Refuse(origin, token) => journal.refuse(&granted(origin, token), "").unwrap(),
-        Call::GiveUp => journal.give_up(Permit { job: ID.into() }, "").is_ok(),
-        Call::Finish(outcome) => {
-            journal.finish(Gone { job: ID.into(), end: End { outcome, reason: String::new() } }).is_ok()
-        }
+        Call::Refuse(origin, token) => journal.refuse(&granted(origin, token), Cause::Canceled, "canceled").unwrap(),
+        Call::GiveUp => journal.give_up(Permit { job: ID.into() }).is_ok(),
+        Call::Finish(outcome) => journal.finish(Gone { job: ID.into(), end: End::test(outcome) }).is_ok(),
         _ => panic!("not for a worker"),
     }
 }
@@ -355,16 +353,19 @@ fn two_workers_reach_the_states_of_the_model() {
 #[test]
 fn a_refused_job_is_over() -> Result<()> {
     let mut worker = journal(memory(), 0..1);
-    assert!(!worker.refuse(&granted(0, 1), "no GPU")?, "granted to somebody else");
-    assert!(worker.refuse(&granted(0, 0), "no GPU")? && !worker.refuse(&granted(0, 0), "again")?);
-    assert_eq!(worker.store().jobs()?, [Job { end: Some(End::not_started("no GPU")), ..granted(0, 0) }]);
+    assert!(!worker.refuse(&granted(0, 1), Cause::Other, "no GPU")?, "granted to somebody else");
+    assert!(
+        worker.refuse(&granted(0, 0), Cause::Other, "no GPU")?
+            && !worker.refuse(&granted(0, 0), Cause::Other, "again")?
+    );
+    assert_eq!(worker.store().jobs()?, [Job { end: Some(End::not_started(Cause::Other, "no GPU")), ..granted(0, 0) }]);
     assert!(worker.accept(&granted(0, 0))?.is_none());
     let mut worker = journal(memory(), 0..1);
     let permit = worker.accept(&granted(0, 0))?.unwrap();
-    let guess = Gone { job: ID.into(), end: End::not_started("no process") };
+    let guess = Gone { job: ID.into(), end: End::not_started(Cause::Other, "no process") };
     assert!(worker.finish(guess).is_err(), "nobody can know this");
-    worker.give_up(permit, "canceled")?;
-    assert_eq!(worker.store().get(ID)?.unwrap().end, Some(End::not_started("canceled")));
+    worker.give_up(permit)?;
+    assert_eq!(worker.store().get(ID)?.unwrap().end, Some(End::canceled()));
     Ok(())
 }
 
@@ -396,7 +397,7 @@ fn a_folder_has_one_user_and_remembers_everything() -> Result<()> {
 #[test]
 fn the_database_refuses_what_must_never_happen() -> Result<()> {
     let mut store = memory();
-    let end = Some(End::not_started(""));
+    let end = Some(End::test(Outcome::NotStarted));
     let job = Job { project: "game".into(), devices: vec![2], producers: vec!["x".into()], end, ..granted(0, 0) };
     store.put(&job)?;
     store.put(&Job { canceled: true, ..job.clone() })?;
@@ -454,12 +455,12 @@ fn a_restored_server_notices_that_it_forgot_something() -> Result<()> {
 #[test]
 fn records_that_contradict_each_other_are_refused() -> Result<()> {
     let mut store = memory();
-    let known = Job { end: Some(End::failed("")), ..granted(0, 0) };
+    let known = Job { end: Some(End::test(Outcome::Failed)), ..granted(0, 0) };
     store.copy(std::slice::from_ref(&known))?;
     for news in [
         Job { server: "other".into(), ..known.clone() },
         Job { worker: Some("other".into()), ..known.clone() },
-        Job { end: Some(End::not_started("")), ..known.clone() },
+        Job { end: Some(End::test(Outcome::NotStarted)), ..known.clone() },
     ] {
         assert!(store.copy(std::slice::from_ref(&news)).is_err(), "{news:?}");
         assert_eq!(store.jobs()?, std::slice::from_ref(&known));
@@ -473,7 +474,7 @@ fn records_that_contradict_each_other_are_refused() -> Result<()> {
 #[test]
 fn only_the_worker_of_a_job_says_how_it_ended() -> Result<()> {
     let (me, other) = (["me".to_owned()], ["other".to_owned()]);
-    let end = Some(End { outcome: Outcome::Succeeded, reason: String::new() });
+    let end = Some(End::test(Outcome::Succeeded));
     // The first job was granted by this server, the second one by an old one.
     for origin in 0..2 {
         let mut server = server(memory(), 0);
@@ -494,7 +495,7 @@ fn copies_forget_the_command_of_a_job_that_is_over() -> Result<()> {
     let job = Job { spec: "secret".into(), ..granted(0, 0) };
     copy.copy(std::slice::from_ref(&job))?;
     assert_eq!(copy.get(ID)?.unwrap().spec, "secret", "somebody may have to start it again");
-    copy.copy(&[Job { end: Some(End::failed("")), ..job.clone() }])?;
+    copy.copy(&[Job { end: Some(End::test(Outcome::Failed)), ..job.clone() }])?;
     assert_eq!(copy.get(ID)?.unwrap().spec, "");
     copy.copy(std::slice::from_ref(&job))?;
     assert_eq!(copy.get(ID)?.unwrap().spec, "");
@@ -643,19 +644,25 @@ fn replacement_chain_keeps_place_and_never_redirects_a_started_job() -> anyhow::
     s.grant("newer", "node")?;
     assert!(s.replace(me, "bad", "newer", &spec("")).is_err());
     let mut record = s.latest("a")?;
-    record.end = Some(End::failed("error"));
+    record.end = Some(End::failed(Cause::Other, "error"));
     s.store.put(&record)?;
     assert_eq!(s.pending(&waiting.after, None)?, Some(Blocked("newer".into())));
     s.replace(me, "fixed", "newer", &spec(""))?;
     assert_eq!(order(&s), ["b", "c", "d", "fixed"]);
     let mut record = s.latest("a")?;
-    record.end = Some(End { outcome: Outcome::Succeeded, reason: String::new() });
+    record.end = Some(End::test(Outcome::Succeeded));
     s.store.put(&record)?;
     assert!(s.replace(me, "bad", "fixed", &spec("")).is_err());
     assert_eq!(s.pending(&spec("a").after, None)?, None);
     assert_eq!(s.pending(&spec("a/file").after, None)?, Some(Waiting("fixed".into())));
     let list = files::Content { hash: "hash".into(), size: 23 };
-    s.deliver(&Results { job: "fixed".into(), list: Some(list.clone()), bytes: 0, files: 0, problem: String::new() })?;
+    s.deliver(&Results {
+        job: "fixed".into(),
+        list: Some(list.clone()),
+        bytes: 0,
+        files: 0,
+        report: Report::default(),
+    })?;
     assert_eq!(s.pending(&spec("a/file").after, None)?, None);
     assert_eq!(s.sources("b")?, [("fixed".to_owned(), list.clone())]);
     s.grant("b", "node")?;
@@ -808,7 +815,7 @@ fn recovered_workspaces_are_occupied_until_the_original_build_ends() -> Result<(
     s.submit(SERVERS[1], "new", &spec)?;
     let next = s.latest("new")?;
     assert!(!s.assign_build(&next, "current", vec![], &key, &mut Default::default())?);
-    old.end = Some(End { outcome: Outcome::Succeeded, reason: "done".into() });
+    old.end = Some(End::test(Outcome::Succeeded));
     s.learn(&[old], &ids)?;
     assert!(s.assign_build(&next, "current", vec![], &key, &mut Default::default())?);
     assert_eq!(s.reuse("new")?, None);
@@ -919,7 +926,7 @@ fn wait_checks_every_unassigned_producer_and_skips_granted_ones() -> Result<()> 
     assert!(s.grant("new", "node")?);
     assert_eq!(pending(&s, "old")?, Some(Waiting("new".into())));
     let mut done = s.latest("new")?;
-    done.end = Some(End { outcome: Outcome::Succeeded, reason: String::new() });
+    done.end = Some(End::test(Outcome::Succeeded));
     s.store.put(&done)?;
     assert_eq!(pending(&s, "old/file")?, Some(Waiting("new".into())));
     assert_eq!(pending(&s, "old")?, None);
@@ -969,7 +976,7 @@ fn recovery_keeps_the_project_and_the_producers_used_at_assignment() -> Result<(
     next.replace(SERVERS[1], "new", "a", &replacement)?;
     assert_eq!(next.producer(&next.latest("b")?, 0, "a")?, "x");
     let mut copy = memory();
-    copy.copy(&[Job { end: Some(End::failed("build")), ..assigned.clone() }])?;
+    copy.copy(&[Job { end: Some(End::failed(Cause::Other, "build")), ..assigned.clone() }])?;
     let reduced = copy.get("b")?.unwrap();
     assert!(reduced.spec.is_empty());
     assert_eq!(reduced.project, "game");
@@ -1005,9 +1012,9 @@ fn removal_blocks_existing_grants_as_producers_but_never_rewrites_their_inputs()
     let list = files::Content { hash: "hash".into(), size: 42 };
     let finish = |s: &mut Server, id: &str| -> Result<()> {
         let mut job = s.latest(id)?;
-        job.end = Some(End { outcome: Outcome::Succeeded, reason: String::new() });
+        job.end = Some(End::test(Outcome::Succeeded));
         s.store.put(&job)?;
-        s.deliver(&Results { job: id.into(), list: Some(list.clone()), files: 1, bytes: 42, problem: String::new() })
+        s.deliver(&Results { job: id.into(), list: Some(list.clone()), files: 1, bytes: 42, report: Report::default() })
     };
     for (id, worker) in [("old", "former"), ("current", "current"), ("healthy", "other"), ("late", "current")] {
         s.submit(&key.id, id, &serde_json::to_string(&project)?)?;

@@ -319,7 +319,7 @@ impl Server {
         };
         self.store.together(|store| {
             if queued {
-                old.end = Some(super::End::not_started("replaced"));
+                old.end = Some(super::End::not_started(super::Cause::Other, "replaced"));
                 store.put(&old)?;
             } else if old.end.is_none() {
                 // A recovered queue entry can predate the assignment. Keep

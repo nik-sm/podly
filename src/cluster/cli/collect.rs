@@ -72,8 +72,11 @@ impl Client {
             let state = line.results.as_ref().map(|results| results.state);
             ensure!(state != Some("lost"), "the results of job {id} are not on this server");
             // Only what is new, and no more than one line for each state.
-            let text = if state == Some("moving") { "copying the results to the server".into() } else { line.reason };
-            let text = if text.is_empty() { line.state.into() } else { text };
+            let text = match state {
+                Some("moving") => "copying the results to the server".into(),
+                _ if line.reason.is_empty() => line.state.into(),
+                _ => line.reason.to_string(),
+            };
             if text != told && stderr().is_terminal() {
                 notice(format_args!("job {id}: {text}"));
                 told = text;
@@ -83,9 +86,9 @@ impl Client {
             ensure!(deadline.is_none_or(|end| Instant::now() < end), "collection timed out");
         };
         ensure!(
-            results.problem != crate::cluster::server::LOST_RESULTS,
+            results.report.delivery != Delivery::Lost,
             "the results of job {id} are not on this server. {}",
-            results.problem
+            results.report.problem
         );
         let list = results.list.with_context(|| format!("the files of job {id} are deleted"))?;
         self.fetch(&list, folder, only, deadline)?;
@@ -96,8 +99,8 @@ impl Client {
         if line.invalidated {
             notice(format_args!("job {id}: {}", line.warning()));
         }
-        if !results.problem.is_empty() {
-            notice(format_args!("job {id}: {}", results.problem));
+        if !results.report.problem.is_empty() {
+            notice(format_args!("job {id}: {}", results.report.problem));
         }
         if failed {
             notice(format_args!(
@@ -107,7 +110,7 @@ impl Client {
                 folder.display()
             ));
         }
-        Ok(i32::from(failed || results.problem.starts_with(crate::cluster::transfer::INCOMPLETE)))
+        Ok(i32::from(failed || results.report.delivery == Delivery::Incomplete))
     }
 
     /// Get files from the server into a new folder, which appears when it is complete.

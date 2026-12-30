@@ -15,7 +15,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Job, Member, Membership, Results, Role, Server,
+    Delivery, Job, Member, Membership, Report, Results, Role, Server,
     container::{LONGEST_OUTPUT, Spec, Stream},
     digest,
     files::{Content, Files, Part, almost_full},
@@ -93,7 +93,7 @@ pub enum Request {
     Deliver {
         job: String,
         list: Content,
-        problem: String,
+        report: Report,
     },
     Submit {
         preview: bool,
@@ -626,7 +626,7 @@ impl Service {
                 }
             }
             Request::Get(parts) => return Ok((Reply::Output, self.files.get(&parts)?)),
-            Request::Deliver { job, list, problem } => self.deliver(member, job, list, problem)?,
+            Request::Deliver { job, list, report } => self.deliver(member, job, list, report)?,
             Request::SetLimit { gb } => {
                 ensure!(self.volume.is_some(), "this cluster has no shared volume");
                 ensure!(gb > 0, "the limit must be positive");
@@ -791,7 +791,7 @@ impl Service {
                     && let Some(result) = owner.results(&upstream.id)?
                 {
                     ensure!(
-                        result.problem != super::server::LOST_RESULTS,
+                        result.report.delivery != Delivery::Lost,
                         "the upstream files of {} were lost with the previous server",
                         upstream.id
                     );
@@ -917,7 +917,11 @@ impl Service {
                 list: None,
                 files: 0,
                 bytes: 0,
-                problem: super::server::LOST_RESULTS.into(),
+                report: Report {
+                    delivery: Delivery::Lost,
+                    problem: "the worker already returned these files to the previous server".into(),
+                    ..Default::default()
+                },
             })?;
         }
         if sync.news.iter().any(|job| job.end.is_some()) {
@@ -1123,7 +1127,7 @@ impl Service {
     }
 
     /// The worker deletes its copy after this. So everything must be here.
-    fn deliver(&self, member: &Member, job: String, list: Content, problem: String) -> Result<Reply> {
+    fn deliver(&self, member: &Member, job: String, list: Content, report: Report) -> Result<Reply> {
         let _using = self.using.read();
         {
             let server = self.server.lock();
@@ -1140,7 +1144,7 @@ impl Service {
         if !spec.project.is_empty() {
             self.remember(&spec.project, tree.contents().into_iter().chain([&list]))?;
         }
-        self.server.lock().deliver(&Results { job, list: Some(list), files, bytes, problem })?;
+        self.server.lock().deliver(&Results { job, list: Some(list), files, bytes, report })?;
         step("delivered");
         Ok(Reply::Done)
     }

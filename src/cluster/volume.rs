@@ -12,9 +12,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::{check_id, secret};
+use super::{Cause, End, check_id, secret};
 
 const MARKER: &str = ".podly-volume";
+pub(super) const TOO_LARGE: &str = "shared output exceeded its limit";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Volume {
@@ -275,8 +276,10 @@ impl Sizes {
         let (mut gone, task) = self.finishing.remove(id)?;
         match task.join().unwrap_or_else(|_| Err(anyhow::anyhow!("size check failed"))) {
             Ok(false) => {}
-            Ok(true) => gone.end = gone.end.failed_after("shared output exceeded its limit"),
-            Err(error) => gone.end = gone.end.failed_after(format!("cannot check shared output: {error:#}")),
+            Ok(true) => gone.end = gone.end.then(End::failed(Cause::Other, TOO_LARGE)),
+            Err(error) => {
+                gone.end = gone.end.then(End::failed(Cause::Other, format!("cannot check shared output: {error:#}")))
+            }
         }
         Some(gone)
     }
@@ -414,8 +417,8 @@ fn periodic_and_final_scans_agree_with_the_shared_output_model() -> Result<()> {
                 sizes.check(std::slice::from_ref(&job));
                 assert_eq!(sizes.exceeded.contains("job"), early.is_some_and(|bytes| bytes > LIMIT));
             }
-            let warning = "stderr: omitted 127 bytes in the middle";
-            let end = End { outcome: Outcome::Succeeded, reason: format!("exit code 0, {warning}") };
+            let logs = super::Message::from("stderr: omitted 127 bytes in the middle");
+            let end = End { logs: logs.clone(), ..End::exited(0) };
             let gone = Gone { job: job.id.clone(), end };
             sizes.finish(&job, gone, 1);
             let result = loop {
@@ -425,14 +428,14 @@ fn periodic_and_final_scans_agree_with_the_shared_output_model() -> Result<()> {
                 ensure!(start.elapsed() < Duration::from_secs(5), "final scan stalled");
                 thread::sleep(Duration::from_millis(1));
             };
-            assert!(result.end.reason.ends_with(warning));
+            assert_eq!(result.end.logs, logs);
             if early.is_some_and(|bytes| bytes > LIMIT) || last.is_some_and(|bytes| bytes > LIMIT) {
-                assert_eq!(result.end, End::failed(format!("shared output exceeded its limit, {warning}")));
+                assert_eq!(result.end, End { logs, ..End::failed(Cause::Other, TOO_LARGE) });
             } else if last.is_none() {
-                assert!(result.end.reason.contains("cannot check shared output"));
+                assert!(result.end.message.to_string().contains("cannot check shared output"));
                 assert_eq!(result.end.outcome, Outcome::Failed);
             } else {
-                assert_eq!(result.end.outcome, Outcome::Succeeded);
+                assert_eq!(result.end, End { logs, ..End::exited(0) });
             }
         }
     }

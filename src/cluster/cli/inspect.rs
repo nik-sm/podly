@@ -121,36 +121,37 @@ impl Line {
         };
         match pending {
             Some(Pending::Preferred(worker)) => {
-                self.reason = format!("waiting up to 30 seconds for the previous build on {worker}");
+                self.reason = format!("waiting up to 30 seconds for the previous build on {worker}").into();
             }
             Some(Pending::Waiting(by)) => {
                 self.state = "waiting";
-                self.reason = format!("waiting for {by}");
+                self.reason = format!("waiting for {by}").into();
             }
             Some(Pending::Unmatched { job, requested }) => {
                 self.state = "waiting";
                 self.unmatched = true;
-                self.reason = format!("waiting for {job} ({})", no_match(requested.as_deref()));
+                self.reason = format!("waiting for {job} ({})", no_match(requested.as_deref())).into();
                 return;
             }
             Some(pending) => {
                 if let Some(reason) = pending.blocker() {
                     self.state = "blocked";
-                    self.reason = reason;
+                    self.reason = reason.into();
                 }
                 return;
             }
             None => {
                 let Some(spec) = &self.details else { return };
-                self.reason =
+                let mut reason: String =
                     if let Some(w) = workers.iter().find(|w| w.online && w.reserved_for.as_ref() == Some(&self.id)) {
                         format!("reserving capacity on {}", w.name)
                     } else {
                         "waiting for capacity or earlier jobs".into()
                     };
                 if let Some(name) = &spec.resources.worker {
-                    self.reason.push_str(&format!(" (requested worker {name})"));
+                    reason.push_str(&format!(" (requested worker {name})"));
                 }
+                self.reason = reason.into();
             }
         }
         // This job still needs a grant, even if a producer is running.
@@ -158,15 +159,14 @@ impl Line {
             && !workers.iter().any(|w| w.matches(&spec.resources))
         {
             self.unmatched = true;
-            self.reason = no_match(spec.resources.worker.as_deref());
+            self.reason = no_match(spec.resources.worker.as_deref()).into();
         }
     }
 
     fn code(&self) -> Option<i32> {
         match self.state {
             "succeeded" => Some(0),
-            // The worker may append stdout and stderr diagnostics.
-            "failed" if self.reason.split(", ").next() != Some("canceled") => Some(1),
+            "failed" if self.cause != Some(Cause::Canceled) => Some(1),
             "failed" | "not started" | "lost" => Some(2),
             _ => None,
         }
@@ -317,14 +317,9 @@ impl Client {
             }
             out.flush()?;
             let incomplete = if line.state == "lost" || state == Some("lost") {
-                Some("log delivery is incomplete or unconfirmed. The results are not on this server")
-            } else if let Some(r) = &line.results
-                && (r.problem == crate::cluster::server::INCOMPLETE_LOGS
-                    || crate::cluster::transfer::missing_log(&r.problem, stream))
-            {
-                Some(r.problem.as_str())
+                Some("log delivery is incomplete or unconfirmed. The results are not on this server".into())
             } else {
-                None
+                line.results.as_ref().filter(|r| r.missing_logs.contains(&stream)).map(|r| r.problem.clone())
             };
             if let Some(problem) = incomplete {
                 eprintln!("podly: job {id}: {problem}");
@@ -339,8 +334,8 @@ impl Client {
                 || line.state == "not started"
                 || matches!(state, Some("ready" | "deleted"))
             {
-                if line.reason.contains("omitted") {
-                    eprintln!("{}", line.reason);
+                if !line.logs.is_empty() {
+                    eprintln!("podly: job {id}: {}", line.logs);
                 }
                 return Ok(0);
             }
@@ -370,19 +365,16 @@ pub(super) fn print_lines(lines: &[Line], single: bool, json: bool) -> Result<()
     let rows: Vec<_> = lines
         .iter()
         .map(|line| {
-            let results = line.results.as_ref().map(ResultsLine::text).unwrap_or_default();
-            let details: Vec<_> = [
-                if line.selected == Some(true) { "selected" } else { "" },
-                line.error.as_deref().unwrap_or(&line.reason),
-                line.warning(),
-                results.as_str(),
-            ]
-            .into_iter()
-            .filter(|t| !t.is_empty())
-            .collect();
+            let details = [
+                if line.selected == Some(true) { "selected".into() } else { Message::default() },
+                line.error.clone().map_or_else(|| line.reason.clone(), Message::from),
+                line.warning().into(),
+                line.results.as_ref().map(ResultsLine::text).unwrap_or_default().into(),
+            ];
+            let details = Message::join(&details.each_ref(), ", ");
             let name: String =
                 line.name.as_deref().unwrap_or_default().chars().filter(|c| !c.is_control()).take(48).collect();
-            [line.id.clone(), name, line.state.into(), line.worker.clone().unwrap_or_default(), details.join(", ")]
+            [line.id.clone(), name, line.state.into(), line.worker.clone().unwrap_or_default(), details.to_string()]
         })
         .collect();
     print_table(["JOB", "NAME", "STATE", "WORKER", "DETAILS"], &rows);

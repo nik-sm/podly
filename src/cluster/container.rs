@@ -27,7 +27,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    End, Gone, Job, Outcome, Permit,
+    Cause, End, Gone, Job, Message, Outcome, Permit,
     files::{Content, Files, Tree, remove_all},
     volume::Volume,
 };
@@ -85,7 +85,7 @@ pub struct Containers {
     /// - `lock`: held while anything may start or run the container
     /// - `stdout`, `stderr`: the output of the job
     /// - `result`: how `podman run` ended
-    /// - `stopped`: why the worker ended the job
+    /// - `stopped`: how it ends if the worker or its time limit stops it
     pub folder: PathBuf,
     pub image: String,
     pub oci_runtime: Option<&'static str>,
@@ -273,11 +273,11 @@ impl Containers {
 
     /// End a job. Repeat this until `look` says that it is over, because the
     /// container may not exist yet.
-    pub fn stop(&self, id: &str, why: &str) -> Result<Child> {
+    pub fn stop(&self, id: &str, why: &End) -> Result<Child> {
         Self::stop_in(&self.job(id), id, why)
     }
 
-    pub(super) fn stop_in(folder: &Path, id: &str, why: &str) -> Result<Child> {
+    pub(super) fn stop_in(folder: &Path, id: &str, why: &End) -> Result<Child> {
         note_stop(folder, why)?;
         let mut remove = Command::new("podman");
         remove.args(["rm", "--force", "--time=10", &name(id)]);
@@ -334,7 +334,7 @@ impl Containers {
                 break gone.end;
             }
             if self.overdue(&job)? {
-                self.stop(&id, "Podman does not return")?.wait()?;
+                self.stop(&id, &End::failed(Cause::Other, "Podman does not return"))?.wait()?;
             }
         };
         helper.wait()?;
@@ -346,9 +346,9 @@ impl Containers {
         // a power failure. Require the test's own line and retain the warning.
         let diagnostics = err.strip_suffix("error output\n");
         ensure!(
-            end == End::failed("exit code 7") && out == expected && diagnostics.is_some(),
+            end == End::exited(7) && out == expected && diagnostics.is_some(),
             "Podman failed the container check ({})\n{out}{err}",
-            end.reason
+            end.text()
         );
         if let Some(message) = diagnostics.filter(|s| !s.is_empty()) {
             eprintln!("Podman reported during the startup check: {message:?}");
@@ -403,36 +403,31 @@ exit 7
 "#;
 
 impl End {
-    /// A stop or a failed output check overrides the process exit, but the
-    /// stream diagnostics appended by `run` still describe the saved logs.
-    pub(super) fn failed_after(&self, reason: impl Into<String>) -> Self {
-        let mut failure = Self::failed(reason);
-        if let Some((_, warnings)) = self.reason.split_once(", ")
-            && (warnings.starts_with("stdout: ") || warnings.starts_with("stderr: "))
-        {
-            failure.reason.push_str(", ");
-            failure.reason.push_str(warnings);
-        }
-        failure
+    /// Everything that people should know.
+    pub fn text(&self) -> Message {
+        Message::join(&[&self.message, &self.logs], ", ")
     }
 }
 
 fn recorded_end(folder: &Path) -> Result<End> {
     let result = match fs::read_to_string(folder.join("result")) {
         Ok(text) => serde_json::from_str::<End>(&text).context("damaged result"),
-        Err(_) => Ok(End::failed("the machine or its Podman stopped")),
+        Err(_) => Ok(End::failed(Cause::Other, "the machine or its Podman stopped")),
     };
-    match (fs::read_to_string(folder.join("stopped")), result) {
-        (Ok(why), Ok(end)) => Ok(end.failed_after(why)),
-        (Ok(why), Err(_)) => Ok(End::failed(why)),
-        (Err(_), result) => result,
-    }
+    let Ok(stopped) = fs::read_to_string(folder.join("stopped")) else { return result };
+    let stopped = serde_json::from_str::<End>(&stopped).context("damaged stop request")?;
+    Ok(match result {
+        Ok(end) => end.then(stopped),
+        Err(_) => stopped,
+    })
 }
 
+pub(super) const LATE: &str = "stopped at its time limit";
+
 /// The first reason counts, and none if the job ended just in time.
-pub(super) fn note_stop(folder: &Path, why: &str) -> Result<()> {
+pub(super) fn note_stop(folder: &Path, why: &End) -> Result<()> {
     if !folder.join("result").exists() && !folder.join("stopped").exists() {
-        fs::write(folder.join("stopped"), why)?;
+        fs::write(folder.join("stopped"), serde_json::to_vec(why)?)?;
     }
     Ok(())
 }
@@ -515,8 +510,9 @@ pub fn help(folder: &Path, args: &[String], stop: &AtomicBool, limit: Option<u32
             let left = Duration::from_secs_f64((started + f64::from(seconds) - uptime()?).max(0.0));
             scope.spawn(move || {
                 let mut delay = left;
+                let late = End::failed(Cause::TimedOut, LATE);
                 while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(delay) {
-                    let _ = note_stop(folder, "stopped at its time limit");
+                    let _ = note_stop(folder, &late);
                     let _ = podman(&["rm", "--force", "--time=0", &name(id)]);
                     delay = Duration::from_millis(100);
                 }
@@ -526,12 +522,12 @@ pub fn help(folder: &Path, args: &[String], stop: &AtomicBool, limit: Option<u32
         drop(done);
         end
     })
-    .unwrap_or_else(|error| End::failed(format!("{error:#}")));
+    .unwrap_or_else(|error| End::failed(Cause::Other, format!("{error:#}")));
     // Keep the potentially long flush off the worker's supervision loop.
     if end.outcome == Outcome::Succeeded
         && let Err(error) = super::files::sync_results(folder)
     {
-        end = end.failed_after(format!("cannot save job results: {error:#}"));
+        end = end.then(End::failed(Cause::Other, format!("cannot save job results: {error:#}")));
     }
     super::step(&format!("ended {id}"));
     let mut file = File::create(folder.join("result.new"))?;
@@ -560,20 +556,22 @@ fn run(folder: &Path, args: &[String], stop: &AtomicBool) -> Result<End> {
     let status = podman.wait()?;
     let mut end = match status.code() {
         // The machine shuts down. A job can react with exit code 0.
-        _ if stop.load(Ordering::Acquire) => End::failed("interrupted"),
-        Some(0) => End { outcome: Outcome::Succeeded, reason: "exit code 0".into() },
-        Some(code) => End::failed(format!("exit code {code}")),
-        None => End::failed("Podman was killed"),
+        _ if stop.load(Ordering::Acquire) => End::failed(Cause::Other, "interrupted"),
+        Some(code) => End::exited(code),
+        None => End::failed(Cause::Other, "Podman was killed"),
     };
     for (stream, result) in saved {
-        match result {
-            Ok(0) => {}
-            Ok(n) => end.reason.push_str(&format!(", {stream}: omitted {n} bytes in the middle")),
+        let lack = match result {
+            Ok(0) => continue,
+            Ok(n) => format!("{stream}: omitted {n} bytes in the middle"),
             Err(error) => {
-                end.outcome = Outcome::Failed;
-                end.reason.push_str(&format!(", {stream}: {error:#}"));
+                if end.outcome == Outcome::Succeeded {
+                    end = end.then(End::failed(Cause::Other, "cannot save the output"));
+                }
+                format!("{stream}: {error:#}")
             }
-        }
+        };
+        end.logs = Message::join(&[&end.logs, &lack.into()], ", ");
     }
     Ok(end)
 }
@@ -707,29 +705,30 @@ mod tests {
     #[test]
     fn the_first_reason_to_stop_a_job_counts() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let noted = || fs::read_to_string(dir.path().join("stopped")).ok();
-        note_stop(dir.path(), "canceled")?;
-        note_stop(dir.path(), "late")?;
-        assert_eq!(noted().as_deref(), Some("canceled"));
-        fs::remove_file(dir.path().join("stopped"))?;
-        fs::write(dir.path().join("result"), "")?;
-        note_stop(dir.path(), "canceled")?;
-        assert_eq!(noted(), None, "it ended just in time");
+        let folder = dir.path();
+        let (canceled, late) = (End::failed(Cause::Canceled, "canceled"), End::failed(Cause::TimedOut, LATE));
+        note_stop(folder, &canceled)?;
+        note_stop(folder, &late)?;
+        assert_eq!(recorded_end(folder)?, canceled);
+        fs::remove_file(folder.join("stopped"))?;
+        fs::write(folder.join("result"), serde_json::to_vec(&End::exited(0))?)?;
+        note_stop(folder, &canceled)?;
+        assert_eq!(recorded_end(folder)?, End::exited(0), "it ended just in time");
         Ok(())
     }
 
     #[test]
-    fn a_stop_preserves_both_stream_warnings_if_the_helper_saved_them() -> Result<()> {
+    fn a_stop_keeps_what_the_helper_says_about_the_logs() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let folder = dir.path();
-        note_stop(folder, "canceled")?;
-        assert_eq!(recorded_end(folder)?, End::failed("canceled"));
-        let warnings = "stdout: omitted 7 bytes in the middle, stderr: omitted 3 bytes in the middle";
-        let end = End::failed(format!("exit code 137, {warnings}"));
-        fs::write(folder.join("result"), serde_json::to_vec(&end)?)?;
-        assert_eq!(recorded_end(folder)?, End::failed(format!("canceled, {warnings}")));
+        let canceled = End::failed(Cause::Canceled, "canceled");
+        note_stop(folder, &canceled)?;
+        let logs = Message::from("stdout: omitted 7 bytes in the middle, stderr: omitted 3 bytes in the middle");
+        fs::write(folder.join("result"), serde_json::to_vec(&End { logs: logs.clone(), ..End::exited(137) })?)?;
+        assert_eq!(recorded_end(folder)?, End { logs: logs.clone(), ..canceled.clone() });
+        assert_eq!(recorded_end(folder)?.text().to_string(), format!("canceled, {logs}"));
         fs::write(folder.join("result"), b"")?;
-        assert_eq!(recorded_end(folder)?, End::failed("canceled"));
+        assert_eq!(recorded_end(folder)?, canceled);
         fs::remove_file(folder.join("stopped"))?;
         assert!(recorded_end(folder).is_err());
         Ok(())

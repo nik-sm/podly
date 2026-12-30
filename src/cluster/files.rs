@@ -694,15 +694,14 @@ pub(super) fn sync_results(job: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) const INVALID_OUTPUT: &str = "output/ is not a directory";
-
 /// Find everything that a job left in this folder. The second list says what
-/// cannot be sent. Nothing may be running there any more.
-pub fn results(folder: &Path) -> Result<(Capture, Vec<String>)> {
+/// cannot be sent. Without a real folder there is nothing to send at all.
+/// Nothing may be running there any more.
+pub fn results(folder: &Path) -> Result<Option<(Capture, Vec<String>)>> {
     let (mut capture, mut problems, mut files) = (Capture::default(), Vec::new(), Vec::new());
-    let Some(kind) = output_type(folder)? else { return Ok((capture, problems)) };
+    let Some(kind) = output_type(folder)? else { return Ok(Some((capture, problems))) };
     if !kind.is_dir() {
-        return Ok((capture, vec![INVALID_OUTPUT.into()]));
+        return Ok(None);
     }
     open_folders(folder, false)?;
     for entry in walkdir::WalkDir::new(folder).min_depth(1).sort_by_file_name() {
@@ -728,7 +727,7 @@ pub fn results(folder: &Path) -> Result<(Capture, Vec<String>)> {
         }
     }
     capture.add(files)?;
-    Ok((capture, problems))
+    Ok(Some((capture, problems)))
 }
 
 #[cfg(test)]
@@ -942,7 +941,7 @@ mod tests {
             let file = folder.path().join("app");
             fs::write(&file, "code").unwrap();
             fs::set_permissions(&file, fs::Permissions::from_mode(before)).unwrap();
-            let (capture, problems) = results(folder.path()).unwrap();
+            let (capture, problems) = results(folder.path()).unwrap().unwrap();
             assert!(problems.is_empty());
             assert_eq!(file.metadata().unwrap().mode() & 0o777, after);
             assert_eq!(capture.tree.0["app"], Entry::File { content: content(b"code"), run });
@@ -966,7 +965,7 @@ mod tests {
         fs::set_permissions(folder.join("deep"), fs::Permissions::from_mode(0o000)).unwrap();
         drop(std::os::unix::net::UnixListener::bind(folder.join("socket")).unwrap());
 
-        let (mut capture, problems) = results(&folder).unwrap();
+        let (mut capture, problems) = results(&folder).unwrap().unwrap();
         assert_eq!(problems, ["outside is a link to something outside", "socket is not a file"]);
         let list = capture.save(&dir.path().join("list")).unwrap();
         let sent = capture.tree.clone();
@@ -986,7 +985,7 @@ mod tests {
         files.unpack(&sent, &copy).unwrap();
         assert_ne!(copy.join("deep/run").metadata().unwrap().permissions().mode() & 0o111, 0);
         assert_eq!(copy.join("secret").metadata().unwrap().permissions().mode() & 0o111, 0);
-        let (again, problems) = results(&copy).unwrap();
+        let (again, problems) = results(&copy).unwrap().unwrap();
         assert_eq!((again.tree, problems), (sent.clone(), vec![]));
         assert!(files.unpack(&sent, &copy).is_err(), "nothing is overwritten");
         remove_all(&folder).unwrap();
@@ -1001,7 +1000,7 @@ mod tests {
             own.put(std::slice::from_ref(&part), &files.get(std::slice::from_ref(&part)).unwrap()).unwrap();
         }
         own.move_out(&sent, &moved).unwrap();
-        assert_eq!(results(&moved).unwrap().0.tree, sent);
+        assert_eq!(results(&moved).unwrap().unwrap().0.tree, sent);
         assert_eq!(Files::open(&dir.path().join("own"), false).unwrap().all().unwrap().len(), 0);
 
         // One damaged file is noticed, and deleted so that it can come again.
@@ -1041,7 +1040,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("files"), "wrong type").unwrap();
         assert!(results(&dir.path().join("files/output")).is_err());
-        assert!(results(&dir.path().join("missing")).unwrap().0.tree.0.is_empty());
+        assert!(results(&dir.path().join("missing")).unwrap().unwrap().0.tree.0.is_empty());
     }
 
     #[test]
@@ -1050,9 +1049,7 @@ mod tests {
         fs::create_dir(dir.path().join("private")).unwrap();
         fs::write(dir.path().join("private/key"), "secret").unwrap();
         symlink("private", dir.path().join("output")).unwrap();
-        let (capture, problems) = results(&dir.path().join("output")).unwrap();
-        assert!(capture.tree.0.is_empty());
-        assert_eq!(problems, [INVALID_OUTPUT]);
+        assert!(results(&dir.path().join("output")).unwrap().is_none());
         remove_all(&dir.path().join("output")).unwrap();
         assert!(dir.path().join("private/key").exists());
     }

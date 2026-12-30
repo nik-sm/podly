@@ -35,7 +35,7 @@ pub mod work;
 pub mod workspace;
 
 pub use journal::{Gone, Journal, Membership, Permit};
-pub use server::{Member, Results, Role, Server};
+pub use server::{Delivery, Member, Report, Results, Role, Server};
 pub use store::Store;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -48,22 +48,106 @@ pub enum Outcome {
     Failed,
 }
 
+/// Text for people. It can be shown but has no string methods, because no
+/// decision may depend on its words. Add a field or a [`Cause`] for that.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Message(String);
+
+impl Message {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// All that say something, in one line.
+    pub fn join(parts: &[&Self], between: &str) -> Self {
+        let parts: Vec<_> = parts.iter().filter(|part| !part.is_empty()).map(|part| part.0.as_str()).collect();
+        Self(parts.join(between))
+    }
+}
+
+impl<T: Into<String>> From<T> for Message {
+    fn from(text: T) -> Self {
+        Self(text.into())
+    }
+}
+
+impl std::fmt::Display for Message {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Why a job ended, for programs. Add a value only if one needs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    /// The command ended by itself, with this exit code.
+    Exited(i32),
+    Canceled,
+    TimedOut,
+    /// The command succeeded without a file that it had promised.
+    MissingOutput,
+    /// It never ran, because another job left no such file.
+    MissingDependency,
+    /// Only the message says more.
+    Other,
+}
+
+impl Cause {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Exited(_) => "exited",
+            Self::Canceled => "canceled",
+            Self::TimedOut => "timed_out",
+            Self::MissingOutput => "missing_output",
+            Self::MissingDependency => "missing_dependency",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// How a job ended. In every case nothing of it runs any more.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct End {
     pub outcome: Outcome,
-    /// For people, such as "exit code 2".
-    pub reason: String,
+    pub cause: Cause,
+    pub message: Message,
+    /// What the saved output lacks. Empty if it is complete.
+    pub logs: Message,
 }
 
 impl End {
-    fn not_started(reason: &str) -> Self {
-        Self { outcome: Outcome::NotStarted, reason: reason.into() }
+    fn new(outcome: Outcome, cause: Cause, message: impl Into<Message>) -> Self {
+        Self { outcome, cause, message: message.into(), logs: Message::default() }
     }
 
-    pub fn failed(reason: impl Into<String>) -> Self {
-        Self { outcome: Outcome::Failed, reason: reason.into() }
+    fn not_started(cause: Cause, message: impl Into<Message>) -> Self {
+        Self::new(Outcome::NotStarted, cause, message)
+    }
+
+    pub fn failed(cause: Cause, message: impl Into<Message>) -> Self {
+        Self::new(Outcome::Failed, cause, message)
+    }
+
+    fn canceled() -> Self {
+        Self::not_started(Cause::Canceled, "canceled")
+    }
+
+    fn exited(code: i32) -> Self {
+        let outcome = if code == 0 { Outcome::Succeeded } else { Outcome::Failed };
+        Self::new(outcome, Cause::Exited(code), format!("exit code {code}"))
+    }
+
+    /// Something else went wrong after the command had ended.
+    fn then(self, failure: Self) -> Self {
+        Self { logs: self.logs, ..failure }
+    }
+
+    #[cfg(test)]
+    fn test(outcome: Outcome) -> Self {
+        Self::new(outcome, Cause::Other, "")
     }
 }
 

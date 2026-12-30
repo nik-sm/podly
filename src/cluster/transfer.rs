@@ -15,16 +15,22 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use parking_lot::Mutex;
 
 use super::{
-    Job, Membership,
+    Delivery, Job, Membership, Report,
     container::{Containers, Prepared, Spec, Stream},
     files::{Content, Entry, Files, Tree, Upload, download, remove_all, results},
     serve::{Away, Moving, Reply, Request, call, have},
     step,
 };
 
-// The journal records proof that no command started. Clients distinguish
-// this failed dependency from a cancellation or an operator refusal.
-pub(super) const DEPENDENCY_ERROR: &str = "cannot supply dependency output";
+/// Another job left no such file. Trying again would not help.
+#[derive(Debug)]
+pub(super) struct NoDependency;
+
+impl std::fmt::Display for NoDependency {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot supply dependency output")
+    }
+}
 
 /// Get all files of a job and put them into its folder.
 pub fn stage(
@@ -71,7 +77,7 @@ pub fn stage(
                 Ok(prepared) => return Ok(prepared),
                 Err(error) => error,
             },
-            Err(error) if error.to_string() == DEPENDENCY_ERROR => return Err(error),
+            Err(error) if error.is::<NoDependency>() => return Err(error),
             // The job stays with this worker, so wait for the server.
             Err(error) if error.is::<Away>() => {
                 thread::sleep(Duration::from_secs(1));
@@ -132,7 +138,7 @@ fn fetch(
     get(files.missing(spec.input.iter().chain(sources.iter().map(|(_, list)| list)))?)?;
     let mut tree = spec.input.as_ref().map(|c| files.tree(c)).transpose()?.unwrap_or_default();
     for (dep, (producer, source)) in needs.iter().zip(sources) {
-        dep.select(&producer, &files.tree(&source)?, &mut tree).context(DEPENDENCY_ERROR)?;
+        dep.select(&producer, &files.tree(&source)?, &mut tree).context(NoDependency)?;
     }
     tree.check()?;
     get(files.missing(tree.contents())?)?;
@@ -140,7 +146,7 @@ fn fetch(
 }
 
 /// Sends results in the background, those that are done first come first.
-pub struct Delivery {
+pub struct Sender {
     shared: Arc<Mutex<Shared>>,
 }
 
@@ -161,14 +167,14 @@ struct Shared {
 struct Parcel {
     job: String,
     list: Content,
-    problem: String,
+    report: Report,
     upload: Upload,
     /// Whether the server has said what it already has.
     compared: bool,
     paused: bool,
 }
 
-impl Delivery {
+impl Sender {
     pub fn start(containers: Containers, server: Membership) -> Self {
         let shared = Arc::<Mutex<Shared>>::default();
         let own = shared.clone();
@@ -277,48 +283,45 @@ fn retire(containers: &Containers, job: &str) -> Result<()> {
     remove_all(&retired)
 }
 
-// Ordinary skipped entries warn the client. An incomplete delivery also
-// makes collection fail, even when the recorded job exit was successful.
-pub(super) const INCOMPLETE: &str = "incomplete ";
-
-/// Any missing streams come first, before diagnostics containing job paths.
-pub(super) fn missing_log(problem: &str, stream: Stream) -> bool {
-    problem
-        .strip_prefix(INCOMPLETE)
-        .is_some_and(|what| what.starts_with(stream.file()) || what.starts_with("stdout and stderr"))
-}
-
+/// Skipped entries only get a note. Without something that the job promised,
+/// the delivery is incomplete, whatever the exit code was.
 fn pack(folder: &Path, required: Option<&[String]>) -> Result<Option<Parcel>> {
     if !folder.try_exists()? {
         return Ok(None);
     }
-    let (mut capture, problems) = results(&folder.join("files/output"))?;
+    let found = results(&folder.join("files/output"))?;
+    let real = found.is_some();
+    let (mut capture, skipped) = found.unwrap_or_default();
     let list = capture.save(&folder.join("list"))?;
-    let mut issues = Vec::new();
+    let (mut missing_logs, mut lacks) = (Vec::new(), Vec::new());
+    if !real {
+        lacks.push("output/ is not a directory".to_owned());
+    }
     if let Some(required) = required {
-        let mut missing = Vec::new();
         for stream in [Stream::Stdout, Stream::Stderr] {
             if !folder.join(stream.file()).try_exists()? {
-                missing.push(stream.file());
+                missing_logs.push(stream);
+                lacks.push(format!("missing {}", stream.file()));
             }
         }
-        if !missing.is_empty() {
-            issues.push(format!("{INCOMPLETE}{}", missing.join(" and ")));
-        }
-        if let Some(name) = required.iter().find(|name| !matches!(capture.tree.0.get(*name), Some(Entry::File { .. })))
-        {
-            issues.push(format!("{INCOMPLETE}results. Missing required file output/{name}"));
+        let there = |name: &String| matches!(capture.tree.0.get(name), Some(Entry::File { .. }));
+        if let Some(name) = required.iter().find(|name| !there(name)) {
+            lacks.push(format!("missing required file output/{name}"));
         }
     }
-    match problems.as_slice() {
+    let delivery = if lacks.is_empty() { Delivery::Complete } else { Delivery::Incomplete };
+    let mut notes = Vec::new();
+    if !lacks.is_empty() {
+        notes.push(format!("incomplete delivery: {}", lacks.join(", ")));
+    }
+    match skipped.as_slice() {
         [] => {}
-        [one] if one == super::files::INVALID_OUTPUT => issues.push(format!("{INCOMPLETE}results. {one}")),
-        [one] => issues.push(format!("not sent: {one}")),
-        [one, more @ ..] => issues.push(format!("not sent: {one}, and {} more", more.len())),
+        [one] => notes.push(format!("not sent: {one}")),
+        [one, more @ ..] => notes.push(format!("not sent: {one}, and {} more", more.len())),
     }
-    let problem = issues.join(". ");
+    let report = Report { delivery, missing_logs, problem: notes.join(". ").into() };
     let upload = Upload::new(capture);
-    Ok(Some(Parcel { job: String::new(), list, problem, upload, compared: false, paused: false }))
+    Ok(Some(Parcel { job: String::new(), list, report, upload, compared: false, paused: false }))
 }
 
 impl Parcel {
@@ -327,8 +330,8 @@ impl Parcel {
         // Ask before sending bytes. A previous delivery can have succeeded
         // and the operator can already have cleaned the files.
         if !self.compared || self.upload.is_done() {
-            let request =
-                Request::Deliver { job: self.job.clone(), list: self.list.clone(), problem: self.problem.clone() };
+            let (list, report) = (self.list.clone(), self.report.clone());
+            let request = Request::Deliver { job: self.job.clone(), list, report };
             match call(server, &request, &[])?.0 {
                 Reply::Done => return Ok(true),
                 Reply::Missing => {
@@ -364,21 +367,28 @@ mod tests {
         let job = tempfile::tempdir()?;
         let folder = job.path();
         fs::create_dir_all(folder.join("files/output"))?;
-        let problem = |required| pack(folder, required).unwrap().unwrap().problem;
-        assert!(problem(None).is_empty(), "a job may have failed before launch");
-        let both = problem(Some(&[]));
-        assert!(missing_log(&both, Stream::Stdout) && missing_log(&both, Stream::Stderr));
+        let report = |required: Option<&[String]>| pack(folder, required).unwrap().unwrap().report;
+        assert_eq!(report(None), Report::default(), "a job may have failed before launch");
+        let lacks = |required: &[String], logs: &[Stream]| {
+            let report = report(Some(required));
+            assert_eq!((report.delivery, report.missing_logs.as_slice()), (Delivery::Incomplete, logs));
+            report.problem.to_string()
+        };
+        lacks(&[], &[Stream::Stdout, Stream::Stderr]);
         fs::write(folder.join("stdout"), "")?;
-        let stderr = problem(Some(&[]));
-        assert!(!missing_log(&stderr, Stream::Stdout) && missing_log(&stderr, Stream::Stderr));
+        lacks(&[], &[Stream::Stderr]);
         fs::write(folder.join("stderr"), "")?;
-        assert!(problem(Some(&[])).is_empty(), "empty streams are complete");
-        let required = ["stdout".into()];
-        let missing = problem(Some(&required));
-        assert!(missing.starts_with(INCOMPLETE) && missing.contains("output/stdout"));
-        assert!(!missing_log(&missing, Stream::Stdout), "a result name is not a log");
+        assert_eq!(report(Some(&[])), Report::default(), "empty streams are complete");
+        let required = ["stdout".to_owned()];
+        assert!(lacks(&required, &[]).contains("output/stdout"), "a result with this name is not a log");
         fs::write(folder.join("files/output/stdout"), "")?;
-        assert!(problem(Some(&required)).is_empty());
+        assert_eq!(report(Some(&required)), Report::default());
+        std::os::unix::fs::symlink("/", folder.join("files/output/link"))?;
+        let skipped = report(Some(&required));
+        assert!(skipped.delivery == Delivery::Complete && !skipped.problem.is_empty());
+        fs::remove_dir_all(folder.join("files/output"))?;
+        fs::write(folder.join("files/output"), "")?;
+        assert!(lacks(&[], &[]).contains("not a directory"));
         Ok(())
     }
 
