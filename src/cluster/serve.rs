@@ -756,12 +756,13 @@ impl Service {
             step("learned");
         }
         server.compare(&sync.open)?;
-        let held = server.granted(&ids)?;
+        let held = server.held(&ids, &sync.open)?;
         // A worker catching up with a new server may still have jobs missing
         // from its first batch of news. Wait for their resource reservations.
-        if let Some(capacity) = sync.capacity.as_ref()
-            && sync.open.iter().all(|id| held.iter().any(|job| &job.id == id))
-        {
+        let capacity = sync
+            .capacity
+            .filter(|_| sync.open.iter().all(|id| held.iter().any(|job| &job.id == id && !job.spec.is_empty())));
+        if let Some(capacity) = capacity.as_ref() {
             self.schedule(&mut server, member, capacity, &held)?;
         } else {
             for waiting in self.waiting.lock().values_mut() {
@@ -770,23 +771,12 @@ impl Service {
                 }
             }
         }
-        let jobs = server.granted(&ids)?;
-        let free = sync
-            .capacity
-            .as_ref()
-            .map(|capacity| super::placement::available(capacity, &jobs))
-            .transpose()?
-            .map(|f| f.left);
+        let jobs = server.held(&ids, &sync.open)?;
+        let free =
+            capacity.as_ref().map(|capacity| super::placement::available(capacity, &jobs)).transpose()?.map(|f| f.left);
         self.workers.lock().insert(
             member.name.clone(),
-            Seen {
-                stats: *sync.stats,
-                last: Instant::now(),
-                open: sync.open,
-                moving: sync.moving,
-                capacity: sync.capacity,
-                free,
-            },
+            Seen { stats: *sync.stats, last: Instant::now(), open: sync.open, moving: sync.moving, capacity, free },
         );
         let (list, seen) = server.store().changes(sync.seen)?;
         Ok(Reply::Work { jobs, list, seen })
@@ -1279,6 +1269,32 @@ mod tests {
         let small = work(&service, &oak, sync(2)).0.remove(0);
         let over = Job { end: Some(End::failed("")), ..small };
         assert_eq!(ids(&work(&service, &oak, Sync { news: vec![over], ..sync(2) }).0), ["big"]);
+    }
+
+    #[test]
+    fn recovery_waits_for_the_journal_and_ignores_unaccepted_copies() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let service = service(dir.path());
+        let oak = member(&service, "oak", Role::Machine);
+        let job = Job {
+            id: "old".into(),
+            server: "first".into(),
+            worker: Some(digest(b"previous")),
+            end: None,
+            spec: String::new(),
+            devices: vec![],
+            canceled: false,
+        };
+        let report = |news| Sync { former: vec!["previous".into()], open: vec!["old".into()], news, ..sync(1) };
+        submit(&service, "new");
+        work(&service, &oak, report(vec![job.clone()]));
+        assert!(service.worker_list()[0].capacity.is_none());
+        let job = Job { spec: spec(None), ..job };
+        assert_eq!(ids(&work(&service, &oak, report(vec![job.clone()])).0), ["old"]);
+        assert!(!service.server.lock().lost(&job)?);
+        let ended = Job { end: Some(End::failed("finished")), ..job };
+        assert_eq!(ids(&work(&service, &oak, Sync { open: vec![], ..report(vec![ended]) }).0), ["new"]);
+        Ok(())
     }
 
     #[test]

@@ -1582,3 +1582,23 @@ fn a_local_time_limit_survives_an_unresponsive_server() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("time limit"), "{out:?}");
     assert_eq!(lab.seen("ends", "late"), 0);
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_copied_assignment_does_not_reserve_capacity_after_a_worker_moves() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "prepared");
+    let id = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "echo once >>/witness/starts"]);
+    lab.crashed("oak");
+    lab.kill("s1");
+    lab.serve("s2", "");
+    lab.join("s2", "oak");
+    lab.work("oak", 1, "");
+    wait("the copied job is lost", || lab.run("s2", &["cluster", "status", "--all"]).contains("lost").then_some(()));
+    lab.run("s2", &["cluster", "submit", "--wait", "--timeout", "12", "--cmd", "true"]);
+    assert_eq!(lab.seen("starts", "once"), 0);
+    lab.run("s2", &["cluster", "resubmit", &id, "--wait", "--timeout", "12"]);
+    assert_eq!(lab.seen("starts", "once"), 1);
+}

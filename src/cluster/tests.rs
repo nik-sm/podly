@@ -660,6 +660,29 @@ fn replacement_chain_keeps_place_and_never_redirects_a_started_job() -> anyhow::
 }
 
 #[test]
+fn only_surviving_assignments_keep_their_reservations() -> Result<()> {
+    let mut s = server(memory(), 1);
+    let member = s.add("current", "oak", Role::Machine)?;
+    s.was(&member, "former")?;
+    let old = Job { worker: Some("former".into()), ..granted(0, 0) };
+    s.store.put(&old)?;
+    let ids = vec![member.id, "former".into()];
+    assert!(s.held(&ids, &[])?.is_empty());
+    assert!(s.lost(&old)?);
+    assert_eq!(s.held(&ids, &[ID.into()])?, [old.clone()]);
+    assert!(!s.lost(&old)?);
+    s.submit(SERVERS[1], "new", "")?;
+    s.grant("new", "current")?;
+    let new = s.latest("new")?;
+    assert_eq!(s.held(&ids, &[])?, [new.clone()]);
+    assert!(!s.lost(&new)?);
+    s.remove("oak")?;
+    assert!(s.lost(&old)?);
+    assert!(s.lost(&new)?);
+    Ok(())
+}
+
+#[test]
 fn an_unassigned_job_from_another_server_requires_explicit_replacement() -> Result<()> {
     let mut s = server(memory(), 1);
     let mut old = granted(0, 0);

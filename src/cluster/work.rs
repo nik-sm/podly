@@ -400,6 +400,10 @@ impl Worker {
             }
             return Ok(());
         }
+        if job.worker.as_ref() != Some(&self.server.id()) {
+            // Old grants can only supervise jobs already in the journal.
+            return Ok(());
+        }
         if let Some(preparing) = self.preparing.get(&job.id) {
             preparing.canceled.fetch_or(job.canceled, Ordering::Relaxed);
             return Ok(());

@@ -46,6 +46,7 @@ pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS server (key BLOB NOT NULL, forgot TEXT) STRICT;
 CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, role TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS former (id TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS survivors (job TEXT PRIMARY KEY) STRICT;
 CREATE TABLE IF NOT EXISTS results (
     job TEXT PRIMARY KEY, list TEXT, files INTEGER NOT NULL, bytes INTEGER NOT NULL, problem TEXT NOT NULL
 ) STRICT;
@@ -190,6 +191,35 @@ impl Server {
         let mut jobs = self.store.open_jobs()?;
         jobs.retain(|job| job.worker.as_ref().is_some_and(|id| worker.contains(id)));
         Ok(jobs)
+    }
+
+    /// Only the current membership can accept a grant. Count a previous
+    /// membership's grant only if the worker still has an open journal entry.
+    pub(super) fn held(&self, ids: &[String], open: &[String]) -> Result<Vec<Job>> {
+        let mut held = self.granted(ids)?;
+        held.retain(|job| job.worker.as_ref() == ids.first() || open.contains(&job.id));
+        for job in &held {
+            if job.worker.as_ref() != ids.first() {
+                self.store.0.execute("INSERT OR IGNORE INTO survivors VALUES (?)", [&job.id])?;
+            }
+        }
+        Ok(held)
+    }
+
+    pub(super) fn lost(&self, job: &Job) -> Result<bool> {
+        if job.end.is_some() {
+            return Ok(false);
+        }
+        let Some(worker) = &job.worker else { return Ok(job.server != self.id) };
+        if self.member(worker)?.is_some() {
+            return Ok(false);
+        }
+        Ok(!self.store.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM survivors, former JOIN members USING(name)
+             WHERE survivors.job=? AND former.id=?)",
+            params![job.id, worker],
+            |row| row.get::<_, bool>(0),
+        )?)
     }
 
     /// Take over what a worker knows about a job. `worker` has all IDs that it

@@ -215,11 +215,7 @@ impl Server {
         let mut old = self.latest(replaces)?;
         ensure!(old.id == replaces, "{replaces} was already replaced by {}", old.id);
         let queued = self.waits(&old);
-        let lost = old.end.is_none()
-            && match &old.worker {
-                Some(worker) => !self.names()?.iter().any(|(id, _)| id == worker),
-                None => old.server != self.id,
-            };
+        let lost = self.lost(&old)?;
         ensure!(
             queued || lost || old.end.as_ref().is_some_and(|e| e.outcome != Outcome::Succeeded),
             "cannot replace a running or successful job"
