@@ -56,11 +56,13 @@ ready() {
 server=$!
 ready "$server" cluster status
 cluster invite | cluster join --name gpu-probe --no-start
-"$bin" worker start --cpus 2 --ram-gb 8 --image "$image" --gpus 0 "$@" >worker.log 2>&1 &
+"$bin" worker start --save --cpus 2 --ram-gb 8 --image "$image" --gpus 0 "$@" >worker.log 2>&1 &
 worker=$!
 online() { cluster workers | grep -q online; }
 ready "$worker" online
 cluster workers
+"$bin" worker doctor --json
+echo "PASS worker startup and doctor with GPU 0"
 
 # Keep enough CPU and memory for two concurrent jobs. Only the GPU is scarce.
 request=(--ram-gb 1 --gpus 1 --gpu-model "$model" --gpu-memory-gb "$gb")
