@@ -115,17 +115,21 @@ impl Client {
             let problem = info.problem();
             if options.dry_run {
                 info.pending = self.submit(&id, spec, capture, true)?;
-                info.show(options.json)?;
                 if let Some(reason) = problem {
-                    eprintln!("{reason}. Use --force to queue anyway.");
-                    return Ok(i32::from(!options.force));
+                    if options.force {
+                        eprintln!("Warning: {reason}. The job may wait indefinitely.");
+                    } else {
+                        let message = format!("{reason}. Use --force to queue anyway.");
+                        eprintln!("{message}");
+                        info.error = Some(message);
+                    }
                 }
-                return Ok(0);
+                info.show(options.json)?;
+                return Ok(i32::from(info.error.is_some()));
             }
             if let Some(reason) = problem {
                 if !options.force {
-                    eprintln!("{reason}. Use --force to queue anyway.");
-                    return Ok(1);
+                    bail!("{reason}. Use --force to queue anyway.");
                 }
                 eprintln!("Warning: {reason}. The job may wait indefinitely.");
             }

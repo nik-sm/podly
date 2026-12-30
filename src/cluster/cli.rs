@@ -388,7 +388,7 @@ pub struct Submission {
     /// Limit the client wait, including result downloads with --collect. Exit 124 and leave the job running.
     #[arg(long,requires="waiting",value_name="TIME",value_parser=seconds)]
     timeout: Option<u32>,
-    /// Print JSON
+    /// Print JSON. On rejection, read the error on stdout or stderr. Check the exit code.
     #[arg(long)]
     json: bool,
     /// With --wait, print only the ID on stdout. Plain submission already prints only the ID.
@@ -528,6 +528,16 @@ fn folder(state: &Path, name: &str) -> Result<PathBuf> {
 }
 
 pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Result<i32> {
+    let json =
+        matches!(&command, ClusterCommand::Submit(options) | ClusterCommand::Resubmit { options, .. } if options.json);
+    let result = run_cluster(command, state, env);
+    if json && let Err(error) = &result {
+        writeln!(stdout().lock(), "{}", serde_json::json!({"id": null, "error": format!("{error:#}")}))?;
+    }
+    result
+}
+
+fn run_cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Result<i32> {
     if let Some(directory) = std::env::var_os("PODLY_CLUSTER_DIR") {
         let dir = PathBuf::from(directory);
         let server = fs::read_to_string(dir.join("server"))?;
@@ -1147,8 +1157,11 @@ fn find_results(job: &str, results: Option<Results>, workers: &[Worker], had: Op
 }
 
 fn is_new(folder: &Path) -> Result<()> {
-    ensure!(folder.symlink_metadata().is_err(), "{} exists already. Name a new folder", folder.display());
-    Ok(())
+    match folder.symlink_metadata() {
+        Ok(_) => bail!("{} exists already. Name a new folder", folder.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("cannot create {}", folder.display())),
+    }
 }
 
 /// Says on a terminal how much is left, if it takes long.

@@ -2036,11 +2036,15 @@ fn retry_advice_is_only_for_a_lost_reply_and_names_the_original_server() {
     lab.fake_default_image();
     lab.serve("s1", "submitted");
     let submit = ["cluster", "submit", "--force", "--cmd", "true"];
-    let out = lab.ask("s1", &submit);
+    let out = lab.command("s1", &submit).arg("--json").output().unwrap();
     assert!(!out.status.success());
     lab.crashed("s1");
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report["id"].is_null());
+    assert!(report["error"].as_str().unwrap().contains("uncertain"));
     let diagnostic = String::from_utf8(out.stderr).unwrap();
     let token = diagnostic.split_once("--id ").unwrap().1.trim();
+    assert!(report["error"].as_str().unwrap().contains(token));
     let (id, _) = token.split_once('@').unwrap();
     let retry = [&submit[..], &["--id", token]].concat();
     lab.serve("s2", "");
@@ -2448,4 +2452,31 @@ fn closing_the_cleanup_pipe_cannot_interrupt_the_batch() {
         assert_eq!(records.len(), ids.len());
         assert!(records.iter().all(|r| r["logs"] == !extra.is_empty() && r["error"].is_null()));
     }
+}
+
+#[test]
+fn rejected_json_submissions_report_the_reason_on_both_streams_without_creating_a_job() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    let rejected = |out: Output, reason: &str| {
+        assert!(!out.status.success(), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report.get("id"), Some(&serde_json::Value::Null));
+        let message = report["error"].as_str().unwrap();
+        assert!(message.contains(reason), "{message}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(message));
+    };
+    let submit = ["cluster", "submit", "--json", "--cmd", "true"];
+    rejected(lab.ask("s1", &submit), "not part of a cluster");
+    lab.serve("s1", "");
+    rejected(lab.ask("s1", &submit), "--force");
+    rejected(lab.ask("s1", &["cluster", "resubmit", "unknown", "--json", "--cmd", "true"]), "unknown");
+    rejected(lab.command("s1", &submit).args(["--force", "--after", "absent"]).output().unwrap(), "unknown upstream");
+    let file = lab.path("file");
+    fs::write(&file, "x").unwrap();
+    rejected(
+        lab.command("s1", &submit).args(["--force", "--collect"]).arg(file.join("result")).output().unwrap(),
+        "cannot create",
+    );
+    assert_eq!(lab.run("s1", &["cluster", "status", "--json"]), "[]");
 }

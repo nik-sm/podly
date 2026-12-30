@@ -110,7 +110,9 @@ podly cluster cleanup --older-than 7d --dry-run
 podly cluster cleanup "$bad"
 ```
 
-After the server accepts a job, the client uses the following output streams. A rejection before acceptance prints a diagnostic on stderr and leaves stdout empty, including with `--json`.
+Check the exit code before reading a job ID. A rejected submission or replacement returns a nonzero code and prints the reason on stderr. With `--json`, the client also writes an object with `"id": null` and an `error` message on stdout. A lost reply leaves acceptance uncertain. Read the retry instructions in the message. Command syntax errors occur before Podly runs the command and use stderr only.
+
+After the server accepts a job, the client uses the following output streams.
 
 | Submission options | Standard output | Standard error |
 |---|---|---|

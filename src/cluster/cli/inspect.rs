@@ -371,6 +371,8 @@ fn raw_tail_works_with_and_without_a_final_newline() {
 
 #[derive(Serialize)]
 pub(super) struct Preview<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) error: Option<String>,
     pub(super) pending: Option<Pending>,
     resources: &'a crate::cluster::placement::Request,
     files: usize,
@@ -388,6 +390,7 @@ impl<'a> Preview<'a> {
     ) -> Self {
         let mut info = Self {
             pending: None,
+            error: None,
             resources,
             files: tree.files().count(),
             bytes: tree.bytes(),
@@ -459,8 +462,9 @@ impl<'a> Preview<'a> {
                 Some(Pending::Waiting(id)) => println!("Waiting for job {id}."),
                 _ => {}
             }
-            println!("Matching workers: {}", self.matching_workers.join(", "));
-            println!("Available workers: {}", self.available_workers.join(", "));
+            let names = |workers: &[String]| if workers.is_empty() { "none".into() } else { workers.join(", ") };
+            println!("Matching workers: {}", names(&self.matching_workers));
+            println!("Available workers: {}", names(&self.available_workers));
             for reason in &self.mismatches {
                 println!("{reason}");
             }
