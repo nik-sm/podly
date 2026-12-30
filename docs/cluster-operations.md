@@ -29,6 +29,8 @@ podly cluster join
 
 The worker verifies the server identity, saves a separate credential and starts in the foreground. Use `--no-start` to register a machine for inspection only. Joined machines can inspect all jobs, logs and results. Only the server and authorized project sandboxes can submit or change jobs.
 
+If registration succeeds and startup fails, correct the reported problem and run `podly worker start` with the desired settings. The worker already has a credential.
+
 For a worker on the server itself, use a second terminal on the server.
 
 ```sh
@@ -61,13 +63,19 @@ By default a worker leaves one CPU for the host and offers at least one CPU. The
 podly worker start --cpus 2 --ram-gb 8 --scratch-gb 10 --tag build --save
 ```
 
-Use `--gpus auto` or a comma-separated list of NVIDIA device indices. Podly needs `nvidia-smi` and Podman access to the selected devices through CDI. Scratch reservations affect placement when the worker has a scratch budget. The worker does not enforce a scratch quota.
+The worker and the job both use `--scratch-gb`. The worker offers a total budget. Each job reserves part of the budget. Without a budget, the scheduler ignores scratch requests. The worker checks free disk space independently. The worker never enforces a disk quota.
+
+A worker selects GPU indices. For example, `--gpus 0` offers the first GPU. A job requests a count, so `--gpus 0` requests no GPU. Workers also accept a comma-separated list, `auto` for all devices or `none` to withdraw GPUs.
+
+Install `nvidia-smi` and configure NVIDIA CDI for rootless Podman. The worker tests each selected GPU in a read-only container at startup. Worker doctor tests the saved selection. If `nvidia-cdi-hook` fails, check the OCI runtime. [crun 1.26](https://github.com/containers/crun/releases/tag/1.26) includes the [read-only mount fix](https://github.com/containers/crun/issues/1924). The hardware test passed with crun 1.31. Use `--gpus none` to run CPU jobs while correcting GPU setup.
 
 The worker tests CPU and memory enforcement in a real container. Hosts without delegated cgroups v2 support, including many AlmaLinux 8 installations, need explicit consent for accounting alone. The next command allows jobs to exceed reservations for this run. Add `--save` to remember that choice.
 
 ```sh
 podly worker start --no-enforce-resource-limits
 ```
+
+Use `--enforce-resource-limits` to require CPU and RAM enforcement again. Add `--save` to keep the change. Use `--reset` to ignore all saved options for one run. With `--reset --save`, Podly replaces the saved options with the defaults plus any options on the same command. Stop the worker before changing settings.
 
 ## Install or remove services
 
@@ -99,7 +107,7 @@ podly worker stop --drain --wait
 podly worker start
 ```
 
-Drain stops new assignments and finishes assigned jobs. A plain `podly worker stop` cancels assigned jobs. A terminal interrupt leaves jobs running. A subsequent worker start resumes supervision. Drain workers before removing services. Run the following command on each machine.
+Drain stops new assignments and finishes assigned jobs. A plain `podly worker stop` cancels assigned jobs. A terminal interrupt leaves jobs running. A subsequent worker start resumes supervision. A plain stop can cancel surviving containers even after a terminal interrupt. The next start reports pending results. A drain fails if the supervisor has stopped with unfinished jobs or undelivered results. The stop command never starts a worker. Drain workers before removing services. Run the following command on each machine.
 
 ```sh
 podly cluster uninstall-services
@@ -117,16 +125,19 @@ Mount the same shared filesystem on every machine. Pass `--shared-data DIR` to t
 | `/shared/output/JOB_ID` | Read only | Live output from any project |
 | `/shared-output` | Read and write | The current job's directory under `/shared/output` |
 
-The worker periodically checks each job’s shared output and stops jobs over the limit. The default limit is 100 GB per job. A job can briefly exceed the limit. Change the limit for new jobs on the server, then resubmit the failed job.
+The worker checks shared output periodically and before reporting success. The default limit is 100 GB per job. The worker sums logical file sizes. A job can exceed the limit between checks. The final scan runs separately and can take time for many files or a stalled mount. A scan error or excess size fails the job. The worker leaves the shared files for inspection. Use `podly cluster cleanup JOB_ID --clean-shared-output` to remove the shared files and ordinary results. Change the limit for new jobs on the server, then resubmit the failed job.
 
 ```sh
+podly cluster config
 podly cluster config set shared-output-gb 200
 ```
 
-The worker checks the shared volume before taking jobs. A missing or stalled volume prevents new work. The worker continues to supervise running jobs.
+Keep the shared filesystem mounted at a stable path while Podman creates containers. The worker checks the shared volume before taking jobs. A missing or stalled volume prevents new work. The worker continues to supervise running jobs.
 
 ## Failure and recovery
 
 Never copy, restore or share a server or worker state directory, including through a VM snapshot. An old copy can allow a second start. Back up collected results separately.
+
+**Rejoin an existing worker only to a trusted successor.** The worker sends earlier credentials, job commands and environment values to the new server during recovery. For an unrelated cluster, use a fresh local `PODLY_STATE_DIR` on each machine.
 
 Restart a failed server with the same state and address. If the server disk is lost, start a new server with fresh state and rejoin the workers. Workers report known jobs. The new server marks unclaimed waiting jobs as lost. The old server's finished results may be gone. Remove a permanently lost machine only after checking whether the original jobs can still run. The server never retries a job automatically. See [cluster design](cluster-design.md) for the recovery rules.

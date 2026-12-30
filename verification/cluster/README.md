@@ -3,7 +3,7 @@
 The rules of the [cluster](../../docs/cluster-design.md) for starting a job at most once.
 
 - [Cluster.tla](Cluster.tla) defines every step of the servers and workers, and every failure. TLC visits all states of a small cluster: two workers, two servers one after the other, one job, one cancellation and an old copy of the job list. It then removes each rule once and must find a counterexample.
-- [src/cluster](../../src/cluster/mod.rs) is the real code. [Its tests](../../src/cluster/tests.rs) take it through the same cluster, with real SQLite databases, and must reach exactly as many states. Both read the numbers in [states.txt](states.txt).
+- [src/cluster](../../src/cluster/mod.rs) is the real code. [Its tests](../../src/cluster/tests.rs) take it through the same cluster, with real SQLite databases, and must reach exactly as many states. Both read the numbers in [states.txt](states.txt). Equal counts can detect some changes. Equal counts alone cannot prove that both models have the same transitions.
 - [The crash tests](../../tests/cluster.rs) run real processes and containers, and kill them at each step and at random moments. Each script adds a line to a file that Podly does not know. So the tests can compare what Podly says with what really happened.
 - `cargo mutants` puts small mistakes into the rules. A test must notice each one.
 
@@ -84,7 +84,7 @@ The cluster check also runs the following models and verifies counterexamples wi
 | [Placement](Placement.tla) | Worker capacity, exclusive GPUs and reservations |
 | [Affinity](Affinity.tla) | Bounded preference for the previous build worker |
 | [Workspace](Workspace.tla) | Serial builds and reuse after success |
-| [Drain](Drain.tla) | Cancellation, draining and explicit restart |
-| [Volume](Volume.tla) | Shared volume identity and loss of a mount |
+| [Drain](Drain.tla) | Cancellation, durable stop requests, delayed reports and explicit restart |
+| [Volume](Volume.tla) | Shared volume identity, interrupted preparation and mount changes before launch |
 
-The models use small clusters and abstract file contents. The [virtual machines](../machines/test.py) exercise real transfers, network storage, services, reboots, power loss and disconnection. A virtual power failure cannot reproduce every physical disk failure.
+The volume model assumes the mount stays stable while Podman creates the container. The models use small clusters and abstract file contents. The [virtual machines](../machines/test.py) exercise real transfers, network storage, services, reboots, power loss and disconnection. A virtual power failure cannot reproduce every physical disk failure.

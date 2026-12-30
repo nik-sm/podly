@@ -59,7 +59,7 @@ cat results/message
 
 Each job runs in a private offline container. **The default request is 1 CPU, 4 GB of RAM, 1 GB of scratch space and no GPU.** Increase `--cpus` and `--ram-gb` for large builds. Jobs have no default time limit.
 
-The worker streams logs and sends results when the job ends. The server keeps files until explicit cleanup. Each job starts at most once. Podly never retries automatically.
+The worker streams logs and sends results when the job ends. The server keeps files until explicit cleanup. Preview bulk cleanup carefully because host commands cover all projects. Each job starts at most once. Podly never retries automatically.
 
 - [Run jobs](docs/jobs.md) covers scripts, files, build images, dependencies, incremental builds and cleanup.
 - [Operate a cluster](docs/cluster-operations.md) covers worker settings, limits, monitoring, shared storage and recovery.

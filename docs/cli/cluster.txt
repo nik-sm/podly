@@ -23,3 +23,8 @@ Submit on the server or inside podly run --cluster. Agent access covers one
 project. Joined hosts can inspect all jobs. Each job runs offline and reserves
 1 CPU and 4 GB RAM by default. See podly cluster submit --help for examples.
 Plan periodic cleanup. The server keeps files until explicit cleanup.
+
+Run cluster doctor on the host. Agents can check capacity with cluster workers.
+Use cluster config to see the shared output limit. Only the server operator
+can change the limit. Host cleanup covers all projects. Sandbox cleanup
+covers the project associated with the sandbox.

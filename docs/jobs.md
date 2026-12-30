@@ -4,6 +4,8 @@ A **job** runs one command in a private, offline container. The **server** holds
 
 An operator can submit jobs from the server. An agent can use the project's jobs inside a sandbox that the operator started with `podly run --cluster`. The examples use Bash, a Git worktree, the default Podly image and a worker with at least two CPUs and 6 GB of RAM. Use a new directory for the examples.
 
+The host project directory determines which jobs the sandbox can see. Sending a different worktree leaves the project unchanged. Run `podly info --json` to check `cluster_access` and `podly cluster workers` to check capacity. Stopping a sandbox leaves jobs, results and published images on the server.
+
 ## Submit and collect
 
 ```sh
@@ -23,9 +25,9 @@ podly cluster submit --cpus 2 --ram-gb 6 --time-limit 30m --wait \
   --cmd 'echo "$PODLY_CPUS CPUs, $PODLY_RAM_GB GB"'
 ```
 
-Use `--gpus` for whole GPUs, `--gpu-model` for a model such as L4 and `--gpu-memory-gb` for minimum memory per GPU. Use `--worker` or repeated `--tag` options to select workers. Use `--exclusive` to run alone on a worker. Use `--scratch-gb` to request local scratch space.
+Use `--gpus` for whole GPUs, `--gpu-model` for a model such as L4 and `--gpu-memory-gb` for minimum memory per GPU. Use `--worker` or repeated `--tag` options to select workers. Use `--exclusive` to run alone on a worker. Use `--scratch-gb` to reserve local space on workers with a scratch budget. A scratch reservation affects scheduling. A job can exceed the reservation.
 
-A busy worker counts as a match. When no online worker can run the job, submission and resubmission fail. Use `--dry-run` to check the request or `--force` to queue despite the warning. Forced jobs can wait indefinitely.
+A busy worker counts as a match. When no online worker can run the job, submission and resubmission fail. Use `--dry-run` to check permissions, dependencies, local inputs and worker offers without uploading files. A preview reserves no capacity. Use `--force` to queue despite the warning. Forced jobs can wait indefinitely.
 
 ## Scripts and files
 
@@ -35,6 +37,9 @@ chmod +x run.py
 podly cluster submit --wait ./run.py
 podly cluster submit --wait --input ./run.py --cmd './input/run.py'
 printf 'echo from-stdin\n' | podly cluster submit --wait -
+printf '#!/bin/sh\necho "$1"\n' >build.sh
+chmod +x build.sh
+podly cluster submit --wait --input ./build.sh --entrypoint /job/input/build.sh -- --test
 ```
 
 The first submission sends the executable to `input/run.py` and runs the file with its shebang interpreter. The next submission shows the equivalent explicit paths. A command or standard input runs in Bash with `set -euo pipefail`. A failed pipeline fails the job. Use `${NAME:-default}` for an optional variable.
@@ -86,6 +91,8 @@ podly cluster submit --image game --entrypoint /bin/echo --wait -- ready
 podly cluster build --target files --output type=local,dest=./export game-image
 ```
 
+Omit `--image` for the cluster default. The server pins that image at startup. An explicit `--image` accepts a published project name or a registered `sha256:` ID. A local Podman tag such as `localhost/podly-base:latest` belongs in the operator’s startup command.
+
 The builder prints an immutable ID. A successful rebuild moves the project name `game` to the new ID. Job 1 keeps image A even if the agent publishes image B before job 1 starts. A later submission by name gets B. A failed build leaves the name unchanged. Workers fetch missing layers on demand. Agents can build several names per project and submit many jobs per image.
 
 The image entrypoint and an explicit entrypoint accept literal arguments after `--`. Neither form needs a shell. Use `--shm-size` for private shared memory. A custom mount can use only `input`, `worktree`, `output`, `tmp`, `shared/data`, `shared/output` or `shared-output`. For example, `--mount output:/results` gives the program another path to the job's results.
@@ -100,9 +107,13 @@ podly cluster wait "$bad" || true
 fixed=$(podly cluster resubmit "$bad" --cmd 'echo fixed')
 podly cluster wait "$fixed"
 podly cluster cleanup --older-than 7d --dry-run
-podly cluster cleanup --older-than 7d --yes
+podly cluster cleanup "$bad"
 ```
 
-A wait timeout exits 124 and leaves the job alone. Use `podly cluster cancel ID` to request cancellation. A replacement gets a new ID, inherits unchanged settings, files and image, and redirects blocked dependents. A queued replacement keeps the original queue position. For a running job, wait or cancel first. To repeat a successful job, submit a new job. Check a lost job's original worker before resubmitting. The original job might still run.
+With `--wait`, Podly prints the ID on stderr and the final status on stdout. Use `--quiet --wait` to capture only the ID on stdout. Both `--wait --json` and `--collect DIR --json` print the final job status. A client timeout exits 124 and leaves the job alone. A collection timeout includes the download. The client leaves the destination absent. Use `podly cluster cancel ID` to request cancellation. A replacement gets a new ID and inherits the original settings, submitted files and image. To send local changes, run `podly cluster resubmit JOB_ID --worktree .`. Waiting consumers follow replacements. The consumer’s status shows the requested and resolved producers. JSON includes `resolved_after`, `replaced_by` and the finish time `finished_at` in Unix seconds. A queued replacement keeps the original queue position. For a running job, wait or cancel first. To repeat a successful job, submit a new job. Check a lost job's original worker before resubmitting. The original job might still run.
 
-Plan periodic cleanup. The server keeps inputs, results and logs until a cleanup command removes the selected data. Ordinary cleanup protects unfinished consumers and keeps logs and shared output. The server retains the first and last parts of long logs, up to 64 MiB each for stdout and stderr. Add `--logs` or `--clean-shared-output` explicitly. Other jobs can still read shared output while cleanup runs.
+If a submission loses the reply, check the job ID with `podly cluster status JOB_ID`. To repeat the same submission, copy the entire `--id JOB_ID@SERVER_ID` option from the error. Use the original files and settings. Podly rejects a retry on a different server. A fresh submission creates a separate job.
+
+**On the server host, bulk cleanup covers every project.** A sandbox can clean up only the project associated with the sandbox. Preview the selection before adding `--yes` to an age-based cleanup.
+
+Plan periodic cleanup. The server keeps inputs, results and logs until a cleanup command removes the selected data. Ordinary cleanup protects unfinished consumers and keeps logs and shared output. The server retains the first and last parts of long logs, up to 64 MiB each for stdout and stderr. Add `--logs` or `--clean-shared-output` explicitly. Check for active readers before deleting shared output. Cleanup preserves job records and published images.

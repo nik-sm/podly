@@ -99,6 +99,9 @@ pub enum ClusterCommand {
     /// Paste the line from podly cluster invite at the prompt. The invitation
     /// works for ten minutes on any number of machines. Podly saves a separate
     /// credential on each machine. Use podly worker start on later runs.
+    /// Rejoin only to a trusted replacement server. The worker sends previous
+    /// credentials and job settings during recovery. Use a fresh local
+    /// PODLY_STATE_DIR for an unrelated cluster.
     Join {
         /// Install the worker as a systemd user service. Use --save with new worker settings.
         #[arg(long, conflicts_with = "no_start")]
@@ -205,6 +208,9 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         json: bool,
     },
     /// Show one job or list running jobs, the first 20 queued and the last 10 finished
+    ///
+    /// The details show requested and resolved dependencies. JSON includes the
+    /// finish time in Unix seconds, the replacement ID and resolved_after.
     Status {
         /// Show the details of one job
         #[arg(value_name = "ID")]
@@ -355,7 +361,7 @@ pub struct Submission {
     /// Podly can wait up to 30 seconds for the previous worker.
     #[arg(long, value_name = "NAME")]
     incremental: Option<String>,
-    /// Project image name or immutable sha256:ID (default: the cluster image)
+    /// Published project name or registered sha256:ID. Omit --image for the pinned cluster default.
     #[arg(long)]
     image: Option<String>,
     /// Name in status and the dashboard
@@ -420,7 +426,7 @@ pub struct Submission {
     /// Leave out a file or folder of the worktree (repeatable)
     #[arg(long, value_name = "PATH", requires = "worktree")]
     exclude: Vec<PathBuf>,
-    /// Wait for the end of the job, and put its results into this new folder
+    /// Copy results to a new folder after exit. With --json, print final status and send the ID to stderr.
     #[arg(long, value_name = "DIR", group = "waiting")]
     collect: Option<PathBuf>,
     /// End the job after a duration such as 90s, 30m, 4h or 2d. Jobs have no time limit by default
@@ -485,6 +491,9 @@ pub enum WorkerCommand {
         save: bool,
     },
     /// Stop taking jobs and cancel current jobs, or finish them with --drain
+    ///
+    /// Stop can cancel surviving jobs after a worker interruption. A drain
+    /// reports any unfinished jobs or pending deliveries if the worker exited.
     Stop {
         /// Finish jobs already assigned to this worker
         #[arg(long)]
