@@ -85,6 +85,7 @@ The cluster check also runs the following models and verifies counterexamples wi
 | [Delivery](Delivery.tla) | Final log bytes, unreadable results, cleanup, submission retries and lost delivery acknowledgements |
 | [Rejoin](Rejoin.tla) | Offline removal, lost job replacement, cancellation across a server restart, refusal of an unseen assignment and eventual termination after reconnection |
 | [Recovery](Recovery.tla) | Former assignments, partial journal reports, temporary packing failures and lost results |
+| [Replay](Replay.tla) | Alternating live updates and history when both queues have records and replies arrive |
 | [Retire](Retire.tla) | Acknowledged result folders, interrupted deletion and redelivery after a worker restart |
 | [Placement](Placement.tla) | Worker capacity, exclusive GPUs and reservations |
 | [Affinity](Affinity.tla) | Bounded preference for the previous build worker |
@@ -129,6 +130,7 @@ The server can assign replacement B while worker Oak is offline. Original job A 
 | The successor has only a queue entry when the operator replaces a lost job | Rejoin `stale` | `a_replacement_cancels_an_assignment_missing_from_a_recovered_queue` |
 | The worker delivers files to a successor and returns to the original server | Recovery `origin` | `the_original_server_knows_when_another_server_received_the_results` |
 | A packing failure briefly hides a pending delivery | Recovery `hidden` | `a_temporary_packing_error_does_not_report_lost_results` |
+| History delays new outcomes or the worker sends logs before reporting a job | Replay `historyFirst`, `liveFirst`, Recovery `ahead` | `a_restarting_worker_reports_pending_output_before_replaying_history` |
 | A worker sends a partially deleted result after a crash | Retire `inPlace`, `unsynced`, `startup` | `a_worker_never_sends_partially_deleted_results` |
 | A failed deletion after delivery keeps the worker from stopping | Retire `hold` | `a_failed_removal_after_delivery_does_not_block_drain` |
 | Restart forgets cleanup or needs an already deleted manifest | Reclaim `forget`, `manifest`, `shared` | `cleanup_never_reports_a_confirmed_skip_after_losing_the_reply` |

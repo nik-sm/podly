@@ -83,8 +83,12 @@ for fault in skip age; do
     run_tlc Affinity Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Recovery Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
-for fault in copy partial wait origin hidden; do
+for fault in copy partial wait origin hidden ahead; do
     run_tlc Recovery Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
+done
+run_tlc Replay Spec 'INVARIANT Timely' 0 'CONSTANT Fault = "none"'
+for fault in historyFirst liveFirst; do
+    run_tlc Replay Spec 'INVARIANT Timely' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Retire Spec 'INVARIANT Safe CanDrain' 0 'CONSTANT Fault = "none"'
 run_tlc Retire Spec 'INVARIANT CanDrain' 12 'CONSTANT Fault = "hold"'

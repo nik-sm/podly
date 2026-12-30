@@ -26,7 +26,7 @@ Packing ==
     /\ UNCHANGED <<copied,reported,spec,delivered,decision>>
 Moving == journal = "sending" \/ (journal = "retry" /\ Fault # "hidden")
 Deliver ==
-    /\ reported /\ journal = "sending" /\ delivered' = TRUE
+    /\ (reported \/ Fault = "ahead") /\ journal = "sending" /\ delivered' = TRUE
     /\ UNCHANGED <<journal,copied,reported,spec,decision>>
 Decide ==
     /\ reported /\ (copied \/ spec)
@@ -46,4 +46,5 @@ Safe == /\ decision = "reserve" => (journal = "open" /\ spec)
         /\ decision = "wait" => journal \in {"sending","retry"}
         /\ decision = "lost" => journal \in {"absent","deleted","returnedToSuccessor"}
         /\ decision = "ready" => delivered
+        /\ delivered => reported
 =======================================================================
