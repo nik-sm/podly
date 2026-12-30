@@ -183,14 +183,19 @@ impl Client {
 
     pub(super) fn status_line(&mut self, id: &str, deadline: Option<Instant>) -> Result<Line> {
         let (mut line, _) = self.lookup_until(id, deadline)?;
-        // A dependency can be the job that no worker can run. A
-        // running producer or a pending results upload has no such limit.
-        if let Some(by) = &line.waiting_for
-            && let Ok((producer, _)) = self.lookup_until(by, deadline)
-            && producer.unmatched
+        // The server visits shared dependencies once, so the named producer
+        // may itself be waiting. Keep the same deadline across all lookups.
+        let mut seen = std::collections::HashSet::new();
+        while let Some(by) = line.waiting_for.take()
+            && seen.insert(by.clone())
+            && let Ok((producer, _)) = self.lookup_until(&by, deadline)
         {
-            line.unmatched = true;
-            line.reason.push_str(&format!(" ({})", producer.reason));
+            if producer.unmatched {
+                line.unmatched = true;
+                line.reason = format!("waiting for {by} ({})", producer.reason);
+                break;
+            }
+            line.waiting_for = producer.waiting_for;
         }
         Ok(line)
     }

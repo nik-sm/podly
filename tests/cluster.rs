@@ -3806,13 +3806,18 @@ fn an_unmatched_producer_also_bounds_the_wait_for_its_consumers() {
     let first = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true"]);
     let second = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true", "--after", &first]);
     let third = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true", "--after", &second]);
+    let other = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true", "--after", &first]);
+    let diamond =
+        lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true", "--after", &second, "--after", &other]);
     let began = Instant::now();
-    let out = lab.ask("s1", &["cluster", "wait", &third, &first, "--timeout", "70s", "--json"]);
+    let out = lab.ask("s1", &["cluster", "wait", &third, &first, &diamond, "--timeout", "70s", "--json"]);
     assert_eq!(out.status.code(), Some(4), "{out:?}");
     assert!(began.elapsed() >= Duration::from_secs(60));
     let lines: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(lines[0]["reason"].as_str().unwrap().contains(&first));
-    assert!(lines[0]["reason"].as_str().unwrap().contains("no worker online"));
+    for line in [&lines[0], &lines[2]] {
+        let reason = line["reason"].as_str().unwrap();
+        assert!(reason.contains(&first) && reason.contains("no worker online"), "{line}");
+    }
 }
 
 #[test]
