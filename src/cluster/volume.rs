@@ -356,7 +356,7 @@ fn preparation_never_adopts_an_unknown_or_used_folder() -> Result<()> {
 }
 
 #[test]
-fn a_final_scan_keeps_earlier_violations_even_when_the_file_has_gone() -> Result<()> {
+fn periodic_and_final_scans_agree_with_the_shared_output_model() -> Result<()> {
     use super::{End, Gone, Job, Outcome, container::Spec};
     let root = tempfile::tempdir()?;
     let volume = Volume::server(root.path(), Some(root.path()))?.unwrap();
@@ -371,29 +371,57 @@ fn a_final_scan_keeps_earlier_violations_even_when_the_file_has_gone() -> Result
         end: None,
         canceled: false,
     };
-    for poll in [false, true] {
-        let mut sizes = Sizes::default();
-        sizes.register("oak".into(), volume.clone());
-        let file = root.path().join("output/job/file");
-        File::create(&file)?.set_len(1_000_000_001)?;
-        sizes.check(std::slice::from_ref(&job));
-        while !sizes.scans["job"].is_finished() {
-            thread::sleep(Duration::from_millis(1));
+    let output = root.path().join("output/job");
+    let set_size = |size: Option<u64>| -> Result<()> {
+        if output.exists() {
+            fs::remove_dir_all(&output)?;
         }
-        fs::remove_file(file)?;
-        if poll {
-            sizes.check(std::slice::from_ref(&job));
-            assert!(sizes.exceeded.contains("job"));
-        }
-        let gone = Gone { job: job.id.clone(), end: End { outcome: Outcome::Succeeded, reason: String::new() } };
-        sizes.finish(&job, gone, 1);
-        let result = loop {
-            if let Some(gone) = sizes.checked("job") {
-                break gone;
+        if let Some(bytes) = size {
+            fs::create_dir(&output)?;
+            if bytes > 0 {
+                File::create(output.join("file"))?.set_len(bytes)?;
             }
-            thread::sleep(Duration::from_millis(1));
-        };
-        assert_eq!(result.end, End::failed("shared output exceeded its limit"));
+        }
+        Ok(())
+    };
+    // SharedOutput.tla has three readings. Check both an empty directory
+    // and a sparse file exactly at the limit for the "within" reading.
+    const LIMIT: u64 = 1_000_000_000;
+    let readings = [None, Some(0), Some(LIMIT), Some(LIMIT + 1)];
+    for (early, last) in readings.into_iter().flat_map(|a| readings.map(|b| (a, b))) {
+        for poll in [false, true] {
+            let start = Instant::now();
+            let mut sizes = Sizes::default();
+            sizes.register("oak".into(), volume.clone());
+            set_size(early)?;
+            sizes.check(std::slice::from_ref(&job));
+            while !sizes.scans["job"].is_finished() {
+                ensure!(start.elapsed() < Duration::from_secs(5), "periodic scan stalled");
+                thread::sleep(Duration::from_millis(1));
+            }
+            set_size(last)?;
+            if poll {
+                sizes.check(std::slice::from_ref(&job));
+                assert_eq!(sizes.exceeded.contains("job"), early.is_some_and(|bytes| bytes > LIMIT));
+            }
+            let gone = Gone { job: job.id.clone(), end: End { outcome: Outcome::Succeeded, reason: String::new() } };
+            sizes.finish(&job, gone, 1);
+            let result = loop {
+                if let Some(gone) = sizes.checked("job") {
+                    break gone;
+                }
+                ensure!(start.elapsed() < Duration::from_secs(5), "final scan stalled");
+                thread::sleep(Duration::from_millis(1));
+            };
+            if early.is_some_and(|bytes| bytes > LIMIT) || last.is_some_and(|bytes| bytes > LIMIT) {
+                assert_eq!(result.end, End::failed("shared output exceeded its limit"));
+            } else if last.is_none() {
+                assert!(result.end.reason.contains("cannot check shared output"));
+                assert_eq!(result.end.outcome, Outcome::Failed);
+            } else {
+                assert_eq!(result.end.outcome, Outcome::Succeeded);
+            }
+        }
     }
     Ok(())
 }

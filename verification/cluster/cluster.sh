@@ -37,6 +37,10 @@ done
 for fault in stale reopen adopt; do
     run_tlc Volume Spec 'INVARIANT CorrectVolume' 12 "CONSTANTS Expected = \"right\" Fault = \"$fault\""
 done
+run_tlc SharedOutput Spec 'INVARIANT Correct' 0 'CONSTANT Fault = "none"'
+for fault in race forget skip ignoreError wrongVolume; do
+    run_tlc SharedOutput Spec 'INVARIANT Correct' 12 "CONSTANT Fault = \"$fault\""
+done
 depends() {
     run_tlc Depends "$4" "$5" "$6" "CONSTANTS Count = $1 Solo = $2 Fault = \"$3\""
 }
@@ -78,7 +82,7 @@ for fault in skip age; do
     run_tlc Affinity Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Recovery Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
-for fault in copy partial wait origin; do
+for fault in copy partial wait origin hidden; do
     run_tlc Recovery Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Membership Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'

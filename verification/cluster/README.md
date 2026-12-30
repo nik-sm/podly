@@ -81,12 +81,14 @@ The cluster check also runs the following models and verifies counterexamples wi
 | [Depends](Depends.tla) | Dependencies, replacement, queue order and recovery |
 | [Membership](Membership.tla) | Recovery after worker removal, renaming and name reuse |
 | [Rejoin](Rejoin.tla) | Lost job replacement, cancellation across a server restart, refusal of an unseen assignment and eventual termination after reconnection |
-| [Recovery](Recovery.tla) | Former assignments, partial journal reports and lost results |
+| [Recovery](Recovery.tla) | Former assignments, partial journal reports, temporary packing failures and lost results |
 | [Placement](Placement.tla) | Worker capacity, exclusive GPUs and reservations |
 | [Affinity](Affinity.tla) | Bounded preference for the previous build worker |
 | [Workspace](Workspace.tla) | Serial builds across recovery and reuse after success |
 | [Drain](Drain.tla) | Assignments in transit, late reports, refusal without a supervisor, separate termination, result delivery, confirmation and explicit restart |
 | [Volume](Volume.tla) | Shared volume identity, interrupted preparation and mount changes before launch |
+
+The [SharedOutput model](SharedOutput.tla) checks the decision to report success during one worker process. A periodic scan can finish after the command exits. The worker waits for the pending scan and remembers any excess. A periodic read error leaves the final check responsible for the decision. The final check must read the original volume and find the output within the limit. The model assumes a stable job directory after exit. A worker crash can lose an observation held only in memory. The restarted worker checks the original directory again before reporting success.
 
 The volume model assumes the mount stays stable while Podman creates the container. The models use small clusters and abstract file contents. The [virtual machines](../machines/test.py) exercise real transfers, network storage, services, reboots, power loss and disconnection. A virtual power failure cannot reproduce every physical disk failure.
 
@@ -95,3 +97,17 @@ The volume model assumes the mount stays stable while Podman creates the contain
 The server can assign replacement B while worker Oak is offline. Original job A might still start or finish on Oak before Oak receives the cancellation. A successor server may have only a copy of the queue from before the assignment. The server records cancellation of A in the same transaction as B, even when the server has no record of Oak yet. The server sends the cancellation when Oak reports the open job or asks for the undelivered assignment. After synchronization the worker refuses any new launch of A and stops a running A. A completed A keeps the recorded outcome.
 
 \`Rejoin.tla\` checks that a restart preserves cancellation and that A eventually stops after Oak rejoins. The progress check assumes that communication resumes and Podman can stop the container. The model allows A and B to overlap while Oak is disconnected. The model does not guarantee immediate remote cancellation.
+
+### Regression tests for recovery
+
+| What can go wrong | Model fault | Rust test in [the process suite](../../tests/cluster.rs) |
+|---|---|---|
+| A worker starts a replaced job after receiving cancellation | Rejoin `launch` | `replacing_a_lost_job_stops_the_original_when_its_worker_rejoins` |
+| The successor has only a queue entry when the operator replaces a lost job | Rejoin `stale` | `a_replacement_cancels_an_assignment_missing_from_a_recovered_queue` |
+| The worker delivers files to a successor and returns to the original server | Recovery `origin` | `the_original_server_knows_when_another_server_received_the_results` |
+| A packing failure briefly hides a pending delivery | Recovery `hidden` | `a_temporary_packing_error_does_not_report_lost_results` |
+| The worker checks a surviving job against a different volume | SharedOutput `wrongVolume` | `a_surviving_job_uses_its_original_shared_volume_for_the_final_check` |
+| A short job exceeds the limit between periodic scans | SharedOutput `skip` | `shared_output_limits_apply_to_new_jobs_even_after_a_server_restart` |
+| Stop overlooks an assignment that the worker never received | Drain `localOnly` | `stop_reconciles_an_assignment_that_never_reached_the_journal` |
+
+The [volume tests](../../src/cluster/volume.rs) exercise both orders of periodic scan processing and job exit. The tests use real files and directories for an empty output, the exact limit, an excess of one byte and a missing directory.

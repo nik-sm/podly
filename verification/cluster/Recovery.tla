@@ -18,6 +18,13 @@ Report ==
 Details ==
     /\ reported /\ journal # "absent" /\ spec' = TRUE
     /\ UNCHANGED <<journal,copied,reported,delivered,decision>>
+\* The worker still has the files during a temporary packing error.
+\* The worker reports a pending delivery during the entire retry delay.
+Packing ==
+    /\ ~delivered /\ journal \in {"sending","retry"}
+    /\ journal' = IF journal = "sending" THEN "retry" ELSE "sending"
+    /\ UNCHANGED <<copied,reported,spec,delivered,decision>>
+Moving == journal = "sending" \/ (journal = "retry" /\ Fault # "hidden")
 Deliver ==
     /\ reported /\ journal = "sending" /\ delivered' = TRUE
     /\ UNCHANGED <<journal,copied,reported,spec,decision>>
@@ -29,14 +36,14 @@ Decide ==
        [] delivered -> "ready"
        \* The job's original server can also be missing files, after
        \* the worker returned results to a successor, then came back.
-       [] journal = "sending" \/ Fault = "wait"
+       [] Moving \/ Fault = "wait"
           \/ (journal = "returnedToSuccessor" /\ Fault = "origin") -> "wait"
        [] OTHER -> "lost"
     /\ UNCHANGED <<journal,copied,reported,spec,delivered>>
-Next == Copy \/ Report \/ Details \/ Deliver \/ Decide
+Next == Copy \/ Report \/ Details \/ Packing \/ Deliver \/ Decide
 Spec == Init /\ [][Next]_vars
 Safe == /\ decision = "reserve" => (journal = "open" /\ spec)
-        /\ decision = "wait" => journal = "sending"
+        /\ decision = "wait" => journal \in {"sending","retry"}
         /\ decision = "lost" => journal \in {"absent","deleted","returnedToSuccessor"}
         /\ decision = "ready" => delivered
 =======================================================================
