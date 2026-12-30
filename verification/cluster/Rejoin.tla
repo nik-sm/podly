@@ -42,7 +42,8 @@ Restart ==
     /\ canceled' = IF Fault = "forget" THEN FALSE ELSE canceled
     /\ UNCHANGED <<oak,a,b,received,startedLate>>
 Next == Remove \/ Replace \/ StartB \/ Rejoin \/ Sync \/ StartA \/ FinishA \/ StopA \/ Restart
-Spec == Init /\ [][Next]_vars /\ WF_vars(Sync) /\ WF_vars(StopA)
+Spec == Init /\ [][Next]_vars
+Fair == Spec /\ WF_vars(Sync) /\ WF_vars(StopA)
 Safe == ~startedLate /\ (b # "absent" => canceled)
 Settles == (oak = "joined") ~> (a \in {"refused","finished","stopped"})
 =============================================================================
