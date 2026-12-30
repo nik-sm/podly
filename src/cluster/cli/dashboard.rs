@@ -145,11 +145,11 @@ fn worker(w: &Worker) -> String {
     if let (Some(cap), Some(free)) = (&w.capacity, &w.free) {
         text += &format!(
             "   free {}/{} CPU   {}/{} GB RAM   {}/{} GPU   {}",
-            free.cpus,
+            free.left.cpus,
             cap.cpus,
-            free.ram_gb,
+            free.left.ram_gb,
             cap.ram_gb,
-            free.devices.len(),
+            free.left.devices.len(),
             cap.devices.len(),
             if cap.enforced { "enforced" } else { "accounting only" }
         );

@@ -242,9 +242,9 @@ pub(super) fn print_workers(workers: Vec<Worker>, json: bool) -> Result<()> {
             };
             let (cpus, ram, gpus, limits, tags) = match (worker.capacity, worker.free) {
                 (Some(c), Some(f)) => (
-                    format!("{}/{}", f.cpus, c.cpus),
-                    format!("{}/{}", f.ram_gb, c.ram_gb),
-                    format!("{}/{}", f.devices.len(), c.devices.len()),
+                    format!("{}/{}", f.left.cpus, c.cpus),
+                    format!("{}/{}", f.left.ram_gb, c.ram_gb),
+                    format!("{}/{}", f.left.devices.len(), c.devices.len()),
                     if c.enforced { "enforced" } else { "accounting only" },
                     c.tags.into_iter().collect::<Vec<_>>().join(","),
                 ),
@@ -312,12 +312,7 @@ impl<'a> Preview<'a> {
                 }
                 Some(_) => {
                     info.matching_workers.push(name.clone());
-                    if worker.reserved_for.is_none()
-                        && worker.free.is_some_and(|f| {
-                            f.free().allocate(name, resources).is_some()
-                                && (!resources.exclusive || worker.open.is_empty())
-                        })
-                    {
+                    if !worker.reserved && worker.free.is_some_and(|f| f.allocate(name, resources).is_some()) {
                         info.available_workers.push(name.clone());
                     }
                     continue;

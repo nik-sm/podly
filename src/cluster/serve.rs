@@ -235,7 +235,8 @@ pub struct Worker {
     pub online: bool,
     pub last_seen_secs: u64,
     pub capacity: Option<super::placement::Capacity>,
-    pub free: Option<super::placement::Capacity>,
+    pub free: Option<super::placement::Free>,
+    pub reserved: bool,
     pub reserved_for: Option<String>,
     pub open: Vec<String>,
     pub moving: Vec<Moving>,
@@ -281,7 +282,7 @@ struct Seen {
     sequence: (i64, u64),
     stats: super::metrics::Stats,
     capacity: Option<super::placement::Capacity>,
-    free: Option<super::placement::Capacity>,
+    free: Option<super::placement::Free>,
     last: Instant,
     open: Vec<String>,
     moving: Vec<Moving>,
@@ -814,8 +815,7 @@ impl Service {
             }
         }
         let mut jobs = server.held(&ids, &sync.open)?;
-        let free =
-            capacity.as_ref().map(|capacity| super::placement::available(capacity, &jobs)).transpose()?.map(|f| f.left);
+        let free = capacity.as_ref().map(|capacity| super::placement::available(capacity, &jobs)).transpose()?;
         // Account for all assignments, but avoid resending large commands
         // the worker already has. Leave room for a page of changes too.
         jobs.retain(|job| {
@@ -1041,6 +1041,7 @@ impl Service {
                 last_seen_secs: last.elapsed().as_secs(),
                 capacity: capacity.clone(),
                 free: free.clone(),
+                reserved: waiting.values().any(|w| w.reserved.as_ref() == Some(name)),
                 reserved_for: waiting.iter().find(|(_, w)| w.reserved.as_ref() == Some(name)).map(|(id, _)| id.clone()),
                 name: name.clone(),
                 online: last.elapsed() < ONLINE,
@@ -1356,7 +1357,7 @@ mod tests {
         assert!(service.worker_list()[0].capacity.is_none());
         let job = Job { spec: spec(None), ..job };
         assert!(work(&service, &oak, report(vec![job.clone()])).0.is_empty());
-        assert_eq!(service.worker_list()[0].free.as_ref().unwrap().cpus, 0);
+        assert_eq!(service.worker_list()[0].free.as_ref().unwrap().left.cpus, 0);
         assert!(!service.server.lock().lost(&job)?);
         let ended = Job { end: Some(End::failed("finished")), ..job };
         assert_eq!(ids(&work(&service, &oak, Sync { open: vec![], ..report(vec![ended]) }).0), ["new"]);

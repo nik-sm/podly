@@ -73,7 +73,9 @@ impl Capacity {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Free {
+    #[serde(flatten)]
     pub(super) left: Capacity,
     busy: bool,
     exclusive: bool,

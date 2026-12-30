@@ -1305,7 +1305,7 @@ fn unmatched_submissions_fail_unless_forced_and_busy_workers_still_match() {
     lab.serve("s1", "");
     lab.join("s1", "oak");
     let id = lab.id("one");
-    let submit = ["cluster", "submit", "--id", &id, "--cmd", "echo one >/witness/starts; sleep 2"];
+    let submit = ["cluster", "submit", "--exclusive", "--id", &id, "--cmd", "echo one >/witness/starts; sleep 2"];
     let out = lab.ask("s1", &submit);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--force"));
@@ -1314,7 +1314,7 @@ fn unmatched_submissions_fail_unless_forced_and_busy_workers_still_match() {
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("No worker online"));
     assert!(!lab.ask("s1", &["cluster", "resubmit", &id]).status.success());
-    lab.work("oak", 1, "");
+    lab.work("oak", 2, "");
     lab.started("one");
     let out = lab.ask("s1", &["cluster", "submit", "--cmd", "true", "--cpus", "4"]);
     assert!(!out.status.success());
