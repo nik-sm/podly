@@ -411,6 +411,14 @@ impl Worker {
         let Reply::Work { accepting, idle, jobs, list, seen } = self.ask(&Request::Sync(sync), &[])? else {
             bail!("unexpected answer")
         };
+        // A grant can fail. Apply every cancellation before processing any grants.
+        for job in jobs.iter().filter(|job| job.canceled) {
+            if let Some(preparing) = self.preparing.get(&job.id) {
+                preparing.canceled.store(true, Ordering::Relaxed);
+            } else {
+                self.canceled.insert(job.id.clone());
+            }
+        }
         self.update_mode(dir)?;
         self.news.drain(..count);
         self.copies.copy(&list)?;
@@ -436,17 +444,13 @@ impl Worker {
     fn receive(&mut self, job: &Job) -> Result<()> {
         super::check_id(&job.id)?;
         if self.journal.store().get(&job.id)?.is_some() {
-            if job.canceled {
-                self.canceled.insert(job.id.clone());
-            }
             return Ok(());
         }
         if job.worker.as_ref() != Some(&self.server.id()) {
             // Old grants can only supervise jobs already in the journal.
             return Ok(());
         }
-        if let Some(preparing) = self.preparing.get(&job.id) {
-            preparing.canceled.fetch_or(job.canceled, Ordering::Relaxed);
+        if self.preparing.contains_key(&job.id) {
             return Ok(());
         }
         if self.mode == Mode::Cancel || job.canceled {
@@ -462,13 +466,8 @@ impl Worker {
         progress.lock().job = job.id.clone();
         let observed = progress.clone();
         let thread = thread::spawn(move || stage(&containers, &files, &mut server, &own, &stop, &observed));
-        // Without files, this takes no time.
-        let start = Instant::now();
-        while !thread.is_finished() && start.elapsed() < Duration::from_millis(20) {
-            thread::sleep(Duration::from_millis(1));
-        }
         self.preparing.insert(job.id.clone(), Preparing { job: job.clone(), canceled, thread, progress });
-        self.start_prepared()
+        Ok(())
     }
 
     /// Start the jobs whose files are here.
@@ -512,8 +511,13 @@ impl Worker {
             if let Some(reused) = prepared.incremental {
                 self.monitor.running.insert(job.id.clone(), (Instant::now(), reused));
             }
-            self.helpers.push(self.containers.launch(permit, prepared)?);
-            step("launched");
+            match self.containers.launch(permit, prepared) {
+                Ok(child) => {
+                    self.helpers.push(child);
+                    step("launched");
+                }
+                Err(error) => super::container::note_stop(&self.containers.job(&job.id), &format!("{error:#}"))?,
+            }
         }
         Ok(())
     }

@@ -391,7 +391,7 @@ exit 7
 "#;
 
 /// The first reason counts, and none if the job ended just in time.
-fn note_stop(folder: &Path, why: &str) -> Result<()> {
+pub(super) fn note_stop(folder: &Path, why: &str) -> Result<()> {
     if !folder.join("result").exists() && !folder.join("stopped").exists() {
         fs::write(folder.join("stopped"), why)?;
     }

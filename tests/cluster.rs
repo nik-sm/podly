@@ -2780,3 +2780,94 @@ fn the_original_server_knows_when_another_server_received_the_results() {
     assert_eq!(out.status.code(), Some(5), "{out:?}");
     assert_eq!(fs::read(lab.path("second/app")).unwrap(), b"ready\n");
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_mixed_reply_cancels_preparation_before_launch_in_either_order() {
+    for cancel_first in [false, true] {
+        let mut lab = Lab::new();
+        lab.serve("s1", "");
+        lab.join("s1", "oak");
+        lab.work("oak", 2, "");
+        let gate = lab.run(
+            "s1",
+            &[
+                "cluster",
+                "submit",
+                "--force",
+                "--cmd",
+                "echo gate >>/witness/starts; while [ ! -f /witness/finish ]; do sleep .02; done",
+            ],
+        );
+        lab.started("gate");
+        // B's inspection returns when the worker begins handling A's grant.
+        // Delay only the responses. Every inspection and job uses real Podman.
+        let bin = lab.path("bin");
+        fs::rename(bin.join("podman"), bin.join("original")).unwrap();
+        program::write_program(
+            &bin.join("podman"),
+            r#"#!/bin/sh
+set -eu
+dir=$(dirname "$0")
+if test "$1 $2" = 'image inspect'; then
+    if mkdir "$dir/first" 2>/dev/null; then
+        "$dir/original" "$@" >"$dir/answer"
+        touch "$dir/held"
+        for i in $(seq 1 1500); do
+            if test -e "$dir/other"; then cat "$dir/answer"; exit 0; fi
+            sleep .01
+        done
+        exit 1
+    fi
+    touch "$dir/other"
+    sleep .08
+fi
+exec "$dir/original" "$@"
+"#,
+        );
+        let a = lab.id("a");
+        let b = lab.id("b");
+        for cancel in [cancel_first, !cancel_first] {
+            if cancel {
+                lab.run("s1", &["cluster", "submit", "--id", &b, "--cmd", "echo b >>/witness/starts"]);
+            } else {
+                lab.run(
+                    "s1",
+                    &["cluster", "submit", "--id", &a, "--after", &gate, "--cmd", "echo a >>/witness/starts"],
+                );
+            }
+        }
+        wait("first inspection is waiting", || bin.join("held").exists().then_some(()));
+        lab.run("s1", &["cluster", "cancel", &b]);
+        fs::write(lab.path("witness/finish"), "").unwrap();
+        lab.run("s1", &["cluster", "wait", &a, "--timeout", "25s"]);
+        assert_eq!(lab.seen("starts", "a"), 1);
+        assert_eq!(lab.ask("s1", &["cluster", "wait", &b, "--timeout", "10s"]).status.code(), Some(2));
+        assert_eq!(lab.status("s1", "b").unwrap(), Status { state: "not started".into(), reason: "canceled".into() });
+        assert_eq!(lab.seen("starts", "b"), 0);
+    }
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_job_helper_spawn_failure_does_not_stop_other_jobs() {
+    // Linux allows 32 pages for a single argument. The added --env= prefix
+    // can make a valid client argument too long for the job helper.
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let pages = Command::new("getconf").arg("PAGESIZE").output().unwrap();
+    let page: usize = std::str::from_utf8(&pages.stdout).unwrap().trim().parse().unwrap();
+    if page != 4096 {
+        return;
+    }
+    let env = format!("TEST={}", "a".repeat(32 * page - 6));
+    let job = lab.run("s1", &["cluster", "submit", "--force", "--env", &env, "--entrypoint", "/bin/true"]);
+    let next = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "echo ok"]);
+    lab.run("s1", &["cluster", "wait", &next, "--timeout", "15s"]);
+    let out = lab.run("s1", &["cluster", "status", &job, "--json"]);
+    let status: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(status["state"], "failed");
+    assert!(status["reason"].as_str().unwrap().contains("cannot start the job helper"));
+}
