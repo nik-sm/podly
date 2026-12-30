@@ -839,7 +839,7 @@ impl Service {
         // Recheck under the commit lock. The worker may have rejoined.
         check(&server)?;
         let logs = remove_logs && !server.logs_deleted(&job)?;
-        let lists = server.lists(&known)?;
+        let lists = server.lists(Some(&job))?;
         let present = !lists.is_empty() || server.results(&job)?.is_none();
         if !dry_run {
             if present || logs {
@@ -847,7 +847,7 @@ impl Service {
             }
             drop(server);
             if present {
-                self.clone().sweep(lists.into_iter().collect());
+                self.clone().sweep(lists);
                 step("cleaned");
             }
             if remove_logs {
@@ -1200,13 +1200,7 @@ impl Service {
             }
             Ok(hashes)
         };
-        let mut needed = HashSet::new();
-        {
-            let server = self.server.lock();
-            for job in server.store().jobs()? {
-                needed.extend(server.lists(&job)?);
-            }
-        }
+        let needed = self.server.lock().lists(None)?;
         let mut needed = hashes(&needed)?;
         needed.extend(self.server.lock().image_files()?);
         let old = old.map(hashes).transpose()?;

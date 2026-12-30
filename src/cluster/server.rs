@@ -1,5 +1,6 @@
 //! The job list of a server, and who may use it.
 use std::{
+    collections::HashSet,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -310,9 +311,9 @@ impl Server {
         // report without sending another cleanup request for each one.
         let mut query = self.store.0.prepare_cached(
             "SELECT f.job, r.job IS NOT NULL AND r.list IS NULL AND (NOT ?4 OR f.logs_deleted)
-             FROM finished f JOIN jobs ON f.job=jobs.id LEFT JOIN results r ON r.job=f.job
+             FROM finished f LEFT JOIN results r ON r.job=f.job
              WHERE f.job>?1 AND f.at<=unixepoch()-?2
-             AND (?3 IS NULL OR project=?3)
+             AND (?3 IS NULL OR (SELECT project FROM jobs WHERE id=f.job)=?3)
              ORDER BY f.job LIMIT 500",
         )?;
         Ok(query
@@ -362,20 +363,28 @@ impl Server {
         Ok(self.store.get(job)?.with_context(|| format!("there is no job {job}"))?.end.is_some())
     }
 
-    /// The lists of all files that one job needs or has made, unless they are deleted.
-    pub fn lists(&self, job: &Job) -> Result<Vec<Content>> {
-        let results = self.results(&job.id)?;
-        if results.as_ref().is_some_and(|results| results.list.is_none()) {
-            return Ok(Vec::new());
+    /// Live input and output manifests for one job or the whole server.
+    pub(super) fn lists(&self, job: Option<&str>) -> Result<HashSet<Content>> {
+        // A missing results row keeps the inputs. A null list releases them.
+        let filter = if job.is_some() { "AND j.id=?" } else { "" };
+        let mut query = self.store.0.prepare_cached(&format!(
+            r#"SELECT j.server, j."end" IS NOT NULL, j.spec, r.list
+               FROM jobs j LEFT JOIN results r ON r.job=j.id
+               WHERE (r.job IS NULL OR r.list IS NOT NULL) {filter}"#
+        ))?;
+        let mut rows = query.query(rusqlite::params_from_iter(job))?;
+        let mut lists = HashSet::new();
+        while let Some(row) = rows.next()? {
+            let (server, over, spec, output): (String, bool, String, Option<String>) = row.try_into()?;
+            // Earlier servers' copies describe their inputs, never ours.
+            if server == self.id && !(over && spec.is_empty()) {
+                lists.extend(serde_json::from_str::<Spec>(&spec)?.input);
+            }
+            if let Some(output) = output {
+                lists.insert(serde_json::from_str(&output)?);
+            }
         }
-        // An earlier server may have forgotten the command of a job that is over.
-        // Copies from a former server describe its files, never ours.
-        let input = if job.server != self.id || (job.end.is_some() && job.spec.is_empty()) {
-            None
-        } else {
-            serde_json::from_str::<Spec>(&job.spec)?.input
-        };
-        Ok(input.into_iter().chain(results.and_then(|results| results.list)).collect())
+        Ok(lists)
     }
 
     /// Let machines join for a while. Returns the secret that they need.

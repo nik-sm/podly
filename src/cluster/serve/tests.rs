@@ -515,6 +515,7 @@ fn files_stay_as_long_as_a_job_needs_them() {
             .to_string()
             .contains("not over")
     );
+    assert_eq!(service.server.lock().lists(Some("a")).unwrap(), HashSet::from([first.clone(), made.clone()]));
     sweep(&[&first, &second, &made]);
     assert!(is_there(&first) && is_there(&second) && is_there(&made));
     assert!(matches!(
@@ -523,6 +524,8 @@ fn files_stay_as_long_as_a_job_needs_them() {
     ));
     wait_for_deletion(&service, &made);
     assert!(!is_there(&first) && !is_there(&made) && is_there(&second));
+    assert!(service.server.lock().lists(Some("a")).unwrap().is_empty());
+    assert_eq!(service.server.lock().lists(None).unwrap(), HashSet::from([second.clone()]));
     assert_eq!(results("a").unwrap().list, None);
     assert!(matches!(deliver(&oak, &made, "").unwrap(), Reply::Done));
     assert!(matches!(deliver(&oak, &second, "").unwrap(), Reply::Done), "a late worker changes nothing");
