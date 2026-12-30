@@ -1299,6 +1299,11 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
     let names = SessionNames::new(&paths.state_dir, &loc.name);
     let inside = env.env_var("PODLY_SANDBOX").as_deref() == Some("1");
     let available = runner.check_available().is_ok();
+    let project_socket =
+        env.env_var("PODLY_CLUSTER_DIR").is_some_and(|folder| Path::new(&folder).join("socket").exists());
+    if inside && !available && project_socket && json {
+        return print_json(&serde_json::json!({"inside_sandbox": true, "cluster_access": true}));
+    }
     ensure!(
         available || !inside,
         "you are inside a sandbox, and its settings are not visible here. Run `podly info` on the host"
@@ -1358,6 +1363,7 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
             podman_options: &'a [String],
             volumes: &'a [VolumeEntry],
             inside_sandbox: bool,
+            cluster_access: bool,
         }
         return print_json(&Description {
             name: &loc.name,
@@ -1380,6 +1386,11 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
             podman_options: &settings.all_opts,
             volumes: &settings.volumes,
             inside_sandbox: inside,
+            cluster_access: if inside {
+                project_socket
+            } else {
+                running.as_ref().is_some_and(|c| c.mounts.iter().any(|m| m.destination == "/run/podly-cluster"))
+            },
         });
     }
 

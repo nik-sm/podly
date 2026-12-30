@@ -87,9 +87,11 @@ pub enum ClusterCommand {
         #[arg(long, value_name = "DIR")]
         shared_data: Option<PathBuf>,
     },
-    /// Change a setting on the server for future submissions
-    #[command(subcommand)]
-    Config(ConfigCommand),
+    /// Show the shared output limit or change the limit for new jobs on the server
+    Config {
+        #[command(subcommand)]
+        command: Option<ConfigCommand>,
+    },
     /// Print an invitation for all machines that join in the next ten minutes
     Invite,
     /// Register this machine and start a worker in the foreground by default
@@ -240,7 +242,9 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     },
     /// Delete the inputs and results of jobs that are over, to free disk space
     ///
-    /// The server keeps job records. Use --logs to delete logs and
+    /// On the server, --older-than selects jobs from all projects. A sandbox
+    /// can clean up only the current project. The server keeps job records.
+    /// Use --logs to delete logs and
     /// --clean-shared-output to delete shared output. Preview either operation
     /// with --dry-run. Unfinished consumers protect required server files.
     Cleanup {
@@ -902,7 +906,16 @@ impl Client {
                 return Ok(i32::from(failed));
             }
             ClusterCommand::Remove { name } => drop(self.ask(&Request::Remove { name })?),
-            ClusterCommand::Config(ConfigCommand::Set { gb, .. }) => {
+            ClusterCommand::Config { command: None } => {
+                let Reply::Storage { shared_output_gb, .. } = self.ask(&Request::Storage)?.0 else {
+                    bail!("unexpected answer")
+                };
+                match shared_output_gb {
+                    Some(gb) => println!("shared-output-gb {gb}"),
+                    None => println!("Shared storage is disabled"),
+                }
+            }
+            ClusterCommand::Config { command: Some(ConfigCommand::Set { gb, .. }) } => {
                 self.ask(&Request::SetLimit { gb })?;
                 println!("Shared output limit for new jobs: {gb} GB");
             }

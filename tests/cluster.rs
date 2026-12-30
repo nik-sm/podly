@@ -1030,7 +1030,9 @@ fn shared_output_limits_apply_to_new_jobs_even_after_a_server_restart() {
     let mut lab = Lab::new();
     lab.shared();
     let set = |lab: &Lab, gb: &str| lab.run("s1", &["cluster", "config", "set", "shared-output-gb", gb]);
+    assert_eq!(lab.run("s1", &["cluster", "config"]), "shared-output-gb 100");
     set(&lab, "1");
+    assert_eq!(lab.run("s1", &["cluster", "config"]), "shared-output-gb 1");
     let id = lab.id("large");
     let submit = [
         "cluster",
@@ -1603,6 +1605,9 @@ fn two_real_sandboxes_only_control_their_own_jobs() {
         test -S /run/podly-cluster/socket
         test ! -e /run/podly-cluster/server.json
         test ! -w /run/podly-cluster/server
+        podly info --json | grep -Eq '"cluster_access": *true'
+        if podly cluster doctor 2>why; then exit 1; fi
+        grep -q 'podly cluster workers' why
         echo private >file
         podly cluster workers --json
         podly cluster submit --force --id {id}@"$(cat /run/podly-cluster/server)" --input file --collect result --cmd 'cat input/file >output/from-agent'

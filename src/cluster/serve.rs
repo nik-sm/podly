@@ -185,7 +185,7 @@ pub enum Reply {
     Storage {
         free: u64,
         total: u64,
-        shared: bool,
+        shared_output_gb: Option<u32>,
         image: String,
     },
     Ids(Vec<String>),
@@ -429,6 +429,17 @@ impl Service {
         Ok(())
     }
 
+    fn shared_output_gb(&self, server: &Server) -> Result<Option<u32>> {
+        if self.volume.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(server.store().0.query_row(
+            "SELECT coalesce((SELECT value FROM settings WHERE name = 'shared-output-gb'), 100)",
+            [],
+            |row| row.get(0),
+        )?))
+    }
+
     fn answer(self: Arc<Self>, member: &Member, request: Request, bytes: &[u8]) -> Result<(Reply, Vec<u8>)> {
         let project = (member.role == Role::Agent).then_some(member.id.as_str());
         let allowed = if let Some(project) = project {
@@ -475,7 +486,12 @@ impl Service {
             }
             Request::Storage => {
                 let (free, total) = super::files::space(&self.outputs)?;
-                Reply::Storage { free, total, shared: self.volume.is_some(), image: self.default_image.clone() }
+                Reply::Storage {
+                    free,
+                    total,
+                    shared_output_gb: self.shared_output_gb(&self.server.lock())?,
+                    image: self.default_image.clone(),
+                }
             }
             Request::LogTail { job, stream } => {
                 let path = self.output(&job, stream)?;
@@ -665,14 +681,8 @@ impl Service {
                 // A repeated submission with the same ID must see the original limit.
                 settings.shared_output_gb = if let Some(old) = owner.store().get(&job)? {
                     serde_json::from_str::<Spec>(&old.spec)?.shared_output_gb
-                } else if self.volume.is_some() {
-                    Some(owner.store().0.query_row(
-                        "SELECT coalesce((SELECT value FROM settings WHERE name = 'shared-output-gb'), 100)",
-                        [],
-                        |row| row.get(0),
-                    )?)
                 } else {
-                    None
+                    self.shared_output_gb(&owner)?
                 };
                 if preview {
                     if let Some(original) = owner.store().get(&job)? {
