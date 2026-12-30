@@ -1199,6 +1199,7 @@ impl Client {
             }
             thread::sleep(Duration::from_millis(500));
         };
+        ensure!(results.problem != super::server::LOST_RESULTS, "job {id}: {}", results.problem);
         let list = results.list.with_context(|| format!("the files of job {id} are deleted"))?;
         self.fetch(&list, folder, only)?;
         if !results.problem.is_empty() {
@@ -1334,7 +1335,13 @@ use inspect::{print_lines, print_workers};
 
 fn find_results(job: &str, results: Option<Results>, workers: &[Worker], had: Option<&str>) -> ResultsLine {
     if let Some(Results { list, files, bytes, problem, .. }) = results {
-        let state = if list.is_some() { "ready" } else { "deleted" };
+        let state = if list.is_some() {
+            "ready"
+        } else if problem == super::server::LOST_RESULTS {
+            "lost"
+        } else {
+            "deleted"
+        };
         return ResultsLine { state, files: Some(files), bytes: Some(bytes), sent: Some(bytes), problem };
     }
     let worker = workers.iter().find(|worker| Some(worker.name.as_str()) == had);

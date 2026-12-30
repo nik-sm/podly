@@ -41,6 +41,8 @@ pub struct Results {
     pub problem: String,
 }
 
+pub(super) const LOST_RESULTS: &str = "the worker already returned these files to the previous server";
+
 /// A worker has one ID for each time it joined a server. They have one name.
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS server (key BLOB NOT NULL, forgot TEXT) STRICT;
@@ -322,7 +324,12 @@ impl Server {
             return Ok(Vec::new());
         }
         // An earlier server may have forgotten the command of a job that is over.
-        let input = serde_json::from_str::<Spec>(&job.spec).ok().and_then(|spec| spec.input);
+        let input = if job.server == self.id {
+            serde_json::from_str::<Spec>(&job.spec).ok().and_then(|spec| spec.input)
+        } else {
+            // Copies from a former server describe its files, never ours.
+            None
+        };
         Ok(input.into_iter().chain(results.and_then(|results| results.list)).collect())
     }
 

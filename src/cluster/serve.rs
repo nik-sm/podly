@@ -150,6 +150,8 @@ pub struct Sync {
     pub former: Vec<String>,
     /// Records from the worker's journal and from its copy of the list.
     pub news: Vec<Job>,
+    /// Completed journal entries whose files were returned to a different server.
+    pub returned: Vec<String>,
     /// The worker's open jobs, and how many it takes at once.
     pub open: Vec<String>,
     pub capacity: Option<super::placement::Capacity>,
@@ -612,6 +614,11 @@ impl Service {
                         if upstream.end.is_some_and(|e| e.outcome == super::Outcome::Succeeded)
                             && let Some(result) = owner.results(&upstream.id)?
                         {
+                            ensure!(
+                                result.problem != super::server::LOST_RESULTS,
+                                "the upstream files of {} were lost with the previous server",
+                                upstream.id
+                            );
                             let list = result.list.context("the upstream files were deleted")?;
                             dep.select(&self.files.tree(&list)?, &mut Default::default())?;
                         }
@@ -752,6 +759,22 @@ impl Service {
             server.was(member, &digest(token.as_bytes()))?;
         }
         server.learn(&sync.news, &ids)?;
+        for job in sync.returned {
+            ensure!(
+                sync.news.iter().any(|j| j.id == job
+                    && j.server != server.id()
+                    && j.end.is_some()
+                    && j.worker.as_ref().is_some_and(|key| ids.contains(key))),
+                "invalid previous delivery"
+            );
+            server.deliver(&Results {
+                job,
+                list: None,
+                files: 0,
+                bytes: 0,
+                problem: super::server::LOST_RESULTS.into(),
+            })?;
+        }
         if sync.news.iter().any(|job| job.end.is_some()) {
             step("learned");
         }
@@ -1064,6 +1087,7 @@ mod tests {
             stats: Default::default(),
             volume: None,
             former: vec![],
+            returned: vec![],
             news: vec![],
             open: vec![],
             capacity: Some(super::super::placement::Capacity { cpus, ram_gb: 4 * cpus, ..Default::default() }),

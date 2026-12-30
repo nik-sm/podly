@@ -1602,3 +1602,39 @@ fn a_copied_assignment_does_not_reserve_capacity_after_a_worker_moves() {
     lab.run("s2", &["cluster", "resubmit", &id, "--wait", "--timeout", "12"]);
     assert_eq!(lab.seen("starts", "once"), 1);
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn lost_inputs_do_not_block_cleanup_or_leave_file_consumers_waiting() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let input = lab.path("previous");
+    fs::write(&input, "old bytes").unwrap();
+    let id = lab.run(
+        "s1",
+        &["cluster", "submit", "--force", "--input", input.to_str().unwrap(), "--cmd", "cp input/previous output/file"],
+    );
+    lab.run("s1", &["cluster", "collect", &id, lab.path("out").to_str().unwrap()]);
+    lab.run("oak", &["worker", "stop", "--drain", "--wait"]);
+    lab.kill("s1");
+    lab.serve("s2", "");
+    lab.join("s2", "oak");
+    lab.work("oak", 1, "");
+    wait("recovery", || lab.run("s2", &["cluster", "status", "--all", "--json"]).contains("\"lost\"").then_some(()));
+    let out = lab.ask("s2", &["cluster", "submit", "--after", &format!("{id}/file"), "--cmd", "true"]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("lost"), "{out:?}");
+    let new =
+        lab.run("s2", &["cluster", "submit", "--after", &id, "--cmd", "head -c 1048576 /dev/urandom >output/new"]);
+    lab.run("s2", &["cluster", "collect", &new, lab.path("fresh").to_str().unwrap()]);
+    let present = || {
+        walkdir::WalkDir::new(lab.path("s2/cluster/server/files"))
+            .into_iter()
+            .flatten()
+            .any(|f| f.metadata().is_ok_and(|m| m.len() == 1048576))
+    };
+    assert!(present());
+    lab.run("s2", &["cluster", "cleanup", &new]);
+    wait("new result deleted", || (!present()).then_some(()));
+}

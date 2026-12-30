@@ -345,6 +345,16 @@ impl Worker {
             news.extend(store.get(id)?);
         }
         shorten(&mut news);
+        let mut returned = Vec::new();
+        for (job, (own, _)) in news.iter().zip(&self.news) {
+            if *own
+                && job.server != self.server.server
+                && job.end.as_ref().is_some_and(|end| end.outcome != super::Outcome::NotStarted)
+                && !self.containers.job(&job.id).try_exists()?
+            {
+                returned.push(job.id.clone());
+            }
+        }
         let count = news.len();
         let open = self.journal.store().open_jobs()?.into_iter().map(|job| job.id).collect();
         let available = self.containers.volume.as_ref().is_none_or(|volume| self.probe.ready(volume));
@@ -367,7 +377,8 @@ impl Worker {
         };
         let incoming = self.preparing.values().map(|p| p.progress.lock().clone()).collect();
         let stats = super::metrics::Stats { load, incoming, builds: self.monitor.builds.clone(), state: state.into() };
-        let sync = Sync { volume, former, news, open, capacity, seen: self.seen, moving, stats: Box::new(stats) };
+        let sync =
+            Sync { volume, former, news, returned, open, capacity, seen: self.seen, moving, stats: Box::new(stats) };
         let Reply::Work { jobs, list, seen } = self.ask(&Request::Sync(sync), &[])? else { bail!("unexpected answer") };
         self.news.drain(..count);
         self.copies.copy(&list)?;
