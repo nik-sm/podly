@@ -234,16 +234,20 @@ fn connect(target: SocketAddr, server: &str, protocol: &[u8]) -> Result<Link> {
 /// Find the server. The address where it answers comes first from then on, so
 /// that others, which may not even refuse a connection, cost time only once.
 fn reach(member: &mut Membership) -> Result<Link> {
-    let mut problem = anyhow!("no address");
+    let mut problems = Vec::new();
+    let mut tried = std::collections::HashSet::new();
     for name in member.addresses.split(',') {
         let targets = match name.to_socket_addrs() {
             Ok(targets) => targets,
             Err(error) => {
-                problem = anyhow!(error).context(format!("cannot find the address of the server, {name}"));
+                problems.push(format!("cannot find the address of the server, {name}: {error}"));
                 continue;
             }
         };
         for target in targets {
+            if !tried.insert(target) {
+                continue;
+            }
             match connect(target, &member.server, PROTOCOL) {
                 Ok(link) => {
                     let first = target.to_string();
@@ -251,11 +255,14 @@ fn reach(member: &mut Membership) -> Result<Link> {
                     member.addresses = [first.as_str()].into_iter().chain(others).collect::<Vec<_>>().join(",");
                     return Ok(link);
                 }
-                Err(error) => problem = error.context(format!("cannot reach the server at {name}")),
+                Err(error) => {
+                    let resolved = if name == target.to_string() { String::new() } else { format!(" ({target})") };
+                    problems.push(format!("{name}{resolved}: {error:#}"));
+                }
             }
         }
     }
-    Err(problem)
+    Err(anyhow!("cannot reach the server at {}", problems.join(", ")))
 }
 
 /// Ask the server that this machine belongs to.
@@ -382,6 +389,7 @@ mod tests {
         let mut nowhere = member("127.0.0.1:1,podly.invalid:1", "", "");
         let error = ask::<_, String>(&mut nowhere, &"", &[]).unwrap_err();
         assert!(format!("{error:#}").contains("cannot find the address of the server, podly.invalid:1"), "{error:#}");
+        assert!(format!("{error:#}").contains("127.0.0.1:1"), "{error:#}");
         assert_eq!(nowhere.addresses, "127.0.0.1:1,podly.invalid:1");
     }
 

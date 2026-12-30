@@ -638,7 +638,8 @@ struct Invitation {
 
 /// `podly:SERVER-SECRET@HOST:PORT,HOST:PORT`
 fn read_invitation(text: &str) -> Option<Invitation> {
-    let (keys, addresses) = text.trim().strip_prefix("podly:")?.split_once('@')?;
+    let line = text.trim().trim_start_matches("\x1b[200~").trim_end_matches("\x1b[201~");
+    let (keys, addresses) = line.strip_prefix("podly:")?.split_once('@')?;
     let (server, secret) = keys.split_once('-')?;
     let right = [server, secret].iter().all(|key| key.len() == 32) && !addresses.is_empty();
     let [server, secret, addresses] = [server, secret, addresses].map(String::from);
@@ -647,11 +648,22 @@ fn read_invitation(text: &str) -> Option<Invitation> {
 
 fn join(worker: &Path, client: &Path, name: &str, shared: Option<&Path>) -> Result<()> {
     // Not an argument, so that it stays out of the shell history.
-    eprint!("Invitation: ");
-    stderr().flush()?;
     let mut line = String::new();
-    stdin().read_line(&mut line)?;
+    let interactive = stdin().is_terminal();
+    loop {
+        if interactive {
+            eprint!("Paste the invitation and press Enter: ");
+            stderr().flush()?;
+        }
+        line.clear();
+        if stdin().read_line(&mut line)? == 0 || !interactive || !line.trim().is_empty() {
+            break;
+        }
+    }
     let Invitation { server, secret, addresses } = read_invitation(&line).context("this is not an invitation")?;
+    if interactive {
+        eprintln!("Connecting to {} …", crate::output::plain(&addresses));
+    }
     let mut journal = Journal::open(&worker.join("journal.db"))?;
     let mut member = journal.join(&server, &addresses)?;
     let file = worker.join(format!("volume-{}.json", member.id()));

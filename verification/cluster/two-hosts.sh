@@ -6,7 +6,7 @@ bin=$(realpath "$0")
 bin=$(realpath "${PODLY_BIN:-$(dirname "$bin")/podly}")
 role=${1:-}
 if [[ "$role" != server && "$role" != worker ]]; then
-    echo "Usage: $0 server | worker [--accounting-only]" >&2
+    echo "Usage: $0 server [--loopback] | worker [--accounting-only]" >&2
     exit 2
 fi
 shift
@@ -17,7 +17,14 @@ root=$(mktemp -d)
 cd "$root"
 export PODLY_STATE_DIR="$root/state" PODLY_CONFIG_DIR="$root/config"
 pid=
+terminal=
 cleanup() {
+    if [[ -n "$terminal" ]]; then
+        # Discard terminal escape sequences from copy shortcuts before the shell returns.
+        while IFS= read -rsn1 -t 0.02; do :; done
+        stty "$terminal"
+        printf '\n'
+    fi
     if [[ -n "$pid" ]]; then
         if [[ "$role" == worker ]]; then
             "$bin" worker stop || true
@@ -40,11 +47,12 @@ wait_for() {
         sleep .5
     done
 }
+if [[ -t 0 ]]; then
+    terminal=$(stty -g)
+    stty -echo
+fi
 if [[ "$role" == worker ]]; then
-    printf 'Paste the invitation here and press Enter.\n'
-    IFS= read -rs invite
-    printf '\n'
-    printf '%s\n' "$invite" | cluster join --name probe --no-start
+    cluster join --name probe --no-start
     "$bin" worker run --cpus 2 --ram-gb 8 "$@" >test.log 2>&1 &
     pid=$!
     wait_for 600 cluster status test-complete
@@ -55,9 +63,15 @@ if [[ "$role" == worker ]]; then
     echo "PASS worker"
     exit 0
 fi
+listen=0.0.0.0
+if [[ ${1:-} == --loopback ]]; then
+    listen=127.0.0.1
+    shift
+fi
+test $# = 0 || { echo "Use server or server --loopback" >&2; exit 2; }
 image=docker.io/library/debian:trixie-slim
 podman image exists "$image" || podman pull "$image"
-"$bin" cluster init --image "$image" --listen "0.0.0.0:${PODLY_TEST_PORT:-17312}" >test.log 2>&1 &
+"$bin" cluster init --image "$image" --listen "$listen:${PODLY_TEST_PORT:-17312}" >test.log 2>&1 &
 pid=$!
 wait_for 20 cluster status
 echo "Copy the following invitation to the worker. Keep the invitation private."
