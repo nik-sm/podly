@@ -2512,3 +2512,46 @@ fn an_unmatched_producer_also_bounds_the_wait_for_its_consumers() {
     assert!(lines[0]["reason"].as_str().unwrap().contains(&first));
     assert!(lines[0]["reason"].as_str().unwrap().contains("no worker online"));
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_replacement_cancels_an_assignment_missing_from_a_recovered_queue() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "elm");
+    lab.join("s1", "oak");
+    let old = lab.id("old");
+    lab.run(
+        "s1",
+        &[
+            "cluster",
+            "submit",
+            "--id",
+            &old,
+            "--force",
+            "--worker",
+            "oak",
+            "--cmd",
+            "echo old >>/witness/starts; sleep 60",
+        ],
+    );
+    // Elm copies the queue and goes offline before Oak gets the assignment.
+    lab.work("elm", 1, "");
+    wait("Elm copies the queue", || lab.log("elm").contains("ready for jobs").then_some(()));
+    lab.kill("elm");
+    lab.work("oak", 1, "");
+    lab.started("old");
+    lab.kill("oak");
+    lab.kill("s1");
+    lab.serve("s2", "");
+    lab.join("s2", "elm");
+    lab.work("elm", 1, "");
+    wait("the new server sees only the queue entry", || lab.status("s2", "old").filter(|s| s.state == "lost"));
+    lab.run("s2", &["cluster", "resubmit", &old, "--force", "--cmd", "true", "--wait", "--timeout", "12s"]);
+    lab.kill("s2");
+    lab.serve("s2", "");
+    lab.join("s2", "oak");
+    lab.work("oak", 1, "");
+    assert_eq!(lab.end("s2", "old", 0).reason, "canceled");
+    assert_eq!(lab.seen("starts", "old"), 1);
+}

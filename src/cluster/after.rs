@@ -250,8 +250,9 @@ impl Server {
             if queued {
                 old.end = Some(super::End::not_started("replaced"));
                 store.put(&old)?;
-            } else if old.worker.is_some() && old.end.is_none() {
-                // A lost worker may still start or be running the original.
+            } else if old.end.is_none() {
+                // A recovered queue entry can predate the assignment. Keep
+                // cancellation even if the server does not know the worker yet.
                 old.canceled = true;
                 store.put(&old)?;
             }

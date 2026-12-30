@@ -695,7 +695,14 @@ fn an_unassigned_job_from_another_server_requires_explicit_replacement() -> Resu
     assert!(!s.waits(&old));
     s.replace(SERVERS[1], "new", ID, &container::Spec::default())?;
     assert!(s.waits(&s.latest(ID)?));
+    old.canceled = true;
     assert_eq!(s.store.get(ID)?.unwrap(), old);
+    let owner = id(0);
+    let assignment = Job { spec: old.spec, ..granted(0, 0) };
+    s.learn(&[assignment], std::slice::from_ref(&owner))?;
+    let held = s.held(&[owner], &[ID.into()])?;
+    assert!(held.first().unwrap().canceled);
+    assert!(held.first().unwrap().end.is_none());
     Ok(())
 }
 
