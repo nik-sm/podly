@@ -446,3 +446,18 @@ fn a_snapshot_has_one_owner_and_cannot_alias_returned_files() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn unchanged_source_means_the_same_bytes_not_only_the_same_size() -> Result<()> {
+    use super::files::Capture;
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("file");
+    fs::write(&source, "print(1)")?;
+    let mut sources = Capture::default();
+    sources.add(vec![("file".into(), source.clone())])?;
+    let (_, content, _) = sources.tree.files().next().unwrap();
+    assert!(Files::matches(&source, content)?);
+    fs::write(&source, "print(2)")?;
+    assert!(!Files::matches(&source, content)?);
+    Ok(())
+}
