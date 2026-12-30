@@ -168,6 +168,12 @@ podly cluster config set shared-output-gb 200
 
 Keep the shared filesystem mounted at a stable path while Podman creates containers. The worker checks the shared volume before taking jobs. A missing or stalled volume prevents new work. The worker continues to supervise running jobs.
 
+## Free server disk space
+
+The server pauses uploads when free space falls below the smaller of 5% of disk capacity and 20 GB. On the server host, preview old jobs across all projects with `podly cluster cleanup --older-than 7d --dry-run`. Collect any results you need, then replace `--dry-run` with `--yes`. The server removes references to the selected inputs and results, then deletes unused files in the background.
+
+If an upload stops before the server records the result, unreferenced files can remain until a later cleanup sweep finds them more than 24 hours old. To reclaim space sooner, restart the server with the original `PODLY_STATE_DIR` and settings. Uploads wait for the startup scan. Workers resend missing results. Clients may need to repeat interrupted uploads.
+
 ## Retire a worker
 
 For maintenance, stop the worker and keep the registration. For retirement, run `podly worker stop --drain --wait` on the worker. To cancel the jobs, use `podly worker stop --wait`. After the worker stops, wait for `podly cluster workers` to show the worker offline. On the server, run `podly cluster remove NAME` to revoke the registration and free the name. The server refuses removal for ten seconds after the last worker report. A restart protects existing registrations for ten seconds even if the worker list shows `registered`. Each new report starts another ten-second interval. A worker registered after startup with `--no-start` can be removed immediately before the first report.
