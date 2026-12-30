@@ -91,6 +91,7 @@ The cluster check also runs the following models and verifies counterexamples wi
 | [Workspace](Workspace.tla) | Serial builds across recovery and reuse after success |
 | [Drain](Drain.tla) | Assignments in transit, late reports, refusal without a supervisor, separate termination, result delivery, confirmation and explicit restart |
 | [Volume](Volume.tla) | Shared volume identity, interrupted preparation and mount changes before launch |
+| [Reclaim](Reclaim.tla) | Cleanup commits, interrupted deletion, log visibility, shared files, published images and new uploads after restart |
 
 The [SharedOutput model](SharedOutput.tla) checks the decision to report success during one worker process. A periodic scan can finish after the command exits. The worker waits for the pending scan and remembers any excess. A periodic read error leaves the final check responsible for the decision. The final check must read the original volume and find the output within the limit. The model assumes a stable job directory after exit. A worker crash can lose an observation held only in memory. The restarted worker checks the original directory again before reporting success.
 
