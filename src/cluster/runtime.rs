@@ -63,8 +63,9 @@ impl Runtime {
         Ok(())
     }
 
+    /// prepare_build checks the runtime before creating shared output.
+    /// Check the mount sources here, once those directories exist.
     pub fn options(&self, folder: &Path, volume: Option<&Volume>, id: &str) -> Result<Vec<String>> {
-        self.check()?;
         let mut options = vec![];
         if let Some(size) = &self.shm_size {
             options.push(format!("--shm-size={size}"));

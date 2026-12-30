@@ -143,10 +143,12 @@ impl Image {
         };
         ensure!(image.id() == id, "the exported image changed");
         let mut capture = Capture::default();
+        let contents = image.contents()?;
         let files: std::collections::BTreeMap<_, _> =
-            image.contents()?.into_iter().map(|c| (c.hash.clone(), blobs.join(c.hash))).collect();
+            contents.iter().map(|c| (c.hash.clone(), blobs.join(&c.hash))).collect();
         capture.add(files.into_iter().collect())?;
-        ensure!(image.contents()?.iter().all(|c| capture.tree.contents().contains(c)), "damaged image export");
+        let captured = capture.tree.contents();
+        ensure!(contents.iter().all(|c| captured.contains(c)), "damaged image export");
         Ok((image, capture))
     }
 
