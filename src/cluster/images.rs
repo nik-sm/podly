@@ -203,7 +203,7 @@ pub fn prepare(
     };
     ensure!(image.id() == id, "wrong image for this job");
     let wanted = files.missing(image.contents()?.iter())?;
-    progress.lock().fetched_image = true;
+    progress.lock().live.fetched_image = true;
     super::transfer::receive(files, server, wanted, canceled, progress, true)?;
     // Before the import, so that a crash leaves no image without its mark.
     fs::create_dir_all(ours)?;

@@ -19,6 +19,17 @@ impl crate::cluster::placement::Capacity {
 }
 
 impl Spec {
+    pub(super) fn request_text(&self) -> String {
+        let r = &self.resources;
+        format!(
+            "{}, {} GB RAM, {}, {} GB scratch",
+            counted(r.cpus, "CPU"),
+            r.ram_gb,
+            counted(r.gpus, "GPU"),
+            r.scratch_gb
+        )
+    }
+
     pub(super) fn command_text(&self) -> Result<String> {
         if let Some(direct) = &self.runtime.direct {
             let program = direct.program.as_deref().unwrap_or("image entrypoint");
@@ -34,9 +45,9 @@ impl Spec {
 fn dependency(requested: &After, resolved: &After) -> String {
     let original = String::from(requested.clone());
     if requested == resolved {
-        format!("After {original}")
+        original
     } else {
-        format!("After {original} (resolved to {})", String::from(resolved.clone()))
+        format!("{original} (resolved to {})", String::from(resolved.clone()))
     }
 }
 
@@ -62,45 +73,40 @@ impl Line {
         if self.invalidated { "worker removed. This job cannot satisfy --after" } else { "" }
     }
 
-    pub(super) fn detail_rows(&self) -> Result<Vec<String>> {
+    /// Keep labels separate so the dashboard can align and wrap the values.
+    pub(super) fn detail_rows(&self) -> Result<Vec<(&'static str, String)>> {
         let Some(spec) = &self.details else { return Ok(Vec::new()) };
         let r = &spec.resources;
-        let mut rows = vec![format!(
-            "{}, {} GB RAM, {}, {} GB scratch",
-            counted(r.cpus, "CPU"),
-            r.ram_gb,
-            counted(r.gpus, "GPU"),
-            r.scratch_gb
-        )];
+        let mut rows = Vec::new();
         if let Some(worker) = &r.worker {
-            rows.push(format!("Required worker {worker}"));
+            rows.push(("Required worker", worker.clone()));
         }
         for tag in &r.tags {
-            rows.push(format!("Required tag {tag}"));
+            rows.push(("Required tag", tag.clone()));
         }
         if let Some(model) = &r.gpu_model {
-            rows.push(format!("GPU model {model}"));
+            rows.push(("GPU model", model.clone()));
         }
         if let Some(gb) = r.gpu_memory_gb {
-            rows.push(format!("Minimum memory per GPU {gb} GB"));
+            rows.push(("Minimum memory per GPU", format!("{gb} GB")));
         }
         if r.exclusive {
-            rows.push("Exclusive use of the worker".into());
+            rows.push(("Exclusive use", "of the worker".into()));
         }
         if let Some(image) = &spec.image {
-            rows.push(format!("Image {image}"));
+            rows.push(("Image", image.clone()));
         }
         if let Some(build) = &spec.incremental {
-            rows.push(format!("Workspace {}", build.name));
+            rows.push(("Workspace", build.name.clone()));
         }
         if let Some(old) = &spec.replaces {
-            rows.push(format!("Replaces {old}"));
+            rows.push(("Replaces", old.clone()));
         }
         if let Some(next) = &self.replaced_by {
-            rows.push(format!("Replaced by {next}"));
+            rows.push(("Replaced by", next.clone()));
         }
-        rows.extend(spec.after.iter().zip(&self.resolved_after).map(|(a, b)| dependency(a, b)));
-        rows.push(format!("Command {}", spec.command_text()?));
+        rows.extend(spec.after.iter().zip(&self.resolved_after).map(|(a, b)| ("After", dependency(a, b))));
+        rows.push(("Command", spec.command_text()?));
         Ok(rows)
     }
 
@@ -379,8 +385,11 @@ pub(super) fn print_lines(lines: &[Line], single: bool, json: bool) -> Result<()
         .collect();
     print_table(["JOB", "NAME", "STATE", "WORKER", "DETAILS"], &rows);
     if single && let Some(line) = lines.first() {
-        for row in line.detail_rows()? {
-            println!("{}", crate::output::plain(row));
+        if let Some(spec) = &line.details {
+            println!("{}", spec.request_text());
+        }
+        for (label, value) in line.detail_rows()? {
+            println!("{label} {}", crate::output::plain(value));
         }
     }
     Ok(())
@@ -535,7 +544,7 @@ impl<'a> Preview<'a> {
                 counted(self.resources.gpus, "GPU")
             );
             for (requested, resolved) in self.after.iter().zip(&self.resolved_after) {
-                let source = dependency(requested, resolved);
+                let source = format!("After {}", dependency(requested, resolved));
                 if let Some(name) = requested.target() {
                     println!("{source} → input/{name}");
                 } else {

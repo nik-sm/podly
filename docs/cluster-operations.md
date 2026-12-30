@@ -130,7 +130,15 @@ podly cluster dashboard
 
 Run `podly cluster doctor` on the server. The check requires a local server database and an administrator connection. Run `podly worker doctor` on each worker. The worker check uses the saved worker settings and the worker’s own registration, even on the server machine.
 
-The dashboard shows live capacity and utilization. Use the arrow keys and Enter for details, Tab for job views, Space for charts, Esc to go back and q to quit. A chart gap indicates a missing measurement.
+The dashboard needs at least 100 columns and 30 rows. Use Up and Down to select a row and Enter to open it. Left or Shift+Tab selects workers, and Right or Tab selects jobs. Inside a job, the same keys switch to the previous or next tab, wrapping at either end. Press Esc to return to the list and q to quit. Space toggles charts for the selected worker and e toggles all charts. Gaps indicate missing readings.
+
+Worker and job details show progress for incoming images, inputs and outgoing results. During a transfer, the worker estimates time remaining from the average payload rate for the current transfer. Short transfers may finish before a rate appears. Paused transfers and offline workers have no estimate.
+
+After delivery, the **Job** tab shows how long the worker spent preparing the job, running the container and delivering results. Delivery includes waiting for the server, sending final logs and packing files. The dashboard omits unavailable times, for example when the worker restarted during delivery.
+
+**Input size** includes local files and inputs from earlier jobs. **Downloaded** counts file data the worker received, excluding images and manifests. **Cached** shows how much of the unique input data the worker could reuse. Two paths with the same content count twice toward input size and once toward unique bytes.
+
+**Local inputs** and **Results** show sizes by path and totals for all regular files across all pages. Local inputs cover only the files submitted with this job. Use Up and Down to scroll and PgUp and PgDn to change pages on long lists.
 
 ```sh
 podly worker stop --drain --wait

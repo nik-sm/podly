@@ -18,7 +18,7 @@ use super::{
     Delivery, Job, Member, Membership, Report, Results, Role, Server,
     container::{LONGEST_OUTPUT, Spec, Stream},
     digest,
-    files::{Content, Files, Part, almost_full},
+    files::{Content, Entry, Files, Part, Tree, almost_full},
     link::{Caller, Key, ask},
     step,
     volume::Volume,
@@ -184,8 +184,52 @@ pub struct Moving {
     pub job: String,
     pub bytes: u64,
     pub sent: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_per_sec: Option<u64>,
     /// The disk of the server is almost full, so they wait.
     pub paused: bool,
+}
+
+pub const FILE_PAGE: usize = 100;
+
+/// A page of paths, with totals for the entire manifest.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FilePage {
+    pub entries: Vec<(String, FileKind)>,
+    pub total: usize,
+    pub files: usize,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum FileKind {
+    Folder,
+    Link,
+    File(u64),
+}
+
+impl FilePage {
+    fn new(tree: Tree, skip: usize) -> Self {
+        let total = tree.0.len();
+        let files = tree.files().count();
+        let bytes = tree.bytes();
+        let entries = tree
+            .0
+            .into_iter()
+            .skip(skip)
+            .take(FILE_PAGE)
+            .map(|(path, entry)| {
+                let kind = match entry {
+                    Entry::File { content, .. } => FileKind::File(content.size),
+                    Entry::Folder => FileKind::Folder,
+                    Entry::Link(_) => FileKind::Link,
+                };
+                (path, kind)
+            })
+            .collect();
+        Self { entries, total, files, bytes }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -209,6 +253,7 @@ pub enum Reply {
         image: String,
     },
     Ids(Vec<String>),
+    JobFiles(Option<FilePage>),
     /// Job ID and whether all requested server files were already cleaned.
     CleanupPage(Vec<(String, bool)>),
     Cleaned {
@@ -289,7 +334,7 @@ impl Worker {
 impl Moving {
     /// Nobody has looked at these results yet.
     pub fn unknown(job: &str) -> Self {
-        Self { job: job.into(), bytes: 0, sent: 0, paused: false }
+        Self { job: job.into(), bytes: 0, sent: 0, bytes_per_sec: None, paused: false }
     }
 }
 
@@ -555,8 +600,8 @@ impl Service {
                         serde_json::from_str::<Spec>(&record.spec)?.input
                     }
                 };
-                let tree = manifest.map(|list| self.files.tree(&list)).transpose()?.unwrap_or_default();
-                Reply::Ids(tree.0.into_keys().skip(skip).take(100).collect())
+                let tree = manifest.map(|list| self.files.tree(&list)).transpose()?;
+                Reply::JobFiles(tree.map(|tree| FilePage::new(tree, skip)))
             }
             Request::Page { skip } => self.list(|server| {
                 let jobs = server.store.select(

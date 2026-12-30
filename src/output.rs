@@ -67,11 +67,11 @@ pub(crate) fn hint(command: impl Display) -> String {
 
 pub(crate) fn state(stream: impl IsTerminal, state: &str) -> String {
     let color = match state {
-        "succeeded" => AnsiColor::Green,
+        "ready" | "online" | "succeeded" => AnsiColor::Green,
         "running" => AnsiColor::Cyan,
-        "queued" | "starting" => AnsiColor::Yellow,
-        "failed" | "lost" => AnsiColor::Red,
-        "stopped" | "not started" => AnsiColor::BrightBlack,
+        "queued" | "starting" | "waiting" | "draining" | "recovering" | "stopping" => AnsiColor::Yellow,
+        "failed" | "lost" | "blocked" => AnsiColor::Red,
+        "stopped" | "not started" | "registered" | "offline" => AnsiColor::BrightBlack,
         _ => return state.into(),
     };
     let style = ink(stream, color);

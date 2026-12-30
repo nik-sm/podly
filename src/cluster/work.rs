@@ -173,7 +173,7 @@ impl Worker {
                 } else {
                     None
                 };
-                outputs.push_back(Finished { id: job.id, required });
+                outputs.push_back(Finished { id: job.id, required, delivery_start: None });
             }
         }
         history.extend(copies.jobs()?.into_iter().map(|job| (false, job.id)));
@@ -360,7 +360,7 @@ impl Worker {
                     self.journal.finish(gone)?;
                     step("finished");
                     self.news.push_back((true, job.id.clone()));
-                    self.outputs.push_back(Finished { id: job.id, required });
+                    self.outputs.push_back(Finished { id: job.id, required, delivery_start: Some(Instant::now()) });
                 }
                 Ok(None) if !self.stopping.contains_key(&job.id) => {
                     let (cause, why) = if self.mode == Mode::Cancel || self.canceled.contains(&job.id) {
@@ -443,7 +443,7 @@ impl Worker {
             Mode::Run if capacity.is_none() => "disk full",
             Mode::Run => "ready",
         };
-        let incoming = self.preparing.values().map(|p| p.progress.lock().clone()).collect();
+        let incoming = self.preparing.values().map(|p| p.progress.lock().snapshot()).collect();
         let stats = super::metrics::Stats { load, incoming, builds: self.monitor.builds.clone(), state: state.into() };
         self.sequence.1 += 1;
         let sync = Sync {
@@ -516,9 +516,16 @@ impl Worker {
         let (containers, files, mut server) = (self.containers.clone(), self.files.clone(), self.server.clone());
         let (own, stop) = (job.clone(), canceled.clone());
         let progress = super::metrics::Progress::default();
-        progress.lock().job = job.id.clone();
+        progress.lock().live.job = job.id.clone();
         let observed = progress.clone();
-        let thread = thread::spawn(move || stage(&containers, &files, &mut server, &own, &stop, &observed));
+        let thread = thread::spawn(move || {
+            let started = Instant::now();
+            let prepared = stage(&containers, &files, &mut server, &own, &stop, &observed)?;
+            let mut stats = observed.lock().preparation.clone();
+            stats.elapsed_ms = super::metrics::elapsed_ms(started);
+            super::metrics::JobStats::save_preparation(&containers.job(&own.id), &stats);
+            Ok(prepared)
+        });
         self.preparing.insert(job.id.clone(), Preparing { job: job.clone(), canceled, thread, progress });
         Ok(())
     }
@@ -532,7 +539,7 @@ impl Worker {
             match result {
                 _ if canceled.load(Ordering::Relaxed) => self.refuse(&job, Cause::Canceled, "canceled")?,
                 Ok(prepared) => {
-                    if progress.lock().fetched_image {
+                    if progress.lock().live.fetched_image {
                         self.monitor.builds.fetched_images += 1;
                     } else {
                         self.monitor.builds.local_images += 1;

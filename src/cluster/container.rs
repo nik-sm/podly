@@ -20,7 +20,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -85,6 +85,7 @@ pub struct Containers {
     /// - `lock`: held while anything may start or run the container
     /// - `stdout`, `stderr`: the output of the job
     /// - `result`: how `podman run` ended
+    /// - `preparation.json`, `execution.json`: optional dashboard measurements
     /// - `stopped`: how it ends if the worker or its time limit stops it
     pub folder: PathBuf,
     pub image: String,
@@ -512,6 +513,7 @@ pub fn help(folder: &Path, args: &[String], stop: &AtomicBool, limit: Option<u32
     super::step(&format!("helping {id}"));
     // The helper survives a worker restart and never waits for the server.
     // Keep the worker's own check as a fallback if the helper dies.
+    let mut execution_ms = None;
     let mut end = thread::scope(|scope| {
         let (done, finished) = std::sync::mpsc::channel::<()>();
         if let Some(seconds) = limit {
@@ -527,7 +529,11 @@ pub fn help(folder: &Path, args: &[String], stop: &AtomicBool, limit: Option<u32
                 }
             });
         }
+        let started = Instant::now();
         let end = run(folder, args, stop);
+        if end.is_ok() {
+            execution_ms = Some(super::metrics::elapsed_ms(started));
+        }
         drop(done);
         end
     })
@@ -542,7 +548,11 @@ pub fn help(folder: &Path, args: &[String], stop: &AtomicBool, limit: Option<u32
     let mut file = File::create(folder.join("result.new"))?;
     file.write_all(&serde_json::to_vec(&end)?)?;
     file.sync_all()?;
-    Ok(fs::rename(folder.join("result.new"), folder.join("result"))?)
+    fs::rename(folder.join("result.new"), folder.join("result"))?;
+    if let Some(ms) = execution_ms {
+        super::metrics::JobStats::save_execution(folder, ms);
+    }
+    Ok(())
 }
 
 fn run(folder: &Path, args: &[String], stop: &AtomicBool) -> Result<End> {

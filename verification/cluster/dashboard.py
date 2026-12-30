@@ -1,4 +1,4 @@
-"""Drive the real dashboard through a terminal, with one completed container job."""
+"""Drive the real dashboard through a terminal, including cold and cached jobs."""
 import os
 from pathlib import Path
 import select
@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as root:
         dashboard = subprocess.Popen([binary, "cluster", "dashboard", "-n", "1"], stdin=slave, stdout=slave)
         processes.append(dashboard)
 
-        def view(keys, target):
+        def view(keys, *targets):
             os.write(master, keys)
             data = bytearray()
             end = time.monotonic() + 8
@@ -55,19 +55,36 @@ with tempfile.TemporaryDirectory() as root:
                 if select.select([master], [], [], 0.2)[0]:
                     data.extend(os.read(master, 65536))
                     assert b"\x1b[2J" not in data
-                    if target.encode() in data:
+                    if all(target.encode() in data for target in targets):
                         return
-            raise AssertionError((target, data[-1200:]))
+            raise AssertionError((targets, data[-4000:].decode(errors="replace")))
 
-        view(b"", "visible")
-        view(b" ", "RAM ")
+        view(b"", "100x30")
+        termios.tcsetwinsize(slave, (30, 100))
+        view(b"", "visible", "←/Shift+Tab workers", "→/Tab jobs")
+        view(b" ", "╭─ RAM ")
         view(b"\r", "Job images since start")
         view(b"\x1b", "visible")
-        view(b"\t\r", "Request ")
+        view(b"\x1b[C\r", "Request ", "Preparation", "Execution", "Delivery", "Downloaded",
+             "0 bytes   ·   0.0% of unique input bytes", "←/Shift+Tab prev", "→/Tab next", "Esc list")
+        view(b"\x1b[D", "[Results]", "1 file", "4 bytes total", "4 bytes  done")
+        view(b"\x1b[C", "[Job]", "Execution")
         view(b"\t", "hello")
         view(b"\t", "diagnostic")
-        view(b"\t", "input/seed")
-        view(b"\t", "done")
+        view(b"\t", "[Local inputs]", "1 file", "4 bytes total", "4 bytes  input/seed")
+        view(b"\t", "[Results]", "4 bytes  done")
+        view(b"\x1b[Z", "[Local inputs]", "4 bytes  input/seed")
+        termios.tcsetwinsize(slave, (30, 99))
+        view(b"", "99x30")
+        termios.tcsetwinsize(slave, (30, 100))
+        view(b"", "4 bytes  input/seed")
+        Path("twin").write_text("test")
+        cached = cluster("submit", "--input", "seed", "--input", "twin", "--name", "cached", "--cmd", "true")
+        cluster("collect", cached)
+        view(b"\x1b", "cached", "→/Tab jobs")
+        view(b"\t\r", "8 bytes   ·   4 bytes unique", "4 bytes   ·   100.0% of unique input bytes")
+        termios.tcsetwinsize(slave, (29, 100))
+        view(b"", "100x29")
         os.write(master, b"q")
         assert dashboard.wait(timeout=3) == 0
         assert termios.tcgetattr(slave) == settings

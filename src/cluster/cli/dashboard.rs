@@ -1,6 +1,6 @@
 //! The input loop owns the terminal. Only the reader waits for the server.
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::HashSet,
     sync::{atomic::Ordering, mpsc},
 };
 
@@ -9,9 +9,23 @@ use super::{
     *,
 };
 use crate::{
-    cluster::metrics::{Load, Times},
-    output::{plain, screen},
+    cluster::{
+        metrics::JobStats,
+        serve::{FILE_PAGE, FileKind, FilePage},
+    },
+    output::{format_duration, plain, screen},
 };
+
+mod charts;
+mod view;
+
+use charts::History;
+
+const MINIMUM: (usize, usize) = (100, 30);
+
+fn too_small(width: usize, height: usize) -> bool {
+    width < MINIMUM.0 || height < MINIMUM.1
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Item {
@@ -29,11 +43,29 @@ struct View {
 #[derive(Default)]
 struct Data {
     next: usize,
-    storage: String,
+    storage: Option<Storage>,
     workers: Vec<Worker>,
     jobs: Vec<Line>,
-    details: Vec<String>,
+    details: Details,
     view: View,
+}
+
+struct Storage {
+    server: String,
+    shared: String,
+    image: String,
+}
+
+type Field = (&'static str, String);
+
+#[derive(Default)]
+enum Details {
+    #[default]
+    None,
+    Settings(Vec<Field>),
+    Lines(Vec<String>),
+    Files(FilePage),
+    Error(String),
 }
 
 fn space((free, total): (u64, u64)) -> String {
@@ -59,17 +91,18 @@ fn server_data(client: &mut Client, view: View) -> Result<Data> {
     } else {
         "off".into()
     };
-    let storage = format!("Server {}   Shared {volume}   Default {}", space((free, total)), short(&image));
+    let storage = Some(Storage { server: space((free, total)), shared: volume, image: short(&image) });
     let mut lines = Vec::new();
     for job in jobs {
         let found = results.iter().find(|r| r.job == job.id).cloned();
         lines.push(client.describe(job, found, &workers, &names, &mut pending, &mut history));
     }
-    let mut details = Vec::new();
-    if let Some(Item::Job(id)) = &view.opened {
-        details = job_view(client, id, &view).unwrap_or_else(|error| vec![format!("{error:#}")]);
+    let mut data = Data { next: usize::try_from(seen)?, storage, workers, jobs: lines, details: Details::None, view };
+    if let Some(Item::Job(id)) = &data.view.opened {
+        data.details =
+            job_view(client, id, &data, &results).unwrap_or_else(|error| Details::Error(format!("{error:#}")));
     }
-    Ok(Data { next: usize::try_from(seen)?, storage, workers, jobs: lines, details, view })
+    Ok(data)
 }
 
 fn short(id: &str) -> String {
@@ -77,165 +110,155 @@ fn short(id: &str) -> String {
 }
 
 const TABS: [&str; 5] = ["Job", "stdout", "stderr", "Local inputs", "Results"];
-fn job_view(client: &mut Client, id: &str, view: &View) -> Result<Vec<String>> {
-    let mut rows = vec![];
+fn job_view(client: &mut Client, id: &str, data: &Data, results: &[Results]) -> Result<Details> {
+    let view = &data.view;
     match view.tab {
         0 => {
-            let job = client.lookup(id)?;
-            rows.push(summary(&job));
-            if job.invalidated {
-                rows.push(job.warning().into());
+            // Use the same snapshot for the job and its transfers. A change
+            // in queue order can move the open job off the current page.
+            let show = |job: &Line, result: Option<&Results>| {
+                settings(job, result.map(|r| &r.report.stats), &data.workers).map(Details::Settings)
+            };
+            if let Some(job) = data.jobs.iter().find(|j| j.id == id) {
+                return show(job, results.iter().find(|r| r.job == id));
             }
-            rows.extend(job.detail_rows()?);
-            if let Some(result) = job.results {
-                rows.push(format!("Results   {} {}", result.state, result.text()));
-            }
+            let (job, result) = client.lookup_until(id, None)?;
+            show(&job, result.as_ref())
         }
         1 | 2 => {
             let stream = if view.tab == 1 { Stream::Stdout } else { Stream::Stderr };
             let (_, bytes) = client.ask(&Request::LogTail { job: id.into(), stream })?;
-            rows.extend(String::from_utf8_lossy(&bytes).lines().map(plain));
+            Ok(Details::Lines(String::from_utf8_lossy(&bytes).lines().map(str::to_owned).collect()))
         }
         _ => {
-            let Reply::Ids(names) =
+            let Reply::JobFiles(page) =
                 client.ask(&Request::JobFiles { job: id.into(), output: view.tab == 4, skip: view.files })?.0
             else {
                 bail!("unexpected answer")
             };
-            rows = names;
+            Ok(page.map(Details::Files).unwrap_or_default())
         }
     }
+}
+
+fn settings(job: &Line, stats: Option<&JobStats>, workers: &[Worker]) -> Result<Vec<Field>> {
+    let mut rows = vec![("State", job.state.into())];
+    if let Some(name) = &job.name {
+        rows.push(("Name", name.clone()));
+    }
+    if let Some(worker) = &job.worker {
+        rows.push(("Worker", worker.clone()));
+    }
+    if let Some(code) = job.exit_code {
+        rows.push(("Exit code", code.to_string()));
+        if !job.logs.is_empty() {
+            rows.push(("Logs", job.logs.to_string()));
+        }
+    } else if !job.reason.is_empty() {
+        rows.push(("Reason", job.reason.to_string()));
+    }
+    if job.invalidated {
+        rows.push(("Warning", job.warning().into()));
+    }
+    if let Some(time) = job.finished_at.and_then(|t| jiff::Timestamp::from_second(t).ok()) {
+        rows.push(("Finished", time.strftime("%Y-%m-%d %H:%M:%S UTC").to_string()));
+    }
+    if let Some(result) = &job.results {
+        rows.push(("Results", format!("{}  {}", result.state, result.text())));
+    }
+    if let Some(stats) = stats {
+        rows.extend(measurements(stats));
+    } else {
+        for worker in workers.iter().filter(|w| w.online) {
+            rows.extend(transfers(worker, Some(&job.id)));
+        }
+    }
+    if let Some(spec) = &job.details {
+        rows.push(("Request", spec.request_text()));
+    }
+    rows.extend(job.detail_rows()?);
     Ok(rows)
 }
 
-fn summary(job: &Line) -> String {
-    let title = job.name.as_deref().or_else(|| job.details.as_ref().map(|s| s.script.as_str())).unwrap_or("");
-    format!("{:<22} {:<12} {:<12} {}  {}", job.id, job.state, job.worker.as_deref().unwrap_or("-"), job.reason, title)
-}
-
-fn worker(w: &Worker) -> String {
-    let mut text = format!("{}  ", w.name);
-    if !w.online {
-        return match w.last_seen_secs {
-            Some(age) => format!("{text}offline   last seen {age}s ago"),
-            None => format!("{text}registered   no report since server startup"),
-        };
-    }
-    text.push_str(w.online_state());
-    if let (Some(cap), Some(free)) = (&w.capacity, &w.free) {
-        text += &format!(
-            "   free {}/{} CPU   {}/{} GB RAM   {}/{} GPU   {}",
-            free.left.cpus,
-            cap.cpus,
-            free.left.ram_gb,
-            cap.ram_gb,
-            free.left.devices.len(),
-            cap.devices.len(),
-            if cap.enforced { "enforced" } else { "accounting only" }
-        );
-    }
-    if let Some(job) = &w.reserved_for {
-        text += &format!("   reserving for {job}");
-    }
-    text
-}
-
-type History = BTreeMap<String, VecDeque<(Instant, Load)>>;
-
-fn record(history: &mut History, workers: &[Worker], now: Instant) {
-    for w in workers {
-        let samples = history.entry(w.name.clone()).or_default();
-        samples.retain(|(t, _)| now.duration_since(*t) < Duration::from_secs(600));
-        if w.online {
-            samples.push_back((now, w.stats.load.clone()));
+fn measurements(stats: &JobStats) -> Vec<Field> {
+    let mut rows = Vec::new();
+    let prep = stats.preparation.as_ref();
+    for (label, time) in [
+        ("Preparation", prep.map(|p| p.elapsed_ms)),
+        ("Execution", stats.execution_ms),
+        ("Delivery", stats.delivery_ms),
+    ] {
+        if let Some(ms) = time {
+            let time = match ms {
+                0 => "<1 ms".into(),
+                1..1000 => format!("{ms} ms"),
+                1000..60000 => format!("{:.2}s", ms as f64 / 1000.0),
+                _ => format_duration(ms / 1000),
+            };
+            rows.push((label, time));
         }
     }
+    if let Some(p) = prep {
+        let mut inputs = size(p.input_bytes);
+        if p.input_bytes != p.unique_bytes {
+            inputs.push_str(&format!("   ·   {} unique", size(p.unique_bytes)));
+        }
+        rows.push(("Input size", inputs));
+        if p.unique_bytes > 0 {
+            let cached = p.unique_bytes.saturating_sub(p.downloaded);
+            let percent = 100.0 * cached as f64 / p.unique_bytes as f64;
+            rows.push(("Downloaded", size(p.downloaded)));
+            rows.push(("Cached", format!("{}   ·   {percent:.1}% of unique input bytes", size(cached))));
+        }
+    }
+    rows
 }
 
-fn plot(samples: &VecDeque<(Instant, Load)>, now: Instant, width: usize, read: impl Fn(&Load) -> Option<u8>) -> String {
-    let mut cells = vec![' '; width];
-    for (time, load) in samples {
-        let age = now.duration_since(*time).as_millis();
-        let offset = usize::try_from(age * width as u128 / 600_000).unwrap_or(width);
-        if let Some(cell) = cells.iter_mut().rev().nth(offset)
-            && let Some(percent) = read(load)
+/// Worker details include job IDs. The Job tab shows only that job's activity.
+fn transfers(worker: &Worker, job: Option<&str>) -> Vec<Field> {
+    let mut rows = Vec::new();
+    let mut add = |label, id: &str, done: u64, total: u64, rate: Option<u64>| {
+        if job.is_some_and(|job| job != id) {
+            return;
+        }
+        let mut text = if job.is_none() { format!("{id}   ") } else { String::new() };
+        let progress = size(done);
+        let amount = size(total);
+        if total == 0 {
+            text.push_str("pending");
+        } else if done < total && progress == amount {
+            text.push_str(&format!("{} remaining of {amount}", size(total - done)));
+        } else {
+            text.push_str(&format!("{progress} / {amount}"));
+        }
+        if worker.online
+            && done < total
+            && let Some(rate) = rate.filter(|&n| n > 0)
         {
-            *cell = "▁▂▃▄▅▆▇█".chars().nth(usize::from(percent) * 7 / 100).unwrap_or('█');
+            let left = format_duration((total - done).div_ceil(rate));
+            text.push_str(&format!("   {}/s   ~{left} left", size(rate)));
         }
-    }
-    cells.into_iter().collect()
-}
-
-fn charts(w: &Worker, history: &History, now: Instant, width: usize) -> Vec<String> {
-    let mut rows = vec![];
-    let Some(samples) = history.get(&w.name) else { return rows };
-    let width = width.saturating_sub(21).min(100);
-    let mut chart = |label: &str, read: &dyn Fn(&Load) -> Option<u8>| {
-        let percent = read(&w.stats.load).filter(|_| w.online).map_or_else(|| "  - ".into(), |p| format!("{p:>3}%"));
-        rows.push(format!("    {label:<7} {percent} │{}│", plot(samples, now, width, read)));
+        rows.push((label, text));
     };
-    chart("CPU", &|l| l.cpu);
-    chart("RAM", &|l| l.ram);
-    if let Some(cap) = &w.capacity {
-        for id in cap.devices.keys() {
-            chart(&format!("GPU {id}"), &|l| l.gpu.get(id).copied());
-        }
+    for m in &worker.stats.incoming {
+        let label = if m.image { "Receiving image" } else { "Receiving inputs" };
+        add(label, &m.job, m.received, m.bytes, m.bytes_per_sec);
+    }
+    for m in &worker.moving {
+        let label = if m.paused { "Paused results" } else { "Sending results" };
+        add(label, &m.job, m.sent, m.bytes, if m.paused { None } else { m.bytes_per_sec });
     }
     rows
 }
 
-fn times(t: &Times) -> String {
-    match t.total_ms.checked_div(t.count) {
-        Some(ms) => format!("{} builds, mean {ms} ms", t.count),
-        None => "no builds".into(),
+fn worker_state(w: &Worker) -> &str {
+    if w.online {
+        w.online_state()
+    } else if w.last_seen_secs.is_some() {
+        "offline"
+    } else {
+        "registered"
     }
-}
-
-fn worker_detail(w: &Worker, history: &History, now: Instant, width: usize) -> Vec<String> {
-    let mut rows = vec![worker(w)];
-    let Some(age) = w.last_seen_secs else { return rows };
-    rows.push(format!("Last contact {age}s ago. Charts cover ten minutes."));
-    rows.extend(charts(w, history, now, width));
-    if let Some(cap) = &w.capacity {
-        let scratch = match (cap.scratch_gb, w.free.as_ref().and_then(|f| f.left.scratch_gb)) {
-            (Some(total), Some(left)) => format!("{left} GB free of {total} GB"),
-            (Some(total), None) => format!("{total} GB"),
-            _ => "none".into(),
-        };
-        rows.push(format!("Scratch budget   {scratch}"));
-        rows.push(format!("Tags   {}", cap.display_tags()));
-        for (index, device) in &cap.devices {
-            rows.push(format!("GPU {index}   {}   {} MiB", device.model, device.memory_mib));
-        }
-    }
-    if let Some(disk) = w.stats.load.disk {
-        rows.push(format!("Local disk   {}", space(disk)));
-    }
-    let b = &w.stats.builds;
-    rows.push(format!("Job images since start   {} local   {} fetched", b.local_images, b.fetched_images));
-    rows.push(format!("Incremental builds   fresh {}   reused {}", times(&b.fresh), times(&b.reused)));
-    for job in &w.open {
-        rows.push(format!("Running   {job}"));
-    }
-    for m in &w.stats.incoming {
-        rows.push(format!(
-            "Receiving {}   {}   {} / {}",
-            if m.image { "image" } else { "inputs" },
-            m.job,
-            size(m.received),
-            size(m.bytes)
-        ));
-    }
-    for m in &w.moving {
-        rows.push(format!(
-            "{} results   {}   {} / {}",
-            if m.paused { "Paused" } else { "Sending" },
-            m.job,
-            size(m.sent),
-            size(m.bytes)
-        ));
-    }
-    rows
 }
 
 #[derive(Default)]
@@ -246,12 +269,20 @@ struct Ui {
     charts: HashSet<String>,
     scroll: usize,
     last_offset: usize,
+    page_height: usize,
     data: Data,
     history: History,
     error: String,
 }
 
 impl Ui {
+    fn file_page(&self) -> Option<&FilePage> {
+        match &self.data.details {
+            Details::Files(page) if self.view == self.data.view => Some(page),
+            _ => None,
+        }
+    }
+
     fn items(&self) -> Vec<Item> {
         self.data
             .workers
@@ -261,7 +292,7 @@ impl Ui {
             .collect()
     }
     fn refresh(&mut self, data: Data) {
-        record(&mut self.history, &data.workers, Instant::now());
+        self.history.record(&data.workers, Instant::now());
         self.data = data;
         let items = self.items();
         if self.selected.as_ref().is_none_or(|it| !items.contains(it)) {
@@ -270,27 +301,34 @@ impl Ui {
         self.error.clear();
     }
     fn key(&mut self, key: Key, height: usize) {
+        let key = match key {
+            Key::Left => Key::BackTab,
+            Key::Right => Key::Tab,
+            key => key,
+        };
         let items = self.items();
         let here = items.iter().position(|it| Some(it) == self.selected.as_ref()).unwrap_or_default();
         let page = height.saturating_sub(4).max(1);
         if self.view.opened.is_some() {
+            let page = self.page_height.max(1);
+            let files = self.file_page();
             match key {
-                Key::Back | Key::Left => {
+                Key::Back => {
                     self.view.opened = None;
                     self.scroll = 0;
                 }
-                Key::Tab | Key::BackTab | Key::Right => {
+                Key::Tab | Key::BackTab if matches!(self.view.opened, Some(Item::Job(_))) => {
                     let next = if key == Key::BackTab { TABS.len() - 1 } else { 1 };
                     self.view.tab = (self.view.tab + next) % TABS.len();
                     self.view.files = 0;
                     self.scroll = if matches!(self.view.tab, 1 | 2) { usize::MAX } else { 0 };
                 }
-                Key::PageDown if self.view.tab >= 3 && self.data.details.len() == 100 => {
-                    self.view.files += 100;
+                Key::PageDown if files.is_some_and(|p| self.view.files + p.entries.len() < p.total) => {
+                    self.view.files += FILE_PAGE;
                     self.scroll = 0;
                 }
-                Key::PageUp if self.view.tab >= 3 && self.view.files != 0 => {
-                    self.view.files = self.view.files.saturating_sub(100);
+                Key::PageUp if files.is_some() && self.view.files != 0 => {
+                    self.view.files = self.view.files.saturating_sub(FILE_PAGE);
                     self.scroll = 0;
                 }
                 Key::Top => self.scroll = 0,
@@ -303,7 +341,7 @@ impl Ui {
             return;
         }
         match key {
-            Key::Open | Key::Right => {
+            Key::Open => {
                 self.view.opened = self.selected.clone();
                 self.view.tab = 0;
                 self.view.files = 0;
@@ -316,16 +354,17 @@ impl Ui {
                 }
             }
             Key::ExpandAll => {
-                if self.charts.is_empty() {
-                    self.charts.extend(self.data.workers.iter().map(|w| w.name.clone()));
+                if self.data.workers.iter().all(|w| self.charts.contains(&w.name)) {
+                    self.charts.clear();
                 } else {
-                    self.charts.clear()
+                    self.charts.extend(self.data.workers.iter().map(|w| w.name.clone()));
                 }
             }
             Key::Tab if !self.data.jobs.is_empty() => {
                 self.selected = self.data.jobs.first().map(|j| Item::Job(j.id.clone()))
             }
-            Key::BackTab | Key::Top => {
+            Key::BackTab if !self.data.workers.is_empty() => self.selected = items.first().cloned(),
+            Key::Top => {
                 self.previous_pages.clear();
                 self.view.page = 0;
                 self.selected = items.first().cloned();
@@ -342,102 +381,6 @@ impl Ui {
             _ => self.selected = items.get(motion(key, here, page).min(items.len().saturating_sub(1))).cloned(),
         }
     }
-
-    fn draw(&mut self, width: usize, height: usize) -> Vec<String> {
-        let now = Instant::now();
-        let mut out = vec![
-            format!(
-                "PODLY   {}   jobs from {}   read only",
-                crate::output::counted(self.data.workers.len(), "worker"),
-                self.view.page + 1
-            ),
-            self.data.storage.clone(),
-        ];
-        let mut body = vec![];
-        let mut focus = None;
-        let help = match &self.view.opened {
-            Some(Item::Worker(name)) => {
-                if let Some(w) = self.data.workers.iter().find(|w| &w.name == name) {
-                    body = worker_detail(w, &self.history, now, width);
-                }
-                "Esc list"
-            }
-            Some(Item::Job(id)) => {
-                out.push(format!(
-                    "{id}    {}",
-                    TABS.iter()
-                        .enumerate()
-                        .map(|(i, s)| if i == self.view.tab { format!("[{s}]") } else { s.to_string() })
-                        .collect::<Vec<_>>()
-                        .join("   ")
-                ));
-                if self.view == self.data.view {
-                    body = self.data.details.clone();
-                    if body.is_empty() {
-                        let message = match self.view.tab {
-                            3 | 4 if self.view.files > 0 => "No more files",
-                            3 => "No local inputs",
-                            _ => "No data yet",
-                        };
-                        body.push(message.into());
-                    }
-                }
-                "Tab next view    ↑↓ scroll    PgUp/PgDn page    Esc list"
-            }
-            None => {
-                body.push("WORKERS     Charts span ten minutes. A gap means no reading.".into());
-                for w in &self.data.workers {
-                    let marker = if self.selected == Some(Item::Worker(w.name.clone())) {
-                        focus = Some(body.len());
-                        "→"
-                    } else {
-                        " "
-                    };
-                    body.push(format!("{marker} {}", worker(w)));
-                    if self.charts.contains(&w.name) {
-                        body.extend(charts(w, &self.history, now, width));
-                    }
-                }
-                body.push(format!("  {:<22} {:<12} {:<12} DETAILS", "JOB", "STATE", "REGISTRATION"));
-                for job in &self.data.jobs {
-                    let marker = if self.selected == Some(Item::Job(job.id.clone())) {
-                        focus = Some(body.len());
-                        "→"
-                    } else {
-                        " "
-                    };
-                    body.push(format!("{marker} {}", summary(job)));
-                }
-                "↑↓ select    Enter details    Space charts    e all charts    Tab jobs"
-            }
-        };
-        let room = height.saturating_sub(out.len() + 1);
-        self.last_offset = body.len().saturating_sub(room);
-        let from = focus.map_or(self.scroll, |i| i.saturating_sub(room / 2)).min(self.last_offset);
-        out.extend(body.into_iter().skip(from).take(room));
-        out.resize(height.saturating_sub(1), String::new());
-        out.push(if self.error.is_empty() {
-            format!("q quit    {help}")
-        } else {
-            format!("q quit    Disconnected   {}", self.error)
-        });
-        let color = std::env::var_os("NO_COLOR").is_none();
-        out.into_iter()
-            .enumerate()
-            .map(|(n, line)| {
-                let text: String = plain(line).chars().take(width).collect();
-                if !color {
-                    text
-                } else if text.starts_with('→') {
-                    format!("\x1b[7m{text}\x1b[0m")
-                } else if n == 0 || n + 1 == height {
-                    format!("\x1b[1;36m{text}\x1b[0m")
-                } else {
-                    text
-                }
-            })
-            .collect()
-    }
 }
 
 fn motion(key: Key, offset: usize, page: usize) -> usize {
@@ -446,8 +389,8 @@ fn motion(key: Key, offset: usize, page: usize) -> usize {
         Key::Down => offset.saturating_add(1),
         Key::PageUp => offset.saturating_sub(page),
         Key::PageDown => offset.saturating_add(page),
-        Key::HalfUp => offset.saturating_sub(page / 2),
-        Key::HalfDown => offset.saturating_add(page / 2),
+        Key::HalfUp => offset.saturating_sub(page.div_ceil(2)),
+        Key::HalfDown => offset.saturating_add(page.div_ceil(2)),
         _ => offset,
     }
 }
@@ -469,9 +412,11 @@ pub(super) fn run(client: &Client, seconds: u64) -> Result<()> {
     let mut last = None::<(Instant, View)>;
     let mut busy = false;
     let mut previous = vec![];
+    let mut drawn = None;
     while !stopped.load(Ordering::Relaxed) {
         if let Ok(answer) = answers.try_recv() {
             busy = false;
+            drawn = None;
             match answer {
                 Ok(data) => ui.refresh(data),
                 Err(e) => ui.error = format!("{e:#}"),
@@ -486,39 +431,32 @@ pub(super) fn run(client: &Client, seconds: u64) -> Result<()> {
             busy = true;
             last = Some((Instant::now(), ui.view.clone()));
         }
-        let (width, height) = screen().unwrap_or((80, 24));
-        let lines = ui.draw(width, height);
-        if lines != previous {
-            terminal.draw(&lines)?;
-            previous = lines;
+        let (width, height) = screen().unwrap_or_default();
+        if drawn != Some((width, height)) {
+            let lines = ui.draw(width, height);
+            if lines != previous {
+                terminal.draw(&lines)?;
+                previous = lines;
+            }
+            drawn = Some((width, height));
         }
         let Some(keys) = terminal.keys(100) else { break };
         for key in keys {
             if key == Key::Quit {
                 return Ok(());
             }
-            ui.key(key, height);
+            if !too_small(width, height) {
+                ui.key(key, height);
+                drawn = None;
+            }
         }
     }
     Ok(())
 }
 
 #[test]
-fn charts_share_one_time_axis_and_gaps_are_not_idle() {
-    let t = Instant::now();
-    let old = t.checked_sub(Duration::from_secs(100)).unwrap();
-    let data = VecDeque::from([
-        (old, Load { cpu: Some(100), ..Default::default() }),
-        (t, Load { ram: Some(0), ..Default::default() }),
-    ]);
-    assert_eq!(plot(&data, t, 6, |l| l.cpu), "    █ ");
-    assert_eq!(plot(&data, t, 6, |l| l.ram), "     ▁");
-}
-
-#[test]
 fn dashboard_uses_response_offsets_even_when_pages_are_short() {
     let mut ui = Ui::default();
-    assert!(ui.draw(20, 8).last().unwrap().contains("q quit"));
     let page = |next| Data { next, jobs: vec![Line { id: "job".into(), ..Default::default() }], ..Default::default() };
     ui.refresh(page(1));
     ui.key(Key::PageDown, 20);
@@ -539,13 +477,13 @@ fn dashboard_uses_response_offsets_even_when_pages_are_short() {
 fn dashboard_shows_recovery_until_the_server_accepts_capacity() {
     let mut oak = Worker { name: "oak".into(), online: true, last_seen_secs: Some(0), ..Default::default() };
     oak.stats.state = "draining".into();
-    assert!(worker(&oak).contains("draining"));
+    assert_eq!(worker_state(&oak), "draining");
     oak.stats.state = "ready".into();
-    assert!(worker(&oak).contains("recovering"));
+    assert_eq!(worker_state(&oak), "recovering");
     let capacity = crate::cluster::placement::Capacity::default();
     oak.free = Some(capacity.free());
     oak.capacity = Some(capacity);
-    assert!(worker(&oak).contains("ready"));
+    assert_eq!(worker_state(&oak), "ready");
 }
 
 #[test]
@@ -554,18 +492,18 @@ fn worker_details_scroll_through_every_running_job_and_back() {
     let worker = Worker {
         name: "oak".into(),
         last_seen_secs: Some(2),
-        open: (0..10).map(|i| format!("job-{i}")).collect(),
+        open: (0..50).map(|i| format!("job-{i}")).collect(),
         ..Default::default()
     };
     ui.refresh(Data { workers: vec![worker], ..Default::default() });
-    ui.key(Key::Open, 7);
-    for _ in 0..30 {
-        ui.draw(80, 7);
-        ui.key(Key::Down, 7);
+    ui.key(Key::Open, 30);
+    for _ in 0..80 {
+        ui.draw(100, 30);
+        ui.key(Key::Down, 30);
     }
-    assert!(ui.draw(80, 7).iter().any(|s| s.contains("job-9")));
-    ui.key(Key::Up, 7);
-    assert!(!ui.draw(80, 7).iter().any(|s| s.contains("job-9")));
+    assert!(ui.draw(100, 30).iter().any(|s| s.contains("job-49")));
+    ui.key(Key::Up, 30);
+    assert!(!ui.draw(100, 30).iter().any(|s| s.contains("job-49")));
 }
 
 #[test]
@@ -585,9 +523,12 @@ fn worker_details_distinguish_scratch_reservations_from_disk_space() {
             ..Default::default()
         };
         worker.stats.load.disk = Some((3_000_000_000, 10_000_000_000));
-        let rows = worker_detail(&worker, &History::new(), Instant::now(), 80);
-        assert!(rows.iter().any(|r| r.starts_with("Scratch budget") && r.ends_with(expected)), "{rows:?}");
-        assert!(rows.iter().any(|r| r.starts_with("Local disk")), "{rows:?}");
+        let mut ui = Ui::default();
+        ui.refresh(Data { workers: vec![worker], ..Default::default() });
+        ui.key(Key::Open, 30);
+        let rows = ui.draw(100, 30);
+        assert!(rows.iter().any(|r| r.contains("Scratch budget") && r.contains(expected)), "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("Local disk") && r.contains("3.0 GB free of 10 GB")), "{rows:?}");
     }
 }
 
@@ -597,7 +538,7 @@ fn the_inputs_tab_only_covers_submitted_files() {
     ui.view.opened = Some(Item::Job("sample".into()));
     ui.view.tab = 3;
     ui.data.view = ui.view.clone();
-    let lines = ui.draw(80, 10);
+    let lines = ui.draw(100, 30);
     assert!(lines.iter().any(|line| line.contains("[Local inputs]")));
     assert!(lines.iter().any(|line| line == "No local inputs"));
 }

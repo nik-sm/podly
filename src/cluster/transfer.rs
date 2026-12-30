@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -18,6 +18,7 @@ use super::{
     Delivery, Job, Membership, Report,
     container::{Containers, Prepared, Spec, Stream},
     files::{Content, Entry, Files, Tree, Upload, download, remove_all, results},
+    metrics::{JobStats, Rate, elapsed_ms},
     serve::{Away, Moving, Reply, Request, call, have},
     step,
 };
@@ -110,7 +111,7 @@ pub(super) fn receive(
         },
         |part, bytes| {
             files.put(std::slice::from_ref(part), bytes)?;
-            progress.lock().received += bytes.len() as u64;
+            progress.lock().received(bytes.len() as u64);
             Ok(())
         },
     )
@@ -141,7 +142,19 @@ fn fetch(
         dep.select(&producer, &files.tree(&source)?, &mut tree).context(NoDependency)?;
     }
     tree.check()?;
-    get(files.missing(tree.contents())?)?;
+    let contents = tree.contents();
+    let unique_bytes = contents.iter().map(|c| c.size).sum();
+    let input_bytes = tree.bytes();
+    let result = get(files.missing(contents)?);
+    {
+        // Count just the file download, not the manifest request above.
+        // An interrupted fetch may have filled part of the cache itself.
+        let mut progress = progress.lock();
+        progress.preparation.input_bytes = input_bytes;
+        progress.preparation.unique_bytes = unique_bytes;
+        progress.preparation.downloaded = progress.preparation.downloaded.saturating_add(progress.live.received);
+    }
+    result?;
     Ok(tree)
 }
 
@@ -152,6 +165,8 @@ pub struct Sender {
 
 pub(super) struct Finished {
     pub id: String,
+    /// Unknown if the worker restarted during delivery.
+    pub delivery_start: Option<Instant>,
     /// Only a successful job promises both log files and all required results.
     pub required: Option<Vec<String>>,
 }
@@ -159,7 +174,7 @@ pub(super) struct Finished {
 #[derive(Default)]
 struct Shared {
     waiting: Vec<Finished>,
-    moving: Vec<Moving>,
+    moving: Vec<(Moving, Rate)>,
     trouble: Option<String>,
 }
 
@@ -169,6 +184,8 @@ struct Parcel {
     list: Content,
     report: Report,
     upload: Upload,
+    delivery_start: Option<Instant>,
+    rate: Rate,
     /// Whether the server has said what it already has.
     compared: bool,
     paused: bool,
@@ -192,7 +209,14 @@ impl Sender {
     pub fn moving(&self) -> Vec<Moving> {
         let shared = self.shared.lock();
         let waiting = shared.waiting.iter().map(|job| Moving::unknown(&job.id));
-        shared.moving.iter().cloned().chain(waiting).collect()
+        let now = Instant::now();
+        let sending = shared.moving.iter().cloned().map(|(mut moving, rate)| {
+            if !moving.paused && moving.sent < moving.bytes {
+                moving.bytes_per_sec = rate.per_second(now);
+            }
+            moving
+        });
+        sending.chain(waiting).collect()
     }
 
     pub fn trouble(&self) -> Result<()> {
@@ -209,12 +233,12 @@ fn deliver(containers: &Containers, mut server: Membership, shared: &Mutex<Share
         let new = {
             let mut shared = shared.lock();
             let new = std::mem::take(&mut shared.waiting);
-            shared.moving.extend(new.iter().map(|job| Moving::unknown(&job.id)));
+            shared.moving.extend(new.iter().map(|job| (Moving::unknown(&job.id), Rate::default())));
             new
         };
         for job in new {
             match pack(&containers.job(&job.id), job.required.as_deref()) {
-                Ok(Some(parcel)) => parcels.push(Parcel { job: job.id, ..parcel }),
+                Ok(Some(parcel)) => parcels.push(Parcel { job: job.id, delivery_start: job.delivery_start, ..parcel }),
                 Ok(None) => {}
                 Err(error) => {
                     shared.lock().trouble = Some(format!("cannot read the results of job {}: {error:#}", job.id));
@@ -222,11 +246,17 @@ fn deliver(containers: &Containers, mut server: Membership, shared: &Mutex<Share
                 }
             }
         }
-        let moving = |parcel: &Parcel| Moving {
-            job: parcel.job.clone(),
-            bytes: parcel.upload.bytes,
-            sent: parcel.upload.bytes - parcel.upload.missing(),
-            paused: parcel.paused,
+        let moving = |parcel: &Parcel| {
+            (
+                Moving {
+                    job: parcel.job.clone(),
+                    bytes: parcel.upload.bytes,
+                    sent: parcel.upload.bytes - parcel.upload.missing(),
+                    paused: parcel.paused,
+                    bytes_per_sec: None,
+                },
+                parcel.rate,
+            )
         };
         // A packing error delays delivery. Keep the job visible to every worker report.
         let retrying = !later.is_empty();
@@ -251,7 +281,10 @@ fn deliver(containers: &Containers, mut server: Membership, shared: &Mutex<Share
             }
             Ok(done) => {
                 if was_paused {
-                    parcels.iter_mut().for_each(|parcel| parcel.paused = false);
+                    for parcel in &mut parcels {
+                        parcel.paused = false;
+                        parcel.rate.start();
+                    }
                 }
                 shared.lock().trouble = None;
                 if done {
@@ -266,6 +299,7 @@ fn deliver(containers: &Containers, mut server: Membership, shared: &Mutex<Share
             }
             Err(error) => {
                 parcel.compared = false;
+                parcel.rate = Rate::default();
                 shared.lock().trouble = Some(format!("cannot send the results of job {}: {error:#}", parcel.job));
                 thread::sleep(Duration::from_secs(2));
             }
@@ -319,9 +353,18 @@ fn pack(folder: &Path, required: Option<&[String]>) -> Result<Option<Parcel>> {
         [one] => notes.push(format!("not sent: {one}")),
         [one, more @ ..] => notes.push(format!("not sent: {one}, and {} more", more.len())),
     }
-    let report = Report { delivery, missing_logs, problem: notes.join(". ").into() };
+    let report = Report { delivery, missing_logs, problem: notes.join(". ").into(), stats: JobStats::read(folder) };
     let upload = Upload::new(capture);
-    Ok(Some(Parcel { job: String::new(), list, report, upload, compared: false, paused: false }))
+    Ok(Some(Parcel {
+        job: String::new(),
+        list,
+        report,
+        upload,
+        delivery_start: None,
+        rate: Rate::default(),
+        compared: false,
+        paused: false,
+    }))
 }
 
 impl Parcel {
@@ -330,6 +373,7 @@ impl Parcel {
         // Ask before sending bytes. A previous delivery can have succeeded
         // and the operator can already have cleaned the files.
         if !self.compared || self.upload.is_done() {
+            self.report.stats.delivery_ms = self.delivery_start.map(elapsed_ms);
             let (list, report) = (self.list.clone(), self.report.clone());
             let request = Request::Deliver { job: self.job.clone(), list, report };
             match call(server, &request, &[])?.0 {
@@ -337,6 +381,7 @@ impl Parcel {
                 Reply::Missing => {
                     self.upload.compare(|files| have(server, files))?;
                     self.compared = true;
+                    self.rate.start();
                     if self.upload.is_done() {
                         return Ok(false);
                     }
@@ -347,7 +392,10 @@ impl Parcel {
         self.paused = false;
         let paused = &mut self.paused;
         let sent = self.upload.step(|parts, bytes| match call(server, &Request::Put(parts), bytes)?.0 {
-            Reply::Have(sizes) => Ok(sizes),
+            Reply::Have(sizes) => {
+                self.rate.add(bytes.len() as u64);
+                Ok(sizes)
+            }
             Reply::Full => {
                 *paused = true;
                 bail!("the disk of the server is almost full")

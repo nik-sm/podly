@@ -546,6 +546,58 @@ fn spec(input: Option<Content>) -> String {
     serde_json::to_string(&Spec { timeout: Some(1), input, ..Default::default() }).unwrap()
 }
 
+#[test]
+fn job_measurements_survive_repeated_delivery_cleanup_and_restart() -> Result<()> {
+    use crate::cluster::metrics::{JobStats, Preparation};
+
+    let dir = tempfile::tempdir()?;
+    let s = service(dir.path());
+    let oak = member(&s, "oak", Role::Machine);
+    submit(&s, "job");
+    let job = work(&s, &oak, sync(1)).0.remove(0);
+    let news = vec![Job { end: Some(End::test(Outcome::Succeeded)), ..job }];
+    work(&s, &oak, Sync { news, ..sync(0) });
+    let list = store(&s, &[("done", "test")]);
+    let stats = JobStats {
+        preparation: Some(Preparation { elapsed_ms: 9, input_bytes: 6, unique_bytes: 4, downloaded: 2 }),
+        execution_ms: Some(1234),
+        delivery_ms: Some(50),
+    };
+    let report = Report { stats: stats.clone(), ..Default::default() };
+    assert!(matches!(s.deliver(&oak, "job".into(), list.clone(), report)?, Reply::Done));
+    assert!(matches!(s.deliver(&oak, "job".into(), list, Report::default())?, Reply::Done));
+    s.server.lock().clean("job", false)?;
+    drop(s);
+    let reopened = service(dir.path());
+    let result = reopened.server.lock().results("job")?.unwrap();
+    assert!(result.list.is_none());
+    assert_eq!(result.report.stats, stats);
+    Ok(())
+}
+
+#[test]
+fn file_pages_count_each_regular_path_across_the_whole_manifest() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let s = service(dir.path());
+    let admin = member(&s, "local", Role::Admin);
+    let names: Vec<_> = (0..=FILE_PAGE).map(|i| format!("input-{i:03}")).collect();
+    let files: Vec<_> = names.iter().map(|name| (name.as_str(), "same")).collect();
+    let list = store(&s, &files);
+    s.server.lock().submit(&s.key.id, "job", &spec(Some(list)))?;
+    for skip in [0, FILE_PAGE] {
+        let request = Request::JobFiles { job: "job".into(), output: false, skip };
+        let Reply::JobFiles(Some(page)) = s.clone().answer(&admin, request, &[])?.0 else {
+            bail!("missing input page")
+        };
+        assert_eq!((page.total, page.files, page.bytes), (101, 101, 404));
+        assert_eq!(page.entries.len(), (101 - skip).min(FILE_PAGE));
+        assert_eq!(page.entries[0], (names[skip].clone(), FileKind::File(4)));
+    }
+    let request = Request::JobFiles { job: "job".into(), output: true, skip: 0 };
+    assert!(matches!(s.answer(&admin, request, &[])?.0, Reply::JobFiles(None)));
+    Ok(())
+}
+
 fn wait_for_deletion(service: &Service, list: &Content) {
     let start = Instant::now();
     while service.using.try_write().is_none_or(|_using| service.files.have(list).unwrap() > 0) {

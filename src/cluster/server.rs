@@ -55,6 +55,8 @@ pub struct Report {
     pub missing_logs: Vec<Stream>,
     /// What could not be sent.
     pub problem: Message,
+    #[serde(default)]
+    pub stats: super::metrics::JobStats,
 }
 
 /// The files that a job left in its folder `output`.
@@ -384,6 +386,7 @@ impl Server {
                 delivery: Delivery::Incomplete,
                 missing_logs: vec![Stream::Stdout, Stream::Stderr],
                 problem: "cleanup ended delivery. The logs may be incomplete".into(),
+                ..Default::default()
             }
         };
         let report = serde_json::to_string(&report)?;

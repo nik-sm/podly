@@ -192,10 +192,13 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         #[command(flatten)]
         options: Box<Submission>,
     },
-    /// Read-only terminal dashboard. Arrows select a worker or job, Enter opens details.
+    /// Read-only terminal dashboard. Up and Down select a worker or job, Enter opens details.
     ///
-    /// Space toggles worker charts. Press e for all charts. Tab switches
-    /// detail views. Esc returns to the list. Press q to quit.
+    /// Use a terminal with at least 100 columns and 30 rows.
+    /// Left or Shift+Tab selects workers. Right or Tab selects jobs.
+    /// Inside a job, the same keys switch to the previous or next tab.
+    /// Space toggles worker charts. Press e for all charts.
+    /// Esc returns to the list. Press q to quit.
     Dashboard {
         /// Refresh every N seconds
         #[arg(long,short='n',default_value="2",value_parser=clap::value_parser!(u64).range(1..))]
@@ -1271,7 +1274,7 @@ fn find_results(job: &str, results: Option<Results>, workers: &[Worker], had: Op
         } else {
             "deleted"
         };
-        let Report { delivery, missing_logs, problem } = report;
+        let Report { delivery, missing_logs, problem, .. } = report;
         let (files, bytes) = (Some(files), Some(bytes));
         return ResultsLine { state, files, bytes, sent: bytes, delivery: Some(delivery), missing_logs, problem };
     }

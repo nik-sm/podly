@@ -31,13 +31,116 @@ pub struct Incoming {
     pub fetched_image: bool,
     pub bytes: u64,
     pub received: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_per_sec: Option<u64>,
 }
 
-impl Incoming {
+/// A worker measures payload bytes. Comparing cached files can advance an
+/// upload's progress without transferring anything.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Rate {
+    started: Option<Instant>,
+    last: Option<Instant>,
+    bytes: u64,
+}
+
+impl Rate {
+    pub fn start(&mut self) {
+        *self = Self { started: Some(Instant::now()), ..Default::default() };
+    }
+
+    pub fn add(&mut self, bytes: u64) {
+        if bytes > 0 {
+            self.bytes = self.bytes.saturating_add(bytes);
+            self.last = Some(Instant::now());
+        }
+    }
+
+    pub fn per_second(&self, now: Instant) -> Option<u64> {
+        // Avoid extrapolating from an initial burst or a stalled stream.
+        let elapsed = now.duration_since(self.started?);
+        if elapsed < Duration::from_millis(250) || now.duration_since(self.last?) > Duration::from_secs(5) {
+            return None;
+        }
+        let rate = u128::from(self.bytes) * 1000 / elapsed.as_millis();
+        u64::try_from(rate).ok().filter(|n| *n > 0)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Preparation {
+    pub elapsed_ms: u64,
+    /// All regular files including dependency inputs, counting each path.
+    pub input_bytes: u64,
+    /// Each distinct file content once.
+    pub unique_bytes: u64,
+    /// File payloads only. Excludes manifests and container images.
+    pub downloaded: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct JobStats {
+    pub preparation: Option<Preparation>,
+    pub execution_ms: Option<u64>,
+    pub delivery_ms: Option<u64>,
+}
+
+pub(super) fn elapsed_ms(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The helper can outlive its worker. Keep observations in the private job
+/// folder until delivery. Missing metrics must never affect a job's outcome.
+impl JobStats {
+    const PREPARATION: &str = "preparation.json";
+    const EXECUTION: &str = "execution.json";
+
+    pub fn save_preparation(folder: &Path, stats: &Preparation) {
+        if let Ok(bytes) = serde_json::to_vec(stats) {
+            let _ = fs::write(folder.join(Self::PREPARATION), bytes);
+        }
+    }
+
+    pub fn save_execution(folder: &Path, ms: u64) {
+        let _ = fs::write(folder.join(Self::EXECUTION), ms.to_string());
+    }
+
+    pub fn read(folder: &Path) -> Self {
+        let read = |name: &str| fs::read(folder.join(name)).ok();
+        Self {
+            preparation: read(Self::PREPARATION).and_then(|b| serde_json::from_slice(&b).ok()),
+            execution_ms: read(Self::EXECUTION).and_then(|b| serde_json::from_slice(&b).ok()),
+            delivery_ms: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Receiving {
+    pub live: Incoming,
+    pub preparation: Preparation,
+    rate: Rate,
+}
+
+impl Receiving {
     pub fn begin(&mut self, image: bool, files: &[(Content, u64)]) {
-        self.image = image;
-        self.bytes = files.iter().map(|(c, from)| c.size.saturating_sub(*from)).sum();
-        self.received = 0;
+        self.live.image = image;
+        self.live.bytes = files.iter().map(|(c, from)| c.size.saturating_sub(*from)).sum();
+        self.live.received = 0;
+        self.rate.start();
+    }
+
+    pub fn received(&mut self, bytes: u64) {
+        self.live.received += bytes;
+        self.rate.add(bytes);
+    }
+
+    pub fn snapshot(&self) -> Incoming {
+        let mut current = self.live.clone();
+        if current.received < current.bytes {
+            current.bytes_per_sec = self.rate.per_second(Instant::now());
+        }
+        current
     }
 }
 
@@ -165,7 +268,38 @@ impl Monitor {
         }
     }
 }
-pub type Progress = Arc<Mutex<Incoming>>;
+pub type Progress = Arc<Mutex<Receiving>>;
+
+#[test]
+fn rate_uses_transferred_bytes_and_expires_when_progress_stops() {
+    let start = Instant::now();
+    let rate = Rate { started: Some(start), last: Some(start), bytes: 500_000 };
+    assert_eq!(rate.per_second(start + Duration::from_millis(100)), None);
+    assert_eq!(rate.per_second(start + Duration::from_secs(2)), Some(250_000));
+    assert_eq!(rate.per_second(start + Duration::from_secs(6)), None);
+    let mut progress = Receiving { rate, ..Default::default() };
+    progress.begin(true, &[(Content { hash: String::new(), size: 10_000 }, 8000)]);
+    assert_eq!(progress.snapshot().bytes, 2000);
+    assert_eq!(progress.rate.bytes, 0);
+    progress.received(500);
+    assert_eq!(progress.rate.bytes, 500);
+    progress.begin(false, &[]);
+    assert_eq!(progress.rate.bytes, 0);
+    assert_eq!(progress.snapshot().received, 0);
+    assert_eq!(progress.snapshot().bytes_per_sec, None);
+}
+
+#[test]
+fn old_reports_and_missing_or_damaged_observations_have_no_invented_times() -> Result<()> {
+    let old: super::Report = serde_json::from_str(r#"{"delivery":"complete","missing_logs":[],"problem":""}"#)?;
+    assert_eq!(old.stats, JobStats::default());
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path();
+    fs::write(folder.join("execution.json"), b"12")?;
+    fs::write(folder.join("preparation.json"), b"{")?;
+    assert_eq!(JobStats::read(folder), JobStats { execution_ms: Some(12), ..Default::default() });
+    Ok(())
+}
 
 #[test]
 fn only_completed_successful_builds_contribute_to_times() {
