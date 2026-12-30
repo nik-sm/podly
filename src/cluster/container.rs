@@ -265,16 +265,35 @@ impl Containers {
 
     /// Run a tiny job, to see whether Podman does on this machine what this
     /// file expects. A new version of Podman or the kernel could change that.
-    pub fn check(&self) -> Result<()> {
+    pub fn check(&self, devices: impl Iterator<Item = u32>) -> Result<()> {
+        self.probe(None).context("worker isolation check failed")?;
+        for id in devices {
+            self.probe(Some(id)).with_context(|| {
+                format!(
+                    "GPU {id} failed the read-only container check. Check NVIDIA CDI and the OCI runtime. \
+                 If nvidia-cdi-hook fails, use crun 1.26 or later with the read-only hook fix. \
+                 Use --gpus none to start without GPUs"
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn probe(&self, device: Option<u32>) -> Result<()> {
         let id = format!("check-{}", super::digest(super::secret()?.as_bytes()));
         let spec = serde_json::to_string(&Spec {
             resources: super::placement::Request { ram_gb: 1, ..Default::default() },
-            script: if self.enforced { format!("{LIMIT_CHECK}\n{CHECK}") } else { CHECK.into() },
+            script: [
+                if self.enforced { LIMIT_CHECK } else { "" },
+                if device.is_some() { GPU_CHECK } else { "" },
+                CHECK,
+            ]
+            .concat(),
             timeout: Some(60),
             ..Default::default()
         })?;
         let job = Job {
-            devices: vec![],
+            devices: device.into_iter().collect(),
             id: id.clone(),
             server: String::new(),
             spec,
@@ -327,6 +346,16 @@ const LIMIT_CHECK: &str = r#"
 read -r quota period </sys/fs/cgroup/cpu.max && [ "$quota" = "$period" ] &&
 read -r memory </sys/fs/cgroup/memory.max && [ "$memory" -le 1000065536 ] && [ "$memory" -ge 999934464 ] ||
 { echo 'CPU or memory limit missing. Use --accounting-only to accept unenforced reservations.' >&2; exit 1; }
+"#;
+
+// Some CDI configurations expose the device without installing nvidia-smi.
+const GPU_CHECK: &str = r#"
+if command -v nvidia-smi >/dev/null; then
+    case "$(nvidia-smi -L)" in *"GPU "*) ;; *) echo 'No GPU visible' >&2; exit 1;; esac
+else
+    set -- /dev/nvidia[0-9]*
+    [ -c "$1" ] && [ -r "$1" ] && [ -w "$1" ] || { echo 'No accessible GPU' >&2; exit 1; }
+fi
 "#;
 
 /// Reports what a job can do. Uses nothing but the shell of the image.

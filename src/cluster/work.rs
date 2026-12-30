@@ -248,13 +248,7 @@ impl Worker {
             super::images::prepare(&id, &mut self.server, &self.files, &AtomicBool::new(false), &Default::default())?;
             self.containers.image = super::images::hash(&id)?.into();
         }
-        self.containers.check().with_context(|| {
-            if self.capacity.enforced {
-                "worker startup check failed. If this host cannot enforce CPU and RAM limits, use --accounting-only"
-            } else {
-                "worker startup check failed"
-            }
-        })
+        self.containers.check(self.capacity.devices.keys().copied())
     }
 
     pub fn run(&mut self, dir: &Path, stop: &AtomicBool) -> Result<()> {

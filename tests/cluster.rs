@@ -605,6 +605,23 @@ fn a_worker_takes_no_jobs_if_podman_does_not_isolate_them() {
     assert!(refused("", "localhost/podly-no-such-image").contains("podly-no-such-image"));
 }
 
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_listed_but_unusable_gpu_blocks_start_and_fails_doctor() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    program::write_program(&lab.path("bin/nvidia-smi"), "#!/bin/sh\necho '113, Test, 8000'\n");
+    let settings = lab.path("oak/cluster/worker/settings.json");
+    fs::write(settings, r#"{"gpus":"113","accounting_only":true}"#).unwrap();
+    for command in ["start", "doctor"] {
+        let out = lab.ask("oak", &["worker", command]);
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success() && text.contains("GPU 113") && text.contains("--gpus none"), "{text}");
+    }
+    assert_eq!(lab.run("s1", &["cluster", "workers", "--json"]), "[]");
+}
+
 /// Whether a process ends by itself within a few seconds.
 fn wait_or_kill(process: &mut Child) -> bool {
     let start = Instant::now();

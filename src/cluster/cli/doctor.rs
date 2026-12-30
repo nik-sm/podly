@@ -61,6 +61,7 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
     if worker {
         let offer = Offer::default().resolve(&dir);
         let capacity = offer.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")).and_then(Offer::capacity);
+        let devices: Vec<_> = capacity.iter().flat_map(|c| c.devices.keys().copied()).collect();
         let enforced = capacity.as_ref().is_ok_and(|c| c.enforced);
         report(
             "worker settings",
@@ -95,13 +96,9 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
                     volume: None,
                     podly: std::env::current_exe()?,
                 };
-                check.check().context("test container failed. Check Podman and cgroup delegation. Use --accounting-only if enforcement is unavailable")?;
-                Ok(if enforced {
-                    "offline test passed with CPU and RAM limits"
-                } else {
-                    "offline test passed without CPU and RAM limits"
-                }
-                .into())
+                check.check(devices.iter().copied())?;
+                let limits = if enforced { "with" } else { "without" };
+                Ok(format!("offline test passed {limits} CPU and RAM limits, {} GPUs checked", devices.len()))
             })(),
         );
     } else {
