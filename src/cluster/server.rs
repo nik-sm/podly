@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS server (key BLOB NOT NULL, forgot TEXT) STRICT;
 CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, role TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS former_ids (id TEXT PRIMARY KEY, current_id TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS invalidated (job TEXT PRIMARY KEY) STRICT;
+CREATE TABLE IF NOT EXISTS invalidated_former (id TEXT PRIMARY KEY) STRICT;
 CREATE TABLE IF NOT EXISTS survivors (job TEXT PRIMARY KEY) STRICT;
 CREATE TABLE IF NOT EXISTS recovering (job TEXT PRIMARY KEY, member TEXT NOT NULL, workspace TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS results (
@@ -423,6 +424,12 @@ impl Server {
                 "INSERT OR IGNORE INTO invalidated
                  SELECT id FROM jobs WHERE worker=?1 OR worker IN (SELECT id FROM former_ids WHERE current_id=?1)
                  UNION ALL SELECT job FROM recovering WHERE member=?1",
+                [&id],
+            )?;
+            // Earlier servers' grants can arrive on a later page of history.
+            // A former credential can never receive a fresh grant here.
+            store.0.execute(
+                "INSERT OR IGNORE INTO invalidated_former SELECT id FROM former_ids WHERE current_id=?",
                 [id],
             )?;
             store.0.execute("DELETE FROM workspaces WHERE job IN (SELECT job FROM invalidated)", [])?;
@@ -434,8 +441,12 @@ impl Server {
         Ok(self
             .store
             .0
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM invalidated WHERE job=?)")?
-            .query_row([job], |row| row.get(0))?)
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM invalidated WHERE job=?1)
+                     OR EXISTS(SELECT 1 FROM jobs JOIN invalidated_former f ON f.id=worker
+                               WHERE jobs.id=?1 AND server<>?2)",
+            )?
+            .query_row(params![job, self.id], |row| row.get(0))?)
     }
 
     /// Remember that a member had this ID at an earlier server.

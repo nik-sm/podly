@@ -960,6 +960,12 @@ fn removal_blocks_existing_grants_as_producers_but_never_rewrites_their_inputs()
     };
     check(&s)?;
     s.add("current", "pine", Role::Machine)?;
+    // A successor may learn an assignment on a later page than the credential.
+    let mut delayed = s.latest("old")?;
+    delayed.id = "delayed".into();
+    delayed.server = "previous".into();
+    s.learn(&[delayed], &["current".into(), "former".into()])?;
+    assert_eq!(s.pending(&["delayed".parse()?], None)?, Some(Removed("delayed".into())));
     assert!(s.replaceable("late", &project).is_err());
     finish(&mut s, "late")?;
     check(&s)?;
