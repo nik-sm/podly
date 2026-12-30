@@ -497,6 +497,8 @@ pub enum WorkerCommand {
     /// Runs one job for the worker
     #[command(hide = true)]
     JobHelper {
+        #[arg(long)]
+        time_limit: Option<u32>,
         folder: PathBuf,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -576,7 +578,9 @@ pub fn worker(command: WorkerCommand, state: &Path) -> Result<()> {
             ensure!(doctor::run(state, true, json)? == 0, "worker checks failed");
             Ok(())
         }
-        WorkerCommand::JobHelper { folder, args } => container::help(&folder, &args, &crate::cli::install_stop_flag()),
+        WorkerCommand::JobHelper { folder, args, time_limit } => {
+            container::help(&folder, &args, &crate::cli::install_stop_flag(), time_limit)
+        }
         WorkerCommand::Stop { drain, wait } => super::work::stop(&folder(state, "worker")?, drain, wait),
         WorkerCommand::Service => run_worker(state, Default::default(), false, false),
         WorkerCommand::Run { offer, save } => {

@@ -1551,3 +1551,34 @@ fn cleanup_requires_confirmation_and_preserves_logs_by_default() {
     assert_eq!(report[1]["logs"], true);
     assert!(!lab.ask("s1", &["cluster", "logs", &id]).status.success());
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_local_time_limit_survives_an_unresponsive_server() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let id = lab.run(
+        "s1",
+        &[
+            "cluster",
+            "submit",
+            "--force",
+            "--time-limit",
+            "2s",
+            "--cmd",
+            "echo started >>/witness/starts; sleep 4; echo late >>/witness/ends",
+        ],
+    );
+    lab.started("started");
+    let server = lab.running.iter().find(|(name, _)| name == "s1").unwrap().1.id().to_string();
+    let signal = |what: &str| assert!(Command::new("kill").args([what, &server]).status().unwrap().success());
+    signal("-STOP");
+    sleep(Duration::from_secs(5));
+    signal("-CONT");
+    let out = lab.ask("s1", &["cluster", "wait", &id, "--timeout", "15s"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("time limit"), "{out:?}");
+    assert_eq!(lab.seen("ends", "late"), 0);
+}

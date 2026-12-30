@@ -91,6 +91,7 @@ pub struct Containers {
 /// A job that is ready to start, with its lock.
 pub struct Prepared {
     pub(super) incremental: Option<bool>,
+    timeout: Option<u32>,
     lock: File,
     args: Vec<String>,
 }
@@ -190,7 +191,7 @@ impl Containers {
             }
         }
         args.splice(1..1, options);
-        Ok(Prepared { lock, args, incremental: spec.incremental.is_some().then_some(reused) })
+        Ok(Prepared { lock, args, timeout: spec.timeout, incremental: spec.incremental.is_some().then_some(reused) })
     }
 
     /// Start a job, and use up the permit. Whatever goes wrong from here on,
@@ -200,6 +201,7 @@ impl Containers {
         let folder = self.job(&id);
         Command::new(&self.podly)
             .args(["worker", "job-helper"])
+            .args(prepared.timeout.map(|seconds| format!("--time-limit={seconds}")))
             .arg(&folder)
             .args(prepared.args)
             .stdin(prepared.lock)
@@ -414,10 +416,30 @@ fn run_args(
 }
 
 /// The helper. Its standard input is the lock, which Podman gets too.
-pub fn help(folder: &Path, args: &[String], stop: &AtomicBool) -> Result<()> {
+pub fn help(folder: &Path, args: &[String], stop: &AtomicBool, limit: Option<u32>) -> Result<()> {
     let id = folder.file_name().and_then(|id| id.to_str()).unwrap_or_default();
     super::step(&format!("helping {id}"));
-    let end = run(folder, args, stop).unwrap_or_else(|error| End::failed(format!("{error:#}")));
+    // The helper survives a worker restart and never waits for the server.
+    // Keep the worker's own check as a fallback if the helper dies.
+    let end = thread::scope(|scope| {
+        let (done, finished) = std::sync::mpsc::channel::<()>();
+        if let Some(seconds) = limit {
+            let started: f64 = fs::read_to_string(folder.join("lock"))?.parse()?;
+            let left = Duration::from_secs_f64((started + f64::from(seconds) - uptime()?).max(0.0));
+            scope.spawn(move || {
+                let mut delay = left;
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(delay) {
+                    let _ = note_stop(folder, "stopped at its time limit");
+                    let _ = podman(&["rm", "--force", "--time=0", &name(id)]);
+                    delay = Duration::from_millis(100);
+                }
+            });
+        }
+        let end = run(folder, args, stop);
+        drop(done);
+        end
+    })
+    .unwrap_or_else(|error| End::failed(format!("{error:#}")));
     super::step(&format!("ended {id}"));
     let mut file = File::create(folder.join("result.new"))?;
     file.write_all(&serde_json::to_vec(&end)?)?;
