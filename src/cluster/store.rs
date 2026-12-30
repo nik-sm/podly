@@ -281,3 +281,32 @@ fn pages_count_escaped_bytes_and_always_return_the_first_record() {
     shorten(&mut page);
     assert_eq!(page.len(), 1);
 }
+
+#[test]
+fn upgrading_keeps_old_grants_and_extracts_only_available_projects() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(SCHEMA)?;
+    db.execute_batch(
+        r#"
+        ALTER TABLE jobs ADD COLUMN devices TEXT NOT NULL DEFAULT '[]';
+        PRAGMA user_version=2;
+        INSERT INTO jobs VALUES ('a','head','{"project":"game","script":"true"}',0,'oak',NULL,1,'[2]');
+        INSERT INTO jobs VALUES ('b','head','',0,'elm',NULL,2,'[]');
+    "#,
+    )?;
+    let mut store = Store::set_up(db)?;
+    assert_eq!(store.0.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?, VERSION);
+    let (jobs, seen) = store.project_changes(0, Some("game"))?;
+    assert_eq!(seen, 1);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].project, "game");
+    assert_eq!(jobs[0].worker.as_deref(), Some("oak"));
+    assert_eq!(jobs[0].devices, [2]);
+    assert!(jobs[0].producers.is_empty());
+    assert!(store.get("b")?.unwrap().project.is_empty());
+    assert!(store.put(&Job { project: "other".into(), ..jobs[0].clone() }).is_err());
+    let pinned = Job { producers: vec!["x".into()], ..jobs[0].clone() };
+    store.put(&pinned)?;
+    assert!(store.put(&jobs[0]).is_err());
+    Ok(())
+}
