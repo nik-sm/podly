@@ -125,7 +125,7 @@ fn build_and_cleanup_choices_match_the_command_index() {
     ] {
         let run = |args: &[&str]| host_cli(root.path()).args(args).output().unwrap();
         let index = json(run(&["commands", "cluster", command, "--json"]), 0);
-        assert_eq!(index[0][group], serde_json::json!([names]));
+        assert_eq!(index[0][group], serde_json::to_value([names]).unwrap());
         let usage = index[0]["usage"].as_str().unwrap();
         assert!(usage.contains('|') && names.iter().all(|name| usage.contains(name)), "{usage}");
         assert!(String::from_utf8(run(&["cluster", command, "--help"]).stdout).unwrap().contains(usage));

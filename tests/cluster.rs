@@ -1964,8 +1964,10 @@ fn resubmit_redirects_waiters_and_takes_a_complete_new_job() {
     assert!(text.contains(&format!("resolved to {fixed}/app:renamed")), "{text}");
     let report: serde_json::Value =
         serde_json::from_str(&lab.run("s1", &[&preview[..], &["--json"]].concat())).unwrap();
-    assert_eq!(report["after"], serde_json::json!([first, input]));
-    assert_eq!(report["resolved_after"], serde_json::json!([fixed, format!("{fixed}/app:renamed")]));
+    assert_eq!(report["after"][0], first);
+    assert_eq!(report["after"][1], input);
+    assert_eq!(report["resolved_after"][0], fixed);
+    assert_eq!(report["resolved_after"][1], format!("{fixed}/app:renamed"));
     let out = lab.ask("s1", &["cluster", "wait", &missing, "--json", "--timeout", "8s"]);
     let row: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     let reason = row["reason"].as_str().unwrap();
