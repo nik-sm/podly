@@ -191,7 +191,12 @@ impl Worker {
         })
     }
 
-    pub fn check(&self) -> Result<()> {
+    pub fn check(&mut self) -> Result<()> {
+        if self.containers.image == "localhost/podly-base" && super::images::local(&self.containers.image).is_err() {
+            let Reply::ImageId(id) = self.ask(&Request::DefaultImage, &[])? else { bail!("unexpected answer") };
+            super::images::prepare(&id, &mut self.server, &self.files, &AtomicBool::new(false))?;
+            self.containers.image = super::images::hash(&id)?.into();
+        }
         self.containers.check().with_context(|| {
             if self.capacity.enforced {
                 "worker startup check failed. If this host cannot enforce CPU and RAM limits, use --accounting-only"

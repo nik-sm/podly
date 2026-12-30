@@ -37,6 +37,18 @@ const ONLINE: Duration = Duration::from_secs(10);
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    DefaultImage,
+    Image {
+        id: String,
+    },
+    Publish {
+        name: String,
+        image: super::images::Image,
+    },
+    Resolve {
+        project: String,
+        label: String,
+    },
     Access {
         project: String,
     },
@@ -139,6 +151,8 @@ pub struct Moving {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
+    Image(super::images::Image),
+    ImageId(String),
     Workers(Vec<Worker>),
     Cleaned {
         server: bool,
@@ -242,6 +256,8 @@ struct Waiting {
 }
 
 struct Service {
+    default_image: String,
+    exporting: Mutex<()>,
     sockets: Mutex<HashSet<String>>,
     waiting: Mutex<HashMap<String, Waiting>>,
     volume: Option<Volume>,
@@ -282,13 +298,17 @@ pub fn serve(
     listener: &TcpListener,
     addresses: String,
     volume: Option<Volume>,
+    default_image: String,
 ) -> Result<()> {
+    server.store().0.execute("INSERT OR IGNORE INTO project_images VALUES ('',?)", [&default_image])?;
     let outputs = folder.join("outputs");
     fs::create_dir_all(&outputs)?;
     let files = Files::open(&folder.join("files"), true)?;
     let (server, workers, strangers) = (Mutex::new(server), Mutex::default(), Mutex::default());
     let using = RwLock::default();
     let service = Arc::new(Service {
+        default_image,
+        exporting: Mutex::new(()),
         sockets: Mutex::default(),
         waiting: Mutex::default(),
         volume,
@@ -364,16 +384,21 @@ impl Service {
             true
         } else {
             match request {
-                Request::Overview
+                Request::DefaultImage
+                | Request::Resolve { .. }
+                | Request::Overview
                 | Request::Workers
                 | Request::Join { .. }
                 | Request::List { .. }
                 | Request::Look { .. }
                 | Request::Read { .. } => true,
                 Request::Have(_) | Request::Put(_) | Request::Get(_) => true,
-                Request::Sources { .. } | Request::Sync(_) | Request::Save { .. } | Request::Deliver { .. } => {
-                    member.role == Role::Machine
-                }
+                Request::Publish { .. } => false,
+                Request::Image { .. }
+                | Request::Sources { .. }
+                | Request::Sync(_)
+                | Request::Save { .. }
+                | Request::Deliver { .. } => member.role == Role::Machine,
                 Request::Access { .. }
                 | Request::Submit { .. }
                 | Request::Cancel { .. }
@@ -385,6 +410,27 @@ impl Service {
         };
         ensure!(allowed, "only the machine of the server can do this. Other machines can look at jobs and run them");
         let mut reply = match request {
+            Request::DefaultImage => Reply::ImageId(self.default_image.clone()),
+            Request::Image { id } => Reply::Image(self.export_image(&id)?),
+            Request::Publish { name, image } => {
+                let _using = self.using.read();
+                let contents = image.contents()?;
+                ensure!(
+                    self.access(project, &contents)?.into_iter().all(|ok| ok)
+                        && self.files.missing(&contents)?.is_empty(),
+                    "image files are missing"
+                );
+                self.server.lock().register_image(
+                    project.context("build images inside the project sandbox")?,
+                    Some(&name),
+                    &image,
+                )?;
+                Reply::ImageId(image.id().to_string())
+            }
+            Request::Resolve { project: requested, label } => {
+                let id = self.server.lock().image_id(project.unwrap_or(&requested), &label, &self.default_image)?;
+                Reply::ImageId(id)
+            }
             Request::Access { project } => {
                 self.open_socket(&project)?;
                 Reply::Done
@@ -487,6 +533,17 @@ impl Service {
                         }
                     }
                 }
+                if let Some(label) = settings.image.as_ref() {
+                    settings.image = Some(owner.image_id(&settings.project, label, &self.default_image)?);
+                } else if !self.default_image.is_empty() {
+                    settings.image = Some(if let Some(original) = owner.store().get(&job)? {
+                        serde_json::from_str::<Spec>(&original.spec)?
+                            .image
+                            .unwrap_or_else(|| self.default_image.clone())
+                    } else {
+                        self.default_image.clone()
+                    });
+                }
                 // A repeated submission with the same ID must see the original limit.
                 settings.shared_output_gb = if let Some(old) = owner.store().get(&job)? {
                     serde_json::from_str::<Spec>(&old.spec)?.shared_output_gb
@@ -559,6 +616,25 @@ impl Service {
             self.restrict(project, &mut reply)?;
         }
         Ok((reply, Vec::new()))
+    }
+
+    fn export_image(&self, id: &str) -> Result<super::images::Image> {
+        let _export = self.exporting.lock();
+        let _using = self.using.read();
+        if let Some(image) = self.server.lock().image(id)? {
+            return Ok(image);
+        }
+        self.server.lock().image_id("", id, &self.default_image)?;
+        let staging = tempfile::tempdir()?;
+        let (image, capture) = super::images::Image::export(id, &staging.path().join("oci"))?;
+        let mut upload = super::files::Upload::new(capture);
+        upload.compare(|files| files.iter().map(|c| self.files.have(c)).collect())?;
+        while !upload.is_done() {
+            ensure!(!almost_full(&self.outputs)?, "server disk almost full");
+            upload.step(|parts, bytes| self.files.put(&parts, bytes))?;
+        }
+        self.server.lock().register_image("", None, &image)?;
+        Ok(image)
     }
 
     fn check_volume(&self, id: Option<&str>) -> Result<()> {
@@ -739,7 +815,8 @@ impl Service {
                 needed.extend(server.lists(&job)?);
             }
         }
-        let needed = hashes(&needed)?;
+        let mut needed = hashes(&needed)?;
+        needed.extend(self.server.lock().image_files()?);
         let freed = self.files.sweep(&needed, &hashes(old)?)?;
         if freed > 0 {
             println!("deleted {}", bytes(freed));
@@ -800,6 +877,8 @@ mod tests {
         let (server, workers, strangers) = (Mutex::new(server), Mutex::default(), Mutex::default());
         let (files, using) = (Files::open(&folder.join("files"), true).unwrap(), RwLock::default());
         Arc::new(Service {
+            default_image: String::new(),
+            exporting: Mutex::new(()),
             sockets: Mutex::default(),
             waiting: Mutex::default(),
             volume: None,

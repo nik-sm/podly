@@ -28,7 +28,7 @@ class Podly:
     def __init__(self, machine):
         self.machine = machine
 
-    def set_up(self):
+    def set_up(self, load_image=True):
         # Each container gets a witness that Podly does not know. A job adds a line when it starts.
         self.machine.do("""
             loginctl enable-linger dev
@@ -39,7 +39,9 @@ exec /usr/bin/podman "$@"
 END
             chmod +x /usr/local/bin/podman
             ln -s /lab/podly /usr/local/bin/podly""")
-        self.do("mkdir witness && podman load -q -i /lab/image.tar")
+        self.do("mkdir witness")
+        if load_image:
+            self.do("podman load -q -i /lab/image.tar")
 
     def do(self, script, **options):
         return self.machine.do(script, user="dev", **options)
@@ -48,7 +50,7 @@ END
         self.do(f"setsid {command} >>{log} 2>&1 </dev/null &")
 
     def serve(self):
-        self.start("podly cluster serve", "server.log")
+        self.start(f"podly cluster serve --image {IMAGE}", "server.log")
         wait("the server answers", lambda: self.machine.ask("podly cluster status", user="dev")[0] == 0)
 
     def work(self, slots=2):
@@ -115,8 +117,9 @@ def network_file_systems(podly):
                 code, text = elm.ask(f"PODLY_STATE_DIR={folder}/x timeout 10 /lab/podly {command}", user="dev", text=invitation)
                 assert code == 1 and f"is on {name}, but the server and the workers need a local disk" in text, (folder, command, code, text)
             assert elm.do(f"find {folder}/x -type f", user="dev") == "", "it wrote something there"
+        elm.do("podman load -q -i /lab/image.tar",user="dev")
         for folder in ("/home/dev/local", "/mnt/memory/x"):
-            code, text = elm.ask(f"PODLY_STATE_DIR={folder} timeout 3 /lab/podly cluster serve", user="dev")
+            code, text = elm.ask(f"PODLY_STATE_DIR={folder} timeout 3 /lab/podly cluster serve --image {IMAGE}", user="dev")
             assert code == 124 and "listening" in text, (folder, code, text)
 
 
@@ -130,7 +133,7 @@ def shared_volume(podly):
         oak.machine.do("""mkdir -p /export && chown dev /export
             echo '/export 10.7.0.0/24(rw,sync,no_subtree_check,fsid=0)' >/etc/exports && systemctl start nfs-server""")
         elm.machine.do("mkdir /mnt/jobs && mount -t nfs4 10.7.0.1:/ /mnt/jobs")
-        oak.start("podly cluster serve --shared-data /export", "server.log")
+        oak.start(f"podly cluster serve --image {IMAGE} --shared-data /export", "server.log")
         wait("server online", lambda: oak.machine.ask("podly cluster status", user="dev")[0] == 0)
         oak.do("echo data >/export/data/example")
         elm.do("podly cluster join --shared-data /mnt/jobs", text=oak.do("podly cluster invite") + "\n")
@@ -252,7 +255,31 @@ def full_disk(podly):
         wait("elm deletes its copies", lambda: elm.do("ls .local/state/podly/cluster/worker/jobs | wc -l") == "0")
 
 
-TESTS = {test.__name__: test for test in (network_file_systems, shared_volume, cables, power, full_disk)}
+def image_transfer(podly):
+    """The worker starts with no images. The only image source is the server."""
+    with Lab(podly) as lab:
+        oak, elm = [Podly(machine) for machine in lab.machines("oak", "elm")]
+        for machine in (oak,elm):
+            machine.machine.do(": >/etc/resolv.conf")
+        oak.set_up()
+        elm.set_up(load_image=False)
+        oak.serve()
+        elm.join(oak)
+        assert not elm.do("podman images -q")
+        elm.start("podly worker run --cpus 2 --ram-gb 8", "worker.log")
+        try:
+            wait("ready after image import", lambda: "ready for" in elm.do("cat worker.log"))
+        except AssertionError as error:
+            raise AssertionError(elm.do("cat worker.log")) from error
+        job = oak.submit("received", 0)
+        assert oak.results(job) == [job, job]
+        image = oak.do(f"podman image inspect -f '{{{{.Id}}}}' {IMAGE}")
+        assert elm.do("podman images --no-trunc -q").removeprefix("sha256:") == image
+        assert json.loads(oak.do(f"podly cluster status --json {job}"))["details"]["image"] == "sha256:" + image
+        assert elm.do("podman images --format '{{.Repository}}'") == "<none>"
+
+
+TESTS = {test.__name__: test for test in (network_file_systems, shared_volume, cables, power, full_disk, image_transfer)}
 
 if __name__ == "__main__":
     podly, names = sys.argv[1], sys.argv[2:]

@@ -15,6 +15,7 @@ pub mod after;
 pub mod cli;
 pub mod container;
 pub mod files;
+pub mod images;
 mod journal;
 pub mod link;
 mod names;

@@ -107,6 +107,13 @@ exec {podman} \"$@\"
         self.running.push((machine.into(), child));
     }
 
+    fn fake_default_image(&self) {
+        program::write_program(
+            &self.path("bin/podman"),
+            &format!("#!/bin/sh\n[ \"$1 $2\" = 'image inspect' ] && echo {}\n", "a".repeat(64)),
+        );
+    }
+
     fn serve(&mut self, machine: &str, crash: &str) {
         // A server that starts again must be where its workers look for it.
         let member = self.path(machine).join("cluster/client/server.json");
@@ -114,7 +121,12 @@ exec {podman} \"$@\"
             Some(serde_json::from_str::<serde_json::Value>(&text).unwrap()["addresses"].as_str()?.to_owned())
         });
         let _ = fs::remove_file(&member);
-        self.start(machine, &["cluster", "serve", "--listen", address.as_deref().unwrap_or("127.0.0.1:0")], crash);
+        let image = std::env::var("PODLY_TEST_IMAGE").unwrap_or_else(|_| "localhost/podly-base".into());
+        self.start(
+            machine,
+            &["cluster", "serve", "--image", &image, "--listen", address.as_deref().unwrap_or("127.0.0.1:0")],
+            crash,
+        );
         wait("the server starts", || member.exists().then_some(()));
         wait("the server answers", || self.ask(machine, &["cluster", "status"]).status.success().then_some(()));
     }
@@ -251,6 +263,7 @@ fn succeeded(status: &Status) -> bool {
 #[test]
 fn only_the_machine_of_the_server_can_change_anything() {
     let mut lab = Lab::new();
+    lab.fake_default_image();
     lab.serve("s1", "");
     lab.join("s1", "oak");
     lab.join("s1", "s1"); // The server's machine can run jobs too, and loses no rights.
@@ -272,6 +285,7 @@ fn only_the_machine_of_the_server_can_change_anything() {
 #[test]
 fn strangers_cannot_use_up_the_server() {
     let mut lab = Lab::new();
+    lab.fake_default_image();
     lab.serve("s1", "");
     let member = fs::read_to_string(lab.path("s1/cluster/client/server.json")).unwrap();
     let member: serde_json::Value = serde_json::from_str(&member).unwrap();

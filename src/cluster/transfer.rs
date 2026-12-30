@@ -30,6 +30,19 @@ pub fn stage(
     canceled: &AtomicBool,
 ) -> Result<Prepared> {
     let spec: Spec = serde_json::from_str(&job.spec).context("cannot understand the job")?;
+    if let Some(id) = &spec.image {
+        loop {
+            match super::images::prepare(id, server, files, canceled) {
+                Err(error) if error.is::<Away>() && !canceled.load(Ordering::Relaxed) => {
+                    thread::sleep(Duration::from_secs(1))
+                }
+                result => {
+                    result?;
+                    break;
+                }
+            }
+        }
+    }
     if spec.input.is_none() && spec.after.iter().all(|d| d.target().is_none()) {
         return containers.prepare(job, None);
     }

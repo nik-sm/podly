@@ -207,6 +207,9 @@ pub(super) fn print_lines(lines: &[Line], single: bool, json: bool) -> Result<()
     if single && let Some(ref spec) = lines.first().context("missing job")?.details {
         let r = &spec.resources;
         println!("{} CPUs, {} GB RAM, {} GPUs, {} GB scratch", r.cpus, r.ram_gb, r.gpus, r.scratch_gb);
+        if let Some(image) = &spec.image {
+            println!("Image {image}");
+        }
         if let Some(old) = &spec.replaces {
             println!("Replaces {old}");
         }

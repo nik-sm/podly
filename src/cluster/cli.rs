@@ -32,6 +32,9 @@ use crate::{
 pub enum ClusterCommand {
     /// Run the server of a cluster here, until you stop it
     Serve {
+        /// Local image to pin for jobs without --image
+        #[arg(long, default_value = "localhost/podly-base")]
+        image: String,
         /// Address and port for the other machines
         #[arg(long, value_name = "ADDRESS", default_value = "0.0.0.0:7312")]
         listen: String,
@@ -235,6 +238,9 @@ impl ResourceOptions {
 
 #[derive(Debug, clap::Args)]
 pub struct Submission {
+    /// Project image name or immutable sha256:ID (default: the cluster image)
+    #[arg(long)]
+    image: Option<String>,
     /// Name in status and the dashboard
     #[arg(long)]
     name: Option<String>,
@@ -383,8 +389,8 @@ pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
     }
     let client = folder(state, "client")?;
     match command {
-        ClusterCommand::Serve { listen, shared_data } => {
-            start_server(&folder(state, "server")?, &client, &listen, env, shared_data.as_deref())?
+        ClusterCommand::Serve { listen, shared_data, image } => {
+            start_server(&folder(state, "server")?, &client, &listen, env, shared_data.as_deref(), &image)?
         }
         ClusterCommand::Join { name, shared_data } => {
             join(&folder(state, "worker")?, &client, &name.unwrap_or_else(|| env.hostname()), shared_data.as_deref())?;
@@ -413,10 +419,18 @@ pub fn worker(command: WorkerCommand, state: &Path) -> Result<()> {
     }
 }
 
-fn start_server(folder: &Path, client: &Path, listen: &str, env: &dyn HostEnv, shared: Option<&Path>) -> Result<()> {
+fn start_server(
+    folder: &Path,
+    client: &Path,
+    listen: &str,
+    env: &dyn HostEnv,
+    shared: Option<&Path>,
+    image: &str,
+) -> Result<()> {
     let listener = TcpListener::bind(listen).with_context(|| format!("cannot listen on {listen}"))?;
     let (mut server, key) = Server::open(&folder.join("server.db"))?;
     let volume = Volume::server(folder, shared)?;
+    let pin = super::images::local(image)?;
     let here = listener.local_addr()?;
     // The user of this machine can do everything.
     let local =
@@ -432,7 +446,7 @@ fn start_server(folder: &Path, client: &Path, listen: &str, env: &dyn HostEnv, s
         here.to_string()
     };
     println!("listening on {here}");
-    serve(folder, server, key, &listener, addresses, volume)
+    serve(folder, server, key, &listener, addresses, volume, pin)
 }
 
 /// The address that other machines most likely see. This sends nothing.
@@ -685,6 +699,12 @@ impl Client {
         };
         if old.is_none() {
             spec.project = project_id(&crate::config::WorkspaceLocation::locate(&std::env::current_dir()?).ws);
+        }
+        if let Some(label) = options.image {
+            let Reply::ImageId(id) = self.ask(&Request::Resolve { project: spec.project.clone(), label })?.0 else {
+                bail!("unexpected answer")
+            };
+            spec.image = Some(id);
         }
         spec.replaces = old;
         options.resources.apply(&mut spec.resources);

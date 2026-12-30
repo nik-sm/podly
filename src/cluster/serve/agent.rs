@@ -27,7 +27,14 @@ impl Service {
             Ok(())
         };
         match request {
-            Request::Overview | Request::Workers | Request::List { .. } | Request::Have(_) | Request::Put(_) => {}
+            Request::DefaultImage
+            | Request::Resolve { .. }
+            | Request::Publish { .. }
+            | Request::Overview
+            | Request::Workers
+            | Request::List { .. }
+            | Request::Have(_)
+            | Request::Put(_) => {}
             Request::Get(parts) => {
                 let files: Vec<_> = parts.iter().map(|p| p.content.clone()).collect();
                 ensure!(

@@ -8,7 +8,7 @@ use super::placement::{Capacity, Gpu};
 #[derive(Debug, Default, clap::Args, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Offer {
-    /// Default image for jobs (localhost/podly-base unless saved)
+    /// Local image for the worker startup check. The server pins each job image.
     #[arg(long)]
     image: Option<String>,
     /// CPUs available to jobs (default all but one)

@@ -40,6 +40,8 @@ pub struct Spec {
     #[serde(default)]
     pub project: String,
     #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
     pub runtime: super::runtime::Runtime,
     #[serde(default)]
     pub replaces: Option<String>,
@@ -168,7 +170,8 @@ impl Containers {
             options.push(format!("--device=nvidia.com/gpu={id}"));
         }
         options.extend(spec.runtime.options(&folder, self.volume.as_ref(), &job.id)?);
-        let mut args = run_args(&job.id, &folder, &self.image, self.volume.as_ref(), spec.runtime.direct.as_ref())?;
+        let image = spec.image.as_deref().map(super::images::hash).transpose()?.unwrap_or(&self.image);
+        let mut args = run_args(&job.id, &folder, image, self.volume.as_ref(), spec.runtime.direct.as_ref())?;
         if spec.runtime.direct.is_some() {
             for (key, value) in &spec.env {
                 options.push(format!("--env={key}={value}"));
