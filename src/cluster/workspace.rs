@@ -122,6 +122,66 @@ fn cache(folder: &Path, key: &str) -> Result<PathBuf> {
     Ok(worker.join("workspaces").join(key))
 }
 
+// The disk check and an incoming job may both want the same directory.
+// Only the winner of the rename may enter it.
+fn take(from: &Path, to: &Path) -> Result<bool> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(super) fn make_room(worker: &Path, full: impl Fn() -> Result<bool>) -> Result<()> {
+    let root = worker.join("workspaces");
+    if !root.try_exists()? {
+        return Ok(());
+    }
+    let trash = worker.join("discarded-workspace");
+    remove_all(&trash)?;
+    let mut idle = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let path = entry?.path();
+        match path.symlink_metadata() {
+            Ok(meta) => idle.push((meta.modified()?, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    idle.sort_unstable();
+    for (_, path) in idle {
+        if !full()? {
+            break;
+        }
+        if take(&path, &trash)? {
+            remove_all(&trash)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn disk_pressure_reclaims_the_oldest_idle_build_first() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    make_room(dir, || Ok(true))?;
+    let root = dir.join("workspaces");
+    let old = root.join("z");
+    let new = root.join("a");
+    fs::create_dir_all(&old)?;
+    fs::create_dir_all(&new)?;
+    fs::File::open(&old)?.set_modified(std::time::UNIX_EPOCH)?;
+    make_room(dir, || Ok(old.exists()))?;
+    assert!(new.exists());
+    assert!(!old.exists());
+    assert!(!take(&old, &dir.join("jobs"))?);
+    assert!(take(&new, &dir.join("jobs"))?);
+    make_room(dir, || Ok(true))?;
+    assert!(dir.join("jobs").exists());
+    assert!(!dir.join("discarded-workspace").exists());
+    Ok(())
+}
+
 /// Start from a freshly unpacked source tree. Keep generated paths only
 /// from a confirmed previous job. Never follow a link in the old tree.
 pub fn restore(folder: &Path, job: &Job, spec: &Spec, tree: &Tree, files: &Files, prior: Option<&str>) -> Result<bool> {
@@ -136,11 +196,10 @@ pub fn restore(folder: &Path, job: &Job, spec: &Spec, tree: &Tree, files: &Files
     };
     let root = folder.join("files");
     let mut reused = false;
+    let previous = folder.join("previous");
     if let Some(expected) = prior
-        && saved.exists()
+        && take(&saved, &previous)?
     {
-        let previous = folder.join("previous");
-        fs::rename(&saved, &previous)?;
         let merge = || -> Result<()> {
             let old: Snapshot = serde_json::from_slice(&fs::read(previous.join("snapshot"))?)?;
             ensure!(

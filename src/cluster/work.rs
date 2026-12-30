@@ -447,6 +447,11 @@ impl Worker {
         let folder = self.containers.folder.clone();
         if almost_full(&folder)? {
             self.files.make_room(|| almost_full(&folder))?;
+            if almost_full(&folder)? {
+                super::workspace::make_room(folder.parent().context("missing worker directory")?, || {
+                    almost_full(&folder)
+                })?;
+            }
         }
         let full = almost_full(&folder)?;
         self.full = Some((Instant::now(), full));
