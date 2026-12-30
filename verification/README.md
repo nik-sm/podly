@@ -1,24 +1,23 @@
 # Models and tests
 
-The models and tests check one property above all: a job starts at most once, and Podly never reports something false about it.
-They cover small clusters exhaustively. **They do not prove the property for every size.**
+The cluster models check that a job starts at most once and that the reported outcome agrees with the worker’s evidence. TLC explores small clusters exhaustively. **The results do not prove the properties for every cluster size.**
 
 | Check | Coverage |
 |---|---|
 | [Model of the cluster](cluster/README.md) in TLA+, checked with TLC | Every order of crashes, delays and lost replies, for two workers and two servers |
-| [Rust test](../src/cluster/tests.rs) of every state | The real rules and the real database reach exactly the states of the model |
+| [Rust test](../src/cluster/tests.rs) of every state | The real rules and SQLite must reach the same number of states as the main model. Equal counts cannot establish that every transition agrees |
 | [Crash tests](../tests/cluster.rs) | Real processes and containers, killed at each step and at random moments |
-| `cargo mutants` | A test fails for each small mistake that is put into the rules |
+| `cargo mutants` | The tool changes one expression at a time and reports changes that the tests miss |
 | [Virtual machines](machines/test.py) | Three complete Linux systems. Real network file systems, cut cables and power failures at random moments |
 | [Self-test](../selftest.sh) | Isolation and network rules of a real sandbox |
 
 Run the model from the repository root on Linux x86-64. The script downloads its tools to a temporary directory and verifies their checksums.
 
 ```sh
-./verification/check.sh                       # under a minute
+./verification/check.sh
 ```
 
-`cluster/cluster.sh` lists all cases. Some cases are expected to fail: they remove one rule, and TLC must find a counterexample.
+`cluster/cluster.sh` lists all cases. Some cases disable one rule. TLC must find the expected counterexample for each disabled rule.
 
 The virtual machines need x86-64 Linux with rootless Podman. They are slow without `/dev/kvm`. If QEMU is missing, the script downloads Debian's into `target/machines`.
 

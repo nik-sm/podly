@@ -8,11 +8,11 @@ The rules of the [cluster](../../docs/cluster-design.md) for starting a job at m
 - `cargo mutants` changes one expression at a time in the [configured modules](../../.cargo/mutants.toml). The default selection covers storage, scheduling, transfer helpers and the core protocol. The process tests cover worker supervision and request handling.
 
 ```sh
-./verification/check.sh cluster        # the model, under a minute
+./verification/check.sh                # all cluster models
 cargo test --locked --lib cluster::    # the rules in Rust
 cargo test --locked --test cluster -- --ignored --test-threads=2    # the crash tests. They need rootless Podman and `podly build`,
                                                     # or another image in PODLY_TEST_IMAGE
-cargo mutants -j 4                     # do the tests notice mistakes? A few minutes. Install it with `cargo install --locked cargo-mutants`
+cargo mutants -j 4                     # do the tests notice mistakes? Install with `cargo install --locked cargo-mutants`
 ```
 
 If you change a rule, change the model first. TLC then reports the new number of states.

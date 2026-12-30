@@ -54,6 +54,8 @@ podly attach NAME
 ssh -t MACHINE podly attach NAME -- tmux attach
 ```
 
+For a sandbox started with `podly run --cluster`, run `podly attach NAME -- podly cluster status` from any directory on the server. Podly uses the sandbox’s project. The agent can keep working in the existing tmux session.
+
 On Linux, run `loginctl enable-linger` once. Without it, sandboxes can stop when you log out.
 
 ## 3. Stop
