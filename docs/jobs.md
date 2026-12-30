@@ -132,7 +132,7 @@ After the server accepts a job, the client uses the following output streams.
 
 `wait --any` selects the earliest recorded finish time in Unix seconds. The lowest job ID breaks ties. `wait --any --json` always prints an array, even with one job. The selected job has `selected: true`. Ordinary `wait --json` prints one object for one ID and an array for several IDs. The worker can still be uploading results when `wait` returns. Use `collect` to wait for the files. A batch lookup error returns exit code 3 and preserves the other job statuses. When no other job can progress, a blocked dependency returns exit code 5. If a queued job or a required producer has no matching worker for 60 seconds, `wait` returns exit code 4 once no other job can progress. The server keeps the jobs in the queue.
 
-Give each ID only once to `wait`, `cancel` and `cleanup`. Podly rejects a duplicate before acting on any job in the batch. When a dependency blocks a job, `logs --follow` exits 5 and names the producer on stderr. Standard output contains only log bytes.
+Give each ID only once to `wait`, `cancel` and `cleanup`. Podly rejects a duplicate before acting on any job in the batch. With `--json`, the client reports the error for each ID in argument order. When a dependency blocks a job, `logs --follow` exits 5 and names the producer on stderr. Standard output contains only log bytes.
 
 ### Replace a job
 

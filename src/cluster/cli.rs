@@ -295,7 +295,7 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         /// Also delete /shared/output/ID. Other jobs may still read these files.
         #[arg(long)]
         clean_shared_output: bool,
-        /// IDs of the jobs
+        /// One or more job IDs. Omit IDs with --older-than.
         #[arg(value_name = "ID")]
         jobs: Vec<String>,
     },
@@ -534,7 +534,25 @@ fn run_cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
     | ClusterCommand::Cleanup { jobs, .. } = &command
     {
         let mut unique = std::collections::HashSet::new();
-        ensure!(jobs.iter().all(|job| unique.insert(job)), "specify each job only once");
+        if jobs.iter().any(|job| !unique.insert(job)) {
+            let message = "specify each job only once";
+            match &command {
+                ClusterCommand::Cancel { json: true, .. } => {
+                    let rows: Vec<_> =
+                        jobs.iter().map(|id| Response { id: Some(id.clone()), error: Some(message.into()) }).collect();
+                    println!("{}", serde_json::to_string(&rows)?);
+                }
+                ClusterCommand::Cleanup { json: true, dry_run, .. } => {
+                    let rows: Vec<_> = jobs
+                        .iter()
+                        .map(|id| CleanupReport::skipped(id.clone(), *dry_run, Some(message.into())))
+                        .collect();
+                    println!("{}", serde_json::to_string(&rows)?);
+                }
+                _ => {}
+            }
+            bail!("{message}");
+        }
     }
     if let Some(directory) = std::env::var_os("PODLY_CLUSTER_DIR") {
         let dir = PathBuf::from(directory);
@@ -816,6 +834,14 @@ struct CleanupReport {
 }
 
 impl CleanupReport {
+    fn skipped(id: String, dry_run: bool, error: Option<String>) -> Self {
+        Self { id, server: Some(false), shared: Some(false), logs: Some(false), dry_run, error }
+    }
+
+    fn unchanged(&self) -> bool {
+        self.error.is_none() && ![self.server, self.shared, self.logs].contains(&Some(true))
+    }
+
     fn print(&self, out: &mut impl Write, explicit: bool) -> Result<()> {
         let job = &self.id;
         if let Some(error) = &self.error {
@@ -832,7 +858,7 @@ impl CleanupReport {
         if self.logs == Some(true) {
             writeln!(out, "{job}: {action} logs")?;
         }
-        if explicit && ![self.server, self.shared, self.logs].contains(&Some(true)) {
+        if explicit && self.unchanged() {
             writeln!(out, "{job}: nothing to remove")?;
         }
         Ok(())
@@ -941,14 +967,7 @@ impl Client {
                     .into_iter()
                     .map(|(id, already_clean)| {
                         if already_clean && !clean_shared_output {
-                            return Ok(CleanupReport {
-                                id,
-                                server: Some(false),
-                                shared: Some(false),
-                                logs: Some(false),
-                                dry_run,
-                                error: None,
-                            });
+                            return Ok(CleanupReport::skipped(id, dry_run, None));
                         }
                         let request = Request::Clean { job: id.clone(), dry_run, shared: clean_shared_output, logs };
                         let (server, shared, logs, error) = match self.ask(&request) {
@@ -969,6 +988,8 @@ impl Client {
                 let mut out = stdout().lock();
                 if json {
                     writeln!(out, "{}", serde_json::to_string(&reports)?)?;
+                } else if older_than.is_some() && reports.iter().all(CleanupReport::unchanged) {
+                    writeln!(out, "No files qualify for cleanup.")?;
                 } else {
                     for report in &reports {
                         report.print(&mut out, older_than.is_none())?;

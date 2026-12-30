@@ -2389,7 +2389,10 @@ fn cleanup_requires_confirmation_and_preserves_logs_by_default() {
     assert_eq!(report[0]["logs"], true);
     lab.run("s1", &["cluster", "collect", &id, lab.path("result").to_str().unwrap()]);
     assert_eq!(lab.run("s1", &["cluster", "cleanup", "--older-than", "1d", "--dry-run", "--json"]), "[]");
+    let empty = "No files qualify for cleanup.";
+    assert_eq!(lab.run("s1", &["cluster", "cleanup", "--older-than", "1d", "--dry-run"]), empty);
     assert!(bulk(&["--yes"]).status.success());
+    assert_eq!(lab.run("s1", &["cluster", "cleanup", "--older-than", "0s", "--dry-run"]), empty);
     let again = bulk(&["--dry-run", "--json"]);
     let report: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
     assert_eq!(report[0]["id"], id);
@@ -3524,9 +3527,23 @@ fn repeated_job_ids_reject_the_whole_batch_and_blocked_follow_reports_the_produc
             assert_eq!(lab.ask("s1", &["cluster", "wait", &a, "--timeout", "0s"]).status.code(), Some(124));
             lab.run("s1", &["cluster", "cancel", &a, &b]);
         }
-        let out = lab.ask("s1", &["cluster", action, &a, &b, &b]);
+        let plain = lab.ask("s1", &["cluster", action, &a, &b, &b]);
+        assert!(!plain.status.success() && plain.stdout.is_empty(), "{plain:?}");
+        assert!(String::from_utf8_lossy(&plain.stderr).contains("only once"), "{plain:?}");
+        let out = lab.ask("s1", &["cluster", action, &a, &b, &b, "--json"]);
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("only once"), "{out:?}");
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(rows.len(), 3);
+        for (row, id) in rows.iter().zip([&a, &b, &b]) {
+            assert_eq!(row["id"], *id);
+            assert!(row["error"].as_str().unwrap().contains("only once"));
+            if action == "cleanup" {
+                for key in ["server", "shared", "logs", "dry_run"] {
+                    assert_eq!(row[key], false);
+                }
+            }
+        }
     }
     let report = lab.run("s1", &["cluster", "cleanup", &a, &b, "--json", "--dry-run"]);
     let rows: Vec<serde_json::Value> = serde_json::from_str(&report).unwrap();
