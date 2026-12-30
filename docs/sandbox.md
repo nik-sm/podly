@@ -56,7 +56,7 @@ ssh -t MACHINE podly attach NAME -- tmux attach
 
 For a sandbox started with `podly run --cluster`, run `podly attach NAME -- podly cluster status` from any directory on the server. Podly uses the sandbox’s project. The agent can keep working in the existing tmux session.
 
-On Linux, run `loginctl enable-linger` once. Without it, sandboxes can stop when you log out.
+On Linux, run `loginctl enable-linger` once. If Linux denies permission, ask your administrator to enable linger for your account. Without linger, sandboxes can stop when you log out.
 
 ## 3. Stop
 
@@ -104,8 +104,8 @@ The folder must exist. Every sandbox can then change its contents. Append `:ro` 
 `podly tmp` runs one command in a new sandbox, then deletes the sandbox. It uses the same project folder, settings and volumes as `podly run`. Both can run at the same time.
 
 ```sh
-podly tmp -- cargo test
-podly tmp --offline -- ./untrusted-script.sh
+podly tmp -- python3 --version
+podly tmp --offline -- git status --short    # in a Git repository
 ```
 
 ## 5. Network
