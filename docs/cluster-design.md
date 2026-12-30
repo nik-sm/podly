@@ -67,7 +67,7 @@ Loss of the server disk can destroy inputs and finished results. A worker that a
 
 ### Explicit replacement
 
-`resubmit ID` creates a new job with a complete new specification. A queued replacement takes the original job’s queue position. A waiting consumer that named the original job now waits for the replacement. A running consumer keeps the original inputs.
+`resubmit ID` creates a new job with a complete new specification. A queued replacement takes the original job’s queue position. A waiting consumer that named the original job now waits for the replacement. An assigned consumer keeps the producers recorded at the grant. The server checks for dependency loops through unassigned jobs, including canceled queue entries. The check stops at a grant even if a successor lacks the replacement history.
 
 For a lost assignment, the server records cancellation of the original job in the transaction that creates the replacement. A replacement server records cancellation even when the only surviving copy shows a queued job with no worker. The worker refuses an unstarted job and stops a running job when the worker receives the cancellation. A completed job keeps the recorded outcome. The server handles results and cleanup as for any other cancellation.
 

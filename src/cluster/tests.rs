@@ -887,6 +887,9 @@ fn recovery_keeps_the_project_and_the_producers_used_at_assignment() -> Result<(
     assert_eq!(next.pending(&deps, None)?, Some(after::Pending::Blocked("b".into())));
     next.add("oak", "oak", Role::Machine)?;
     assert_eq!(next.pending(&deps, None)?, Some(after::Pending::Waiting("b".into())));
+    let replacement = container::Spec { after: deps.into(), ..project.clone() };
+    next.replace(SERVERS[1], "new", "a", &replacement)?;
+    assert_eq!(next.producer(&next.latest("b")?, 0, "a")?, "x");
     let mut copy = memory();
     copy.copy(&[Job { end: Some(End::failed("build")), ..assigned.clone() }])?;
     let reduced = copy.get("b")?.unwrap();

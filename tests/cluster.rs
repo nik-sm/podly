@@ -3173,11 +3173,23 @@ fn a_successor_uses_the_recorded_producer_and_waits_for_the_surviving_job() {
     wait("the successor sees b", || lab.status("s2", "b").filter(|s| s.state == "running"));
     let info: serde_json::Value = serde_json::from_str(&lab.run("s2", &["cluster", "status", &b, "--json"])).unwrap();
     assert_eq!(info["resolved_after"][0], x);
+    // B has fixed inputs. D was canceled in the queue and still follows A.
+    let d = lab.run("s2", &["cluster", "submit", "--force", "--after", &a, "--cmd", "true"]);
+    lab.run("s2", &["cluster", "cancel", &d]);
+    let replace = ["cluster", "resubmit", &a, "--force", "--cmd", "true", "--after"];
+    for flags in [&["--dry-run"][..], &[]] {
+        let out = lab.ask("s2", &[&replace[..], &[&d], flags].concat());
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("dependency loop"), "{out:?}");
+    }
+    lab.run("s2", &[&replace[..], &[&b, "--dry-run"]].concat());
+    let replacement = lab.run("s2", &[&replace[..], &[&b]].concat());
+    let info: serde_json::Value = serde_json::from_str(&lab.run("s2", &["cluster", "status", &b, "--json"])).unwrap();
+    assert_eq!(info["resolved_after"][0], x);
     let c = lab.run("s2", &["cluster", "submit", "--force", "--after", &b, "--cmd", "echo passed"]);
     let result = lab.ask("s2", &["cluster", "wait", &c, "--timeout", "1s"]);
     fs::write(lab.path("witness/release"), "").unwrap();
     assert_eq!(result.status.code(), Some(124), "{result:?}");
-    lab.run("s2", &["cluster", "wait", &c, "--timeout", "10s"]);
+    lab.run("s2", &["cluster", "wait", &c, &replacement, "--timeout", "10s"]);
 }
 
 #[test]

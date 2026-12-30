@@ -111,7 +111,7 @@ The server can assign replacement B while worker Oak is offline. Original job A 
 | An incomplete journal changes registration before sending details | Workspace `membership` | [The partial recovery test](../../src/cluster/serve/tests.rs) |
 | The server removes a worker with a recent report | Rejoin `online` | `a_job_is_lost_if_its_worker_is_gone_for_good` |
 | An earlier grant starts a canceled job | Batch `early` | `a_mixed_reply_cancels_preparation_before_launch_in_either_order` |
-| A successor reports a false dependency failure | Producers `traverse` | `a_successor_uses_the_recorded_producer_and_waits_for_the_surviving_job` |
+| A successor reports a false dependency failure or follows the wrong edges during replacement | Producers `traverse`, `cycle`, `canceled` | `a_successor_uses_the_recorded_producer_and_waits_for_the_surviving_job` |
 | A copied job loses the project identity | Producers `project` | `an_indirect_copy_allows_replacement_only_in_the_original_project` |
 | A worker silently drops unreadable results | Delivery `empty` | `files_travel_with_a_job_and_back` |
 | Cleanup races the last upload | Delivery `early`, `redeliver` | `cleanup_skips_unfinished_delivery_and_a_lost_ack_never_recreates_cleaned_results` |

@@ -154,10 +154,11 @@ impl Server {
         let mut blocked = None;
         while let Some(need) = stack.pop() {
             let job = self.latest(&need.job)?;
-            // Replacement must not create a cycle even through a canceled producer.
+            // A grant fixes the producers. A canceled queue entry still
+            // follows replacements, so a cycle can pass through it.
             if let Some(old) = replacing {
                 ensure!(job.id != old, "replacement would create a dependency loop");
-                if seen.insert(job.id) && !job.spec.is_empty() {
+                if job.worker.is_none() && seen.insert(job.id) && !job.spec.is_empty() {
                     stack.extend(serde_json::from_str::<Spec>(&job.spec)?.after);
                 }
                 continue;
