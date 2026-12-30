@@ -22,20 +22,27 @@ Receive(j) ==
     /\ state' = [state EXCEPT ![j] = "granted"]
     /\ UNCHANGED <<mode,late,canceled,pending,supervisor>>
 Start(j) ==
-    /\ state[j] = "granted" /\ (mode # "cancel" \/ Fault = "cancel")
+    /\ supervisor /\ state[j] = "granted" /\ (mode # "cancel" \/ Fault = "cancel")
     /\ state' = [state EXCEPT ![j] = "running"]
     /\ canceled' = (mode = "cancel") /\ UNCHANGED <<mode,late,pending,supervisor>>
 End(j) ==
-    /\ state[j] = "running" \/ (mode = "cancel" /\ state[j] = "granted")
+    /\ state[j] = "running" \/ (supervisor /\ mode = "cancel" /\ state[j] = "granted")
     /\ state' = [state EXCEPT ![j] = "finished"]
     /\ UNCHANGED <<mode,late,canceled,pending,supervisor>>
 Done == \A j \in Jobs : state[j] \in {"queued","finished"}
 LocalEmpty == \A j \in Jobs : state[j] \in {"queued","finished","inTransit"}
-\* Only the supervisor can certify a complete final exchange. Stop can
-\* observe that certificate after the supervisor has released the lock.
+\* A stopped worker can exchange records without a launcher. Under the
+\* worker lock, cancel grants that the worker never accepted. Drain may
+\* observe existing jobs but must never start one without a supervisor.
+Refuse(j) ==
+    /\ ~supervisor /\ mode = "cancel"
+    /\ state[j] \in {"inTransit","granted"}
+    /\ state' = [state EXCEPT ![j] = "finished"]
+    /\ UNCHANGED <<mode,late,canceled,pending,supervisor>>
+\* Done includes confirmation from the server, even after a supervisor crash.
 Quit ==
     /\ mode \in {"cancel","drain"}
-    /\ (supervisor /\ Done) \/ Fault = "early" \/ (~supervisor /\ Fault = "unlocked")
+    /\ Done \/ Fault = "early" \/ (~supervisor /\ Fault = "unlocked")
        \/ (~supervisor /\ LocalEmpty /\ Fault = "localOnly")
     /\ mode' = "stopped" /\ UNCHANGED <<state,late,canceled,pending,supervisor>>
 \* Automatic starts after a crash or reboot retain an operator stop. Only
@@ -58,7 +65,7 @@ Delayed ==
     /\ pending /\ pending' = FALSE
     /\ late' = (late \/ (mode # "run" /\ Fault = "stale"))
     /\ UNCHANGED <<state,mode,canceled,supervisor>>
-Next == Crash \/ Offer \/ Delayed \/ Boot \/ Resume \/ Stop \/ Quit \/ \E j \in Jobs : Grant(j) \/ Receive(j) \/ Start(j) \/ End(j)
+Next == Crash \/ Offer \/ Delayed \/ Boot \/ Resume \/ Stop \/ Quit \/ \E j \in Jobs : Grant(j) \/ Receive(j) \/ Refuse(j) \/ Start(j) \/ End(j)
 Spec == Init /\ [][Next]_vars
 Safe == ~late /\ ~canceled /\ (mode = "stopped" => Done)
 =============================================================================
