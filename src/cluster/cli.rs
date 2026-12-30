@@ -782,6 +782,40 @@ struct Response {
     error: Option<String>,
 }
 
+#[derive(Serialize)]
+struct CleanupReport {
+    id: String,
+    server: bool,
+    shared: bool,
+    logs: bool,
+    dry_run: bool,
+    error: Option<String>,
+}
+
+impl CleanupReport {
+    fn print(&self, out: &mut impl Write, explicit: bool) -> Result<()> {
+        let job = &self.id;
+        if let Some(error) = &self.error {
+            eprintln!("{job}: {error}");
+            return Ok(());
+        }
+        let action = if self.dry_run { "would remove" } else { "removed" };
+        if self.server {
+            writeln!(out, "{job}: {action} server inputs and results")?;
+        }
+        if self.shared {
+            writeln!(out, "{job}: {action} /shared/output/{job}")?;
+        }
+        if self.logs {
+            writeln!(out, "{job}: {action} logs")?;
+        }
+        if explicit && !self.server && !self.shared && !self.logs {
+            writeln!(out, "{job}: nothing to remove")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default, Serialize)]
 struct Line {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -874,51 +908,28 @@ impl Client {
                         jobs.extend(page);
                     }
                 }
-                let mut reports = Vec::new();
-                let mut failed = false;
-                for job in jobs {
-                    let request = Request::Clean { job: job.clone(), dry_run, shared: clean_shared_output, logs };
-                    let (server, shared, logs, error) = match self.ask(&request) {
-                        Ok((Reply::Cleaned { server, shared, logs }, _)) => (server, shared, logs, None),
-                        Err(e) => {
-                            failed = true;
-                            (false, false, false, Some(e.to_string()))
-                        }
-                        _ => bail!("unexpected answer"),
-                    };
-                    if json {
-                        #[derive(Serialize)]
-                        struct CleanupReport {
-                            id: String,
-                            server: bool,
-                            shared: bool,
-                            logs: bool,
-                            dry_run: bool,
-                            error: Option<String>,
-                        }
-                        reports.push(CleanupReport { id: job, server, shared, logs, dry_run, error });
-                    } else if let Some(e) = error {
-                        eprintln!("{job}: {e}");
-                    } else {
-                        let action = if dry_run { "would remove" } else { "removed" };
-                        if server {
-                            println!("{job}: {action} server inputs and results");
-                        }
-                        if shared {
-                            println!("{job}: {action} /shared/output/{job}");
-                        }
-                        if logs {
-                            println!("{job}: {action} logs");
-                        }
-                        if !server && !shared && !logs && older_than.is_none() {
-                            println!("{job}: nothing to remove");
-                        }
+                // Complete all requested operations before writing to a pipe that may close early.
+                let reports = jobs
+                    .into_iter()
+                    .map(|id| {
+                        let request = Request::Clean { job: id.clone(), dry_run, shared: clean_shared_output, logs };
+                        let (server, shared, logs, error) = match self.ask(&request) {
+                            Ok((Reply::Cleaned { server, shared, logs }, _)) => (server, shared, logs, None),
+                            Err(e) => (false, false, false, Some(e.to_string())),
+                            _ => bail!("unexpected answer"),
+                        };
+                        Ok(CleanupReport { id, server, shared, logs, dry_run, error })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut out = stdout().lock();
+                if json {
+                    writeln!(out, "{}", serde_json::to_string(&reports)?)?;
+                } else {
+                    for report in &reports {
+                        report.print(&mut out, older_than.is_none())?;
                     }
                 }
-                if json {
-                    println!("{}", serde_json::to_string(&reports)?);
-                }
-                return Ok(i32::from(failed));
+                return Ok(i32::from(reports.iter().any(|r| r.error.is_some())));
             }
             ClusterCommand::Cancel { jobs, json } => {
                 let mut results = Vec::new();

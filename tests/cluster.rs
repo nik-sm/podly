@@ -2411,3 +2411,31 @@ fn a_surviving_job_uses_its_original_shared_volume_for_the_final_check() {
     });
     assert_eq!(lab.status("s2", "old").unwrap().reason, "shared output exceeded its limit");
 }
+
+#[test]
+fn closing_the_cleanup_pipe_cannot_interrupt_the_batch() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "");
+    let ids: Vec<_> = (0..8).map(|_| lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true"])).collect();
+    let mut cancel = lab.command("s1", &["cluster", "cancel"]);
+    assert!(cancel.args(&ids).output().unwrap().status.success());
+    for extra in [&["--dry-run"][..], &[]] {
+        let mut child = lab
+            .command("s1", &["cluster", "cleanup", "--logs"])
+            .args(extra)
+            .args(&ids)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        assert_ne!(out.status.code(), Some(101), "{out:?}");
+        let preview =
+            lab.command("s1", &["cluster", "cleanup", "--dry-run", "--logs", "--json"]).args(&ids).output().unwrap();
+        let records: Vec<serde_json::Value> = serde_json::from_slice(&preview.stdout).unwrap();
+        assert_eq!(records.len(), ids.len());
+        assert!(records.iter().all(|r| r["logs"] == !extra.is_empty() && r["error"].is_null()));
+    }
+}
