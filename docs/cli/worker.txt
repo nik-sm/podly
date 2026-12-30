@@ -9,6 +9,9 @@ server. The worker starts in the foreground unless you use --no-start or
   podly worker stop --drain --wait     Finish assigned jobs and stop
   podly worker stop                    Cancel assigned jobs and stop
 
+Add --wait to wait for delivery and server confirmation. A server outage
+can delay confirmation. Stop never starts a worker.
+
 A terminal interrupt leaves running jobs alone. The next start resumes
 supervision. Use --no-enforce-resource-limits when the host cannot enforce
 CPU and memory limits. Jobs can then exceed their reservations. Use

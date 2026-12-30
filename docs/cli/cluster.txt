@@ -13,6 +13,7 @@ Run jobs
   podly cluster workers                     Show capacity and enforcement
   podly cluster submit --cmd 'echo hi'      Queue a job and print the job ID
   podly cluster wait ID --timeout 30s       Wait without canceling the job
+  podly cluster resubmit ID --cmd true      Replace a job with a complete new job
   podly cluster status                      Show active and recent jobs
   podly cluster logs ID                     Print stdout
   podly cluster collect ID                  Copy results to a new directory

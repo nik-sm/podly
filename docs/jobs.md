@@ -15,7 +15,7 @@ podly cluster collect "$job_id" first-result
 cat first-result/message
 ```
 
-The client prints a job ID on standard output. The job starts in `/job`. The worker streams stdout and stderr and returns `output/` after the job ends, including after failure. The client waits and creates a new directory. The client refuses to overwrite a directory and exits 1 for an unsuccessful job.
+The client prints a job ID on standard output. The job starts in `/job`. The worker streams stdout and stderr and returns `output/` after the job ends, including after failure. The `collect` command waits for the files and creates a new directory on the client machine. To submit and download in one command, use `submit --collect DIR`. Use `collect ID DIR --only bin/app` to copy `output/bin/app` to `DIR/bin/app`. Both download forms accept `--timeout` and `--json`. The client refuses to overwrite a directory and exits 1 for an unsuccessful job.
 
 **The default request is 1 CPU, 4 GB RAM, 1 GB scratch space and no GPU.** A job has no default time limit. CPU limits can slow a parallel build. The kernel can terminate a job that exceeds the memory limit. Workers marked **accounting only** reserve capacity without enforcing CPU and RAM limits.
 
@@ -27,7 +27,7 @@ podly cluster submit --cpus 2 --ram-gb 6 --time-limit 30m --wait \
 
 Use `--gpus` for whole GPUs, `--gpu-model` for a model such as L4 and `--gpu-memory-gb` for minimum memory per GPU. Use `--worker` or repeated `--tag` options to select workers. Use `--exclusive` to run alone on a worker. Use `--scratch-gb` to reserve local space on workers with a scratch budget. A scratch reservation affects scheduling. A job can exceed the reservation.
 
-A busy worker counts as a match. When no online worker can run the job, submission and resubmission fail. Use `--dry-run` to check permissions, dependencies, local inputs and worker offers without uploading files. A preview reserves no capacity. Use `--force` to queue despite the warning. Forced jobs can wait indefinitely.
+A busy worker counts as a match. When no online worker can run the job, submission and resubmission fail. Use `--dry-run` to check permissions, dependencies, local inputs and worker offers without uploading files. The preview lists matching workers and names any known failed dependency. A preview reserves no capacity. Use `--force` to queue despite the warning. Forced jobs can wait indefinitely.
 
 ## Scripts and files
 

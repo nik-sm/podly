@@ -41,12 +41,28 @@ The low-space threshold on each machine is the smaller of 5% of disk capacity an
 
 **A job can start at most once.** The server commits one assignment before sending permission to the worker. The worker commits a journal entry before launching the container. Only the original worker process receives permission to launch. A restarted worker can supervise a surviving job. A restart cannot recreate launch permission.
 
-The worker records a new generation on disk at startup and numbers reports within each generation. The server ignores reports older than the latest accepted report. A late report cannot undo a drain. The worker records a stop request on disk before acknowledging the request.
+The worker records a new generation on disk at startup and numbers reports within each generation. The server ignores reports older than the latest accepted report. A late report cannot undo a drain. The stop command saves the stop request on the worker’s disk. The server confirms that the worker has no outstanding assignments. The worker records a completed stop only after the server confirms the last delivery. Automatic service starts respect a completed stop.
+
+If the supervisor has exited, the stop command obtains the worker lock and checks the journal. An empty journal can miss an assignment that the server saved before a crash. The stop command can ask the server about outstanding assignments without offering capacity. A cancellation records a refusal for each unaccepted assignment. A drain leaves the assignments for the supervisor. An explicit start reconciles any pending stop before offering new capacity.
 
 The worker can resume shared folder preparation after a crash before journal acceptance. The worker requires an empty folder with a matching owner. Podman requires a marker specific to the volume and job when creating the mounts. The operator keeps the mount stable during container creation.
 
-The job helper enforces explicit time limits locally while the worker waits for server replies. A disconnected worker can finish accepted work and deliver results later. A cancellation can take time to reach the worker. The worker waits for the launcher and container to disappear before reporting an end. A crash can leave the outcome uncertain. A failure report can mean that the worker lost proof of success.
+The job helper enforces explicit time limits locally while the worker waits for server replies. A disconnected worker can finish accepted work and deliver results later. A cancellation can take time to reach the worker. The worker waits for the launcher and container to disappear before reporting an end. An unreadable launcher lock delays that report. A crash can leave the outcome uncertain. A failure report can mean that the worker lost proof of success.
 
-A retry after an unanswered submission includes the original server identity. A replacement server rejects the retry. A replacement server learns job records from workers. A copied assignment alone reserves no capacity. An open journal entry reserves resources until the worker reports an outcome. The server waits for the full job description before offering the remaining capacity. A worker that already delivered and discarded a result reports the loss. A consumer that requires the missing files cannot start. A success-only dependency remains valid. The replacement server cannot assign jobs accepted by the old server. A lost job might still run on a missing worker. Only an explicit resubmission creates a replacement with a new ID. A replacement can redirect waiting dependencies. Losing the server disk can destroy inputs and finished results.
+### Lost submission reply
+
+The client includes the original server identity in the retry option. The original server recognizes a repeated submission. A replacement server rejects the retry. The client never resubmits a job automatically.
+
+### Lost server disk
+
+A replacement server learns job records from workers. A copied assignment alone reserves no capacity. An open journal entry reserves resources and the named incremental workspace until the worker reports an outcome. The worker proves ownership with a credential. A different machine that reuses the worker name cannot claim the original job.
+
+The replacement server waits for the full job description before offering the worker’s remaining capacity. The replacement server cannot assign jobs accepted by the old server. A lost job might still run on a missing worker.
+
+Loss of the server disk can destroy inputs and finished results. A worker that already delivered and deleted a result reports the loss. A consumer that needs the missing files cannot start. A consumer that only requires a successful exit can still run.
+
+### Explicit replacement
+
+`resubmit ID` creates a new job with a complete new specification. A queued replacement takes the original job’s queue position. A waiting consumer that named the original job now waits for the replacement. A running consumer keeps the original inputs.
 
 The [protocol models and tests](../verification/cluster/README.md) describe the failure assumptions. Restoring old state or running two copies of a state directory breaks the guarantee.

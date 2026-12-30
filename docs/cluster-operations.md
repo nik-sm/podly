@@ -63,7 +63,9 @@ By default a worker leaves one CPU for the host and offers at least one CPU. The
 podly worker start --cpus 2 --ram-gb 8 --scratch-gb 10 --tag build --save
 ```
 
-The worker and the job both use `--scratch-gb`. The worker offers a total budget. Each job reserves part of the budget. Without a budget, the scheduler ignores scratch requests. The worker checks free disk space independently. The worker never enforces a disk quota.
+The worker and the job both use `--scratch-gb`. The worker offers a total budget. Each job reserves part of the budget. Without a budget, the scheduler ignores scratch requests. The worker checks free disk space independently. A zero budget excludes the default 1 GB request. The worker never enforces a disk quota.
+
+One or more `--tag` options replace the entire saved custom tag list for the run. The worker keeps automatic tags such as the CPU architecture. Add `--save` to store the new list.
 
 The worker tests CPU and memory enforcement in a real container. Hosts without delegated cgroups v2 support, including many AlmaLinux 8 installations, need explicit consent for accounting alone. The next command allows jobs to exceed reservations for this run. Add `--save` to remember that choice.
 
@@ -125,7 +127,13 @@ podly worker stop --drain --wait
 podly worker start
 ```
 
-Drain stops new assignments and finishes assigned jobs. A plain `podly worker stop` cancels assigned jobs. A terminal interrupt leaves jobs running. A subsequent worker start resumes supervision. A plain stop can cancel surviving containers even after a terminal interrupt. The next start reports pending results. A drain fails if the supervisor has stopped with unfinished jobs or undelivered results. The stop command never starts a worker. Drain workers before removing services. Run the following command on each machine.
+The worker announces readiness after local checks pass and the server accepts the worker’s capacity. A terminal interrupt leaves running jobs alone. The next start resumes supervision.
+
+`worker stop` requests cancellation. Add `--drain` to finish assigned jobs instead. A running worker handles the request in the background. Add `--wait` to wait for the jobs, delivery of results, confirmation from the server and worker exit. A server outage can delay confirmation until the connection returns.
+
+After a supervisor crash, a plain stop can cancel surviving containers and report assignments that never started. The stop command never starts a worker. If Podly cannot confirm the stop, Podly returns an error. Retry the stop after reconnecting. If jobs or deliveries still need supervision, run `podly worker start`. The worker handles the pending stop before accepting new jobs. Repeat the stop to take the worker out of service.
+
+Drain workers before removing services. Run the following command on each machine.
 
 ```sh
 podly cluster uninstall-services
@@ -143,7 +151,7 @@ Mount the same shared filesystem on every machine. Pass `--shared-data DIR` to t
 | `/shared/output/JOB_ID` | Read only | Live output from any project |
 | `/shared-output` | Read and write | The current job's directory under `/shared/output` |
 
-The worker checks shared output periodically and before reporting success. The default limit is 100 GB per job. The worker sums logical file sizes. A job can exceed the limit between checks. The final scan runs separately and can take time for many files or a stalled mount. A scan error or excess size fails the job. The worker leaves the shared files for inspection. Use `podly cluster cleanup JOB_ID --clean-shared-output` to remove the shared files and ordinary results. Change the limit for new jobs on the server, then resubmit the failed job.
+The worker checks shared output periodically and before reporting success. The default limit is 100 GB per job. The worker sums logical file sizes. A job can exceed the limit between checks. The final scan runs separately and can take time for many files or a stalled mount. A periodic scan error produces a warning. A final scan error fails the job. Either scan fails the job if the total exceeds the limit. The worker leaves the shared files for inspection. Use `podly cluster cleanup JOB_ID --clean-shared-output` to remove the shared files and ordinary results. Change the limit for new jobs on the server, then resubmit the failed job.
 
 ```sh
 podly cluster config
