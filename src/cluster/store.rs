@@ -86,7 +86,7 @@ fn job((id, server, spec, canceled, worker, end, _, devices): Columns) -> Result
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        check_disk(path.parent().context("a database needs a folder")?, NOT_LOCAL)?;
+        local(path.parent().context("a database needs a folder")?)?;
         let store = Connection::open(path)
             .and_then(Self::set_up)
             .with_context(|| format!("cannot open {}. Is podly already running there?", path.display()))?;
@@ -213,7 +213,7 @@ fn a_file_system_is_refused_by_its_number() {
     let error = check_disk(Path::new("/proc"), proc).unwrap_err().to_string();
     assert!(error.contains("/proc is on the process list") && error.contains("PODLY_STATE_DIR"), "{error}");
     assert!(check_disk(Path::new("/proc"), NOT_LOCAL).is_ok());
-    assert!(check_disk(Path::new("/no/such/folder"), NOT_LOCAL).is_err());
+    assert!(local(Path::new("/no/such/folder")).is_err());
     let dir = tempfile::tempdir().unwrap();
     assert!(Store::open(&dir.path().join("jobs.db")).is_ok());
 }
