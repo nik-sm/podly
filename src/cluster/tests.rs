@@ -672,3 +672,28 @@ fn an_unassigned_job_from_another_server_requires_explicit_replacement() -> Resu
     assert_eq!(s.store.get(ID)?.unwrap(), old);
     Ok(())
 }
+
+#[test]
+fn overview_keeps_all_running_and_bounds_queue_and_history_within_each_project() -> Result<()> {
+    let mut server = server(memory(), 0);
+    for project in ["first", "second"] {
+        for n in 0..50 {
+            let id = format!("{project}-{n}");
+            let spec = container::Spec { project: project.into(), ..Default::default() };
+            server.submit(SERVERS[0], &id, &serde_json::to_string(&spec)?)?;
+            if n < 12 {
+                server.cancel(&id)?;
+            } else if n < 15 {
+                server.grant(&id, "worker")?;
+            }
+        }
+    }
+    assert_eq!(server.overview(None)?.len(), 36);
+    let jobs = server.overview(Some("second"))?;
+    assert_eq!(jobs.len(), 33);
+    assert!(jobs.iter().all(|job| job.id.starts_with("second-")));
+    for n in 0..50 {
+        assert_eq!(jobs.iter().any(|job| job.id == format!("second-{n}")), (2..35).contains(&n));
+    }
+    Ok(())
+}
