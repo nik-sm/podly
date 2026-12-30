@@ -577,6 +577,10 @@ impl Service {
                 settings.resources.check()?;
                 settings.runtime.check()?;
                 settings.workspace()?;
+                ensure!(
+                    !settings.command_file || (settings.bash && settings.input.is_some() && settings.script.is_empty()),
+                    "expected a shell command file"
+                );
                 if let Some(project) = project {
                     settings.project = project.to_owned();
                 }
@@ -585,6 +589,11 @@ impl Service {
                         return Ok((Reply::Missing, Vec::new()));
                     }
                     let Some(tree) = self.files.complete(input)? else { return Ok((Reply::Missing, Vec::new())) };
+                    ensure!(
+                        !settings.command_file
+                            || matches!(tree.0.get("command"), Some(super::files::Entry::File { .. })),
+                        "missing shell command file"
+                    );
                     let contents: Vec<_> = tree.contents().into_iter().cloned().collect();
                     if !self.access(project, &contents)?.into_iter().all(|yes| yes) {
                         return Ok((Reply::Missing, Vec::new()));
@@ -593,6 +602,7 @@ impl Service {
                         project.is_none()
                             || tree.0.iter().all(|(path, entry)| {
                                 match path.split_once('/') {
+                                    None if path == "command" => settings.command_file,
                                     None => {
                                         matches!(path.as_str(), "input" | "worktree")
                                             && matches!(entry, super::files::Entry::Folder)
@@ -796,14 +806,25 @@ impl Service {
                 }
             }
         }
-        let jobs = server.held(&ids, &sync.open)?;
+        let mut jobs = server.held(&ids, &sync.open)?;
         let free =
             capacity.as_ref().map(|capacity| super::placement::available(capacity, &jobs)).transpose()?.map(|f| f.left);
+        // Account for all assignments, but avoid resending large commands
+        // the worker already has. Leave room for a page of changes too.
+        jobs.retain(|job| {
+            job.canceled || (!sync.open.contains(&job.id) && !sync.stats.incoming.iter().any(|item| item.job == job.id))
+        });
+        super::store::shorten(&mut jobs);
         self.workers.lock().insert(
             member.name.clone(),
             Seen { stats: *sync.stats, last: Instant::now(), open: sync.open, moving: sync.moving, capacity, free },
         );
-        let (list, seen) = server.store().changes(sync.seen)?;
+        let (mut list, mut seen) = server.store().changes(sync.seen)?;
+        // A single legacy record can exceed the current page size.
+        if serde_json::to_vec(&(&jobs, &list))?.len() > 15 << 20 {
+            list.clear();
+            seen = sync.seen;
+        }
         Ok(Reply::Work { jobs, list, seen })
     }
 
@@ -1316,7 +1337,8 @@ mod tests {
         work(&service, &oak, report(vec![job.clone()]));
         assert!(service.worker_list()[0].capacity.is_none());
         let job = Job { spec: spec(None), ..job };
-        assert_eq!(ids(&work(&service, &oak, report(vec![job.clone()])).0), ["old"]);
+        assert!(work(&service, &oak, report(vec![job.clone()])).0.is_empty());
+        assert_eq!(service.worker_list()[0].free.as_ref().unwrap().cpus, 0);
         assert!(!service.server.lock().lost(&job)?);
         let ended = Job { end: Some(End::failed("finished")), ..job };
         assert_eq!(ids(&work(&service, &oak, Sync { open: vec![], ..report(vec![ended]) }).0), ["new"]);

@@ -1012,6 +1012,10 @@ impl Client {
             spec.runtime.shm_size = options.shm_size;
         }
         let direct = options.entrypoint.is_some() || options.image_entrypoint;
+        let changed_command = direct || options.script.is_some() || options.cmd.is_some();
+        if changed_command {
+            spec.command_file = false;
+        }
         if direct {
             ensure!(
                 !(options.image_entrypoint && options.entrypoint.is_some())
@@ -1049,7 +1053,7 @@ impl Client {
             _ => bail!("submit a script or use --cmd"),
         }
         if spec.name.is_none() {
-            spec.name = spec.script.lines().find(|s| !s.trim().is_empty()).map(str::to_owned);
+            spec.name = spec.script.lines().find(|s| !s.trim().is_empty()).map(|s| s.chars().take(128).collect());
         }
         for path in &options.input {
             sources::input(path, &mut capture)?;
@@ -1070,6 +1074,22 @@ impl Client {
         if let Some(input) = &spec.input {
             self.inherit(input, &mut capture, options.worktree.is_some())?;
         }
+        if changed_command {
+            capture.tree.0.remove("command");
+        }
+        let mut command = None;
+        if spec.bash && spec.script.len() > 64 * 1024 {
+            let mut file = tempfile::NamedTempFile::new()?;
+            file.write_all(spec.script.as_bytes())?;
+            capture.add(vec![("command".into(), file.path().to_owned())])?;
+            command = Some(file);
+            spec.command_file = true;
+            spec.script.clear();
+        }
+        ensure!(
+            !spec.command_file || capture.tree.0.contains_key("command"),
+            "the original command is missing. Supply --cmd or a script"
+        );
         spec.resources.check()?;
         super::after::check_names(&spec.after, &capture.tree)?;
         let retry = options.id.is_some() && self.lookup(&id).is_ok();
@@ -1091,6 +1111,7 @@ impl Client {
             }
         }
         self.submit(&id, spec, capture)?;
+        drop(command);
         if options.wait {
             eprintln!("{id}");
             return self.wait(vec![id], false, options.timeout, options.json);

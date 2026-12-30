@@ -37,6 +37,9 @@ pub(super) const LONGEST_OUTPUT: usize = 64 << 20;
 #[serde(deny_unknown_fields)]
 pub struct Spec {
     pub script: String,
+    /// Large shell commands travel with the input files under /job/command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_file: bool,
     #[serde(default)]
     pub project: String,
     #[serde(default)]
@@ -151,13 +154,16 @@ impl Containers {
             reused = super::workspace::restore(&folder, job, &spec, tree, files, prior)?;
         }
         spec.runtime.check()?;
+        fs::create_dir_all(folder.join("files/input"))?;
         let mut guard = self.volume.as_ref().map(|v| v.prepare(&job.id, &job.server)).transpose()?.unwrap_or_default();
         for (key, value) in &spec.env {
             check_variable(key)?;
             guard.push_str(&format!("export {key}='{}'\n", value.replace('\'', "'\\''")));
         }
         let script = if spec.bash {
-            fs::write(folder.join("files/command"), &spec.script)?;
+            if !spec.command_file {
+                fs::write(folder.join("files/command"), &spec.script)?;
+            }
             "command -v bash >/dev/null || { echo 'This job needs Bash in the image for --cmd or standard input.' >&2; exit 127; }\nexec bash -euo pipefail /job/command"
         } else {
             &spec.script

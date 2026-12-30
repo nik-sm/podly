@@ -1673,3 +1673,29 @@ fn retry_advice_is_only_for_a_lost_reply_and_names_the_original_server() {
     let error = String::from_utf8(out.stderr).unwrap();
     assert!(error.contains("unknown upstream") && !error.contains("--id"), "{error}");
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_large_stdin_script_travels_as_a_file_and_does_not_block_the_queue() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let mut submit = lab
+        .command("s1", &["cluster", "submit", "--force", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = submit.stdin.take().unwrap();
+    writeln!(stdin, "#{}\ntest -d input\necho large >output/result", "a".repeat(9 << 20)).unwrap();
+    drop(stdin);
+    let out = submit.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let id = String::from_utf8(out.stdout).unwrap();
+    let next = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "test -d input"]);
+    lab.run("s1", &["cluster", "wait", id.trim(), &next, "--timeout", "30s"]);
+    lab.run("s1", &["cluster", "collect", id.trim(), lab.path("large").to_str().unwrap()]);
+    assert_eq!(fs::read_to_string(lab.path("large/result")).unwrap(), "large\n");
+    assert!(lab.run("s1", &["cluster", "status", id.trim(), "--json"]).len() < 4096);
+}

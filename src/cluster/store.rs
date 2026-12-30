@@ -199,7 +199,8 @@ impl Store {
 pub(super) fn shorten(jobs: &mut Vec<Job>) {
     let mut size = 0;
     let fits = jobs.iter().take_while(|job| {
-        size += 1000 + job.spec.len();
+        // A JSON string inside a job record escapes quotes and backslashes again.
+        size += 1000 + serde_json::to_vec(job).map_or(usize::MAX / 2, |bytes| bytes.len());
         size < 4 << 20
     });
     let count = fits.count().max(1);
