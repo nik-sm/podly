@@ -121,7 +121,7 @@ fn worker(w: &Worker) -> String {
             None => format!("{text}registered   no report since server startup"),
         };
     }
-    text.push_str(&w.stats.state);
+    text.push_str(w.online_state());
     if let (Some(cap), Some(free)) = (&w.capacity, &w.free) {
         text += &format!(
             "   free {}/{} CPU   {}/{} GB RAM   {}/{} GPU   {}",
@@ -533,6 +533,19 @@ fn dashboard_uses_response_offsets_even_when_pages_are_short() {
     assert_eq!(ui.view.page, 1);
     ui.key(Key::Up, 20);
     assert_eq!(ui.view.page, 0);
+}
+
+#[test]
+fn dashboard_shows_recovery_until_the_server_accepts_capacity() {
+    let mut oak = Worker { name: "oak".into(), online: true, last_seen_secs: Some(0), ..Default::default() };
+    oak.stats.state = "draining".into();
+    assert!(worker(&oak).contains("draining"));
+    oak.stats.state = "ready".into();
+    assert!(worker(&oak).contains("recovering"));
+    let capacity = crate::cluster::placement::Capacity::default();
+    oak.free = Some(capacity.free());
+    oak.capacity = Some(capacity);
+    assert!(worker(&oak).contains("ready"));
 }
 
 #[test]
