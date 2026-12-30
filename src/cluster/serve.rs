@@ -144,6 +144,7 @@ pub enum Request {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sync {
+    pub sequence: (i64, u64),
     #[serde(default)]
     pub stats: Box<super::metrics::Stats>,
     /// Tokens from earlier servers. They prove which old jobs this worker had.
@@ -277,6 +278,7 @@ pub fn have(server: &mut Membership, files: Vec<Content>) -> Result<Vec<u64>> {
 
 /// What a worker said when it last asked.
 struct Seen {
+    sequence: (i64, u64),
     stats: super::metrics::Stats,
     capacity: Option<super::placement::Capacity>,
     free: Option<super::placement::Capacity>,
@@ -765,6 +767,11 @@ impl Service {
     fn sync(&self, member: &Member, sync: Sync) -> Result<Reply> {
         self.check_volume(sync.volume.as_deref())?;
         let mut server = self.server.lock();
+        ensure!(server.member(&member.id)?.as_ref() == Some(member), "worker registration was removed");
+        ensure!(
+            self.workers.lock().get(&member.name).is_none_or(|w| sync.sequence > w.sequence),
+            "this worker report has been superseded"
+        );
         let mut ids = vec![member.id.clone()];
         for token in &sync.former {
             ids.push(digest(token.as_bytes()));
@@ -817,7 +824,15 @@ impl Service {
         super::store::shorten(&mut jobs);
         self.workers.lock().insert(
             member.name.clone(),
-            Seen { stats: *sync.stats, last: Instant::now(), open: sync.open, moving: sync.moving, capacity, free },
+            Seen {
+                sequence: sync.sequence,
+                stats: *sync.stats,
+                last: Instant::now(),
+                open: sync.open,
+                moving: sync.moving,
+                capacity,
+                free,
+            },
         );
         let (mut list, mut seen) = server.store().changes(sync.seen)?;
         // A single legacy record can exceed the current page size.
@@ -1021,7 +1036,7 @@ impl Service {
             .workers
             .lock()
             .iter()
-            .map(|(name, Seen { last, open, moving, capacity, free, stats })| Worker {
+            .map(|(name, Seen { last, open, moving, capacity, free, stats, .. })| Worker {
                 stats: stats.clone(),
                 last_seen_secs: last.elapsed().as_secs(),
                 capacity: capacity.clone(),
@@ -1106,7 +1121,10 @@ mod tests {
     }
 
     fn sync(cpus: u32) -> Sync {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         Sync {
+            sequence: (1, NEXT.fetch_add(1, Ordering::Relaxed)),
             stats: Default::default(),
             volume: None,
             former: vec![],
@@ -1374,6 +1392,20 @@ mod tests {
     }
 
     #[test]
+    fn a_delayed_offer_cannot_undo_a_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = service(dir.path());
+        let oak = member(&s, "oak", Role::Machine);
+        let late = sync(1);
+        work(&s, &oak, Sync { capacity: None, ..sync(0) });
+        submit(&s, "new");
+        assert!(s.sync(&oak, late).is_err());
+        assert!(s.worker_list()[0].capacity.is_none());
+        assert!(s.server.lock().latest("new").unwrap().worker.is_none());
+        assert_eq!(ids(&work(&s, &oak, Sync { sequence: (2, 0), ..sync(1) }).0), ["new"]);
+    }
+
+    #[test]
     fn a_worker_that_stops_asking_is_not_online() {
         let dir = tempfile::tempdir().unwrap();
         let service = service(dir.path());
@@ -1381,7 +1413,15 @@ mod tests {
             let last = Instant::now().checked_sub(Duration::from_secs(ago)).unwrap();
             service.workers.lock().insert(
                 name.into(),
-                Seen { stats: Default::default(), last, open: vec![], moving: vec![], capacity: None, free: None },
+                Seen {
+                    sequence: (1, 1),
+                    stats: Default::default(),
+                    last,
+                    open: vec![],
+                    moving: vec![],
+                    capacity: None,
+                    free: None,
+                },
             );
         }
         let Reply::List { workers, .. } = service.list(vec![], 0).unwrap() else { panic!("not a list") };

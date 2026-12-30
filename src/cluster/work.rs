@@ -118,6 +118,7 @@ pub(super) fn stop(dir: &Path, drain: bool, wait: bool) -> Result<()> {
 
 pub struct Worker {
     mode: Mode,
+    sequence: (i64, u64),
     journal: Journal,
     /// The list of jobs that the servers told this worker about.
     copies: Store,
@@ -179,6 +180,15 @@ fn is_running(child: &mut Child) -> bool {
 impl Worker {
     pub fn open(folder: &Path, image: String, podly: PathBuf, offer: &super::resources::Offer) -> Result<Self> {
         let journal = Journal::open(&folder.join("journal.db"))?;
+        // Commit one generation per start. Within a generation the worker
+        // increments the second number without writing to disk.
+        let db = &journal.store().0;
+        db.execute("CREATE TABLE IF NOT EXISTS generation (n INTEGER NOT NULL) STRICT", [])?;
+        let generation = db.query_row(
+            "INSERT INTO generation(rowid,n) VALUES(1,1) ON CONFLICT(rowid) DO UPDATE SET n=n+1 RETURNING n",
+            [],
+            |r| r.get(0),
+        )?;
         let copies = Store::open(&folder.join("copies.db"))?;
         let mut memberships = journal.memberships()?.into_iter();
         let server =
@@ -207,6 +217,7 @@ impl Worker {
         let (sent, problems) = (HashMap::new(), HashMap::new());
         Ok(Self {
             mode: Mode::Run,
+            sequence: (generation, 0),
             journal,
             copies,
             containers,
@@ -411,8 +422,19 @@ impl Worker {
         };
         let incoming = self.preparing.values().map(|p| p.progress.lock().clone()).collect();
         let stats = super::metrics::Stats { load, incoming, builds: self.monitor.builds.clone(), state: state.into() };
-        let sync =
-            Sync { volume, former, news, returned, open, capacity, seen: self.seen, moving, stats: Box::new(stats) };
+        self.sequence.1 += 1;
+        let sync = Sync {
+            sequence: self.sequence,
+            volume,
+            former,
+            news,
+            returned,
+            open,
+            capacity,
+            seen: self.seen,
+            moving,
+            stats: Box::new(stats),
+        };
         let Reply::Work { jobs, list, seen } = self.ask(&Request::Sync(sync), &[])? else { bail!("unexpected answer") };
         self.news.drain(..count);
         self.copies.copy(&list)?;
