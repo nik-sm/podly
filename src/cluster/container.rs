@@ -444,11 +444,6 @@ fn run_args(
         if let Some(path) = &command.program {
             args.push(format!("--entrypoint={}", serde_json::to_string(&[path])?));
         }
-        if let Some(volume) = volume {
-            // A shell-free image cannot run the script's mount guard. Require
-            // the job-specific owner marker as a bind source at container creation.
-            args.push(format!("--volume={}/.podly-owners/{id}:/job/.shared-owner:ro", volume.path.display()));
-        }
         args.push(image.into());
         args.extend(command.args.iter().cloned());
     } else {

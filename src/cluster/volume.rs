@@ -100,6 +100,10 @@ impl Volume {
         self.check_at(&self.path).with_context(|| format!("check the shared volume at {}", self.path.display()))
     }
 
+    fn owner(&self, root: &Path, job: &str) -> PathBuf {
+        root.join(".podly-owners").join(format!("{job}.{}", self.id))
+    }
+
     // Use the same open directory for the marker and the write. A detached
     // mount must never leave a new output directory on the underlying disk.
     pub fn prepare(&self, job: &str, server: &str) -> Result<String> {
@@ -108,13 +112,34 @@ impl Volume {
         let root = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
         self.check_at(&root)?;
         let output = root.join("output").join(job);
-        fs::create_dir(&output).with_context(|| format!("cannot create shared output for {job}"))?;
         // The output directory is writable by the job. Keep the identity of
         // the server that created it outside both mounts.
         let owners = root.join(".podly-owners");
         fs::create_dir_all(&owners)?;
         ensure!(owners.symlink_metadata()?.is_dir(), "invalid owners folder");
-        fs::write(owners.join(job), server)?;
+        let owner = self.owner(&root, job);
+        // Preparation can repeat only before journal acceptance. Publish the
+        // owner first, so an interrupted attempt never leaves an unmarked folder.
+        if owner.try_exists()? {
+            ensure!(
+                owner.symlink_metadata()?.is_file() && fs::read_to_string(&owner)? == server,
+                "the shared output belongs to another server"
+            );
+        } else {
+            ensure!(!output.try_exists()?, "shared output already exists without an owner");
+            let mut file = tempfile::NamedTempFile::new_in(&owners)?;
+            file.write_all(server.as_bytes())?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(owner)?;
+        }
+        if output.try_exists()? {
+            ensure!(
+                output.symlink_metadata()?.is_dir() && fs::read_dir(&output)?.next().is_none(),
+                "expected an empty shared output folder for {job}"
+            );
+        } else {
+            fs::create_dir(&output).with_context(|| format!("cannot create shared output for {job}"))?;
+        }
         // Check the actual mounts inside the container before executing any job code.
         Ok(format!(
             "for marker in /shared/data/{MARKER} /shared/output/{MARKER}; do
@@ -137,7 +162,7 @@ unset marker volume
             return Ok(false);
         }
         ensure!(output.symlink_metadata()?.is_dir(), "expected a shared output folder");
-        let owner = root.join(".podly-owners").join(&job.id);
+        let owner = self.owner(&root, &job.id);
         ensure!(
             fs::read_to_string(&owner).context("unknown owner of shared output")? == job.server,
             "the shared output belongs to another server"
@@ -149,9 +174,12 @@ unset marker volume
         Ok(true)
     }
 
-    pub fn mounts(&self, job: &str) -> [String; 3] {
+    pub fn mounts(&self, job: &str) -> [String; 4] {
         let path = self.path.display();
         [
+            // Require the volume-specific marker again when Podman creates
+            // the mounts, including for direct programs without a shell.
+            format!("--volume={}:/job/.shared-owner:ro", self.owner(&self.path, job).display()),
             format!("--volume={path}/data:/shared/data:ro"),
             format!("--volume={path}/output:/shared/output:ro"),
             format!("--volume={path}/output/{job}:/shared-output:rw"),
@@ -288,4 +316,22 @@ impl Volume {
         }
         Ok(false)
     }
+}
+
+#[test]
+fn preparation_never_adopts_an_unknown_or_used_folder() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let volume = Volume::server(root.path(), Some(root.path()))?.unwrap();
+    let output = root.path().join("output/job");
+    fs::create_dir(&output)?;
+    assert!(volume.prepare("job", "a").is_err());
+    fs::remove_dir(&output)?;
+    volume.prepare("job", "a")?;
+    assert!(volume.prepare("job", "b").is_err());
+    fs::remove_dir(&output)?;
+    volume.prepare("job", "a")?;
+    fs::write(output.join("file"), "keep")?;
+    assert!(volume.prepare("job", "a").is_err());
+    assert_eq!(fs::read(output.join("file"))?, b"keep");
+    Ok(())
 }

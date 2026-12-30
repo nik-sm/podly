@@ -926,6 +926,65 @@ impl Lab {
 
 #[test]
 #[ignore = "requires rootless Podman and the podly base image"]
+fn a_worker_can_finish_preparing_its_own_empty_shared_folder() {
+    let mut lab = Lab::new();
+    let share = lab.shared();
+    assert!(lab.submit("s1", "once", 1).status.success());
+    lab.work("oak", 1, "prepared");
+    lab.crashed("oak");
+    assert!(share.join("output").join(lab.id("once")).is_dir());
+    lab.work("oak", 1, "");
+    assert!(succeeded(&lab.end("s1", "once", 1)));
+    assert_eq!(lab.seen("starts", "once"), 1);
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_direct_program_cannot_use_a_substituted_shared_volume() {
+    let mut lab = Lab::new();
+    let share = lab.shared();
+    let id = lab.id("swap");
+    let wrapper = lab.path("bin/podman");
+    let text = fs::read_to_string(&wrapper).unwrap().replace(
+        "    shift",
+        &format!(
+            r#"    case "$*" in *--env=PODLY_TASK_ID={id}*)
+            mv {0} {0}.away
+            mkdir -p {0}/data {0}/output/{id} {0}/.podly-owners
+            echo other >{0}/.podly-owners/{id}
+            ;;
+        esac
+        shift"#,
+            share.display()
+        ),
+    );
+    program::write_program(&wrapper, &text);
+    lab.run(
+        "s1",
+        &[
+            "cluster",
+            "submit",
+            "--force",
+            "--id",
+            &id,
+            "--entrypoint",
+            "/bin/sh",
+            "--mount",
+            "shared-output:/extra",
+            "--",
+            "-c",
+            "touch /extra/wrong; touch /witness/wrong",
+        ],
+    );
+    lab.work("oak", 1, "");
+    wait("refused mount", || lab.status("s1", "swap").filter(|s| s.state == "failed"));
+    assert!(lab.path("shared.away").is_dir());
+    assert!(!share.join("output").join(id).join("wrong").exists());
+    assert!(!lab.path("witness/wrong").exists());
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
 fn shared_output_is_live_and_only_its_owner_can_write() {
     let mut lab = Lab::new();
     let share = lab.shared();
