@@ -1440,6 +1440,33 @@ fn scripts_run_only_in_the_job_and_keep_their_names() {
 
 #[test]
 #[ignore = "requires rootless Podman and the podly base image"]
+fn waiting_for_a_canceled_job_still_exits_two_after_log_truncation() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let id = lab.id("noisy");
+    let script = "head -c 68157440 /dev/zero; echo noisy >>/witness/starts; sleep 60";
+    let submit = lab
+        .command("s1", &["cluster", "submit", "--force", "--id", &id, "--wait", "--json", "--cmd", script])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    lab.started("noisy");
+    lab.run("s1", &["cluster", "cancel", &id]);
+    let output = submit.wait_with_output().unwrap();
+    let row: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(row["reason"].as_str().unwrap().starts_with("canceled, stdout: omitted"), "{row}");
+    assert_eq!(output.status.code(), Some(2), "{row}");
+    for options in [&["--json"][..], &["--any", "--json"]] {
+        let out = lab.ask("s1", &[&["cluster", "wait", &id][..], options].concat());
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
 fn long_logs_keep_the_error_at_the_end_without_inserting_text() {
     let mut lab = Lab::new();
     lab.serve("s1", "");

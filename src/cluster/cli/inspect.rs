@@ -151,7 +151,8 @@ impl Line {
     fn code(&self) -> Option<i32> {
         match self.state {
             "succeeded" => Some(0),
-            "failed" if self.reason != "canceled" => Some(1),
+            // The worker may append stdout and stderr diagnostics.
+            "failed" if self.reason.split(", ").next() != Some("canceled") => Some(1),
             "failed" | "not started" | "lost" => Some(2),
             _ => None,
         }
