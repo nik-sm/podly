@@ -43,11 +43,11 @@ pub struct Results {
 
 pub(super) const LOST_RESULTS: &str = "the worker already returned these files to the previous server";
 
-/// A worker has one ID for each time it joined a server. They have one name.
+/// A worker proves ownership of former credentials when reporting to a new server.
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS server (key BLOB NOT NULL, forgot TEXT) STRICT;
 CREATE TABLE IF NOT EXISTS members (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, role TEXT NOT NULL) STRICT;
-CREATE TABLE IF NOT EXISTS former (id TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS former_ids (id TEXT PRIMARY KEY, current_id TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS survivors (job TEXT PRIMARY KEY) STRICT;
 CREATE TABLE IF NOT EXISTS results (
     job TEXT PRIMARY KEY, list TEXT, files INTEGER NOT NULL, bytes INTEGER NOT NULL, problem TEXT NOT NULL
@@ -174,6 +174,7 @@ impl Server {
 
     /// Let one worker start a job, once and for all. It must not hear of this
     /// before the call returns.
+    #[cfg(test)]
     pub fn grant(&mut self, id: &str, worker: &str) -> Result<bool> {
         self.assign(id, worker, vec![])
     }
@@ -217,8 +218,8 @@ impl Server {
             return Ok(false);
         }
         Ok(!self.store.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM survivors, former JOIN members USING(name)
-             WHERE survivors.job=? AND former.id=?)",
+            "SELECT EXISTS(SELECT 1 FROM survivors, former_ids f JOIN members m ON m.id=f.current_id
+             WHERE survivors.job=? AND f.id=?)",
             params![job.id, worker],
             |row| row.get::<_, bool>(0),
         )?)
@@ -262,7 +263,12 @@ impl Server {
     /// Whether a member had a job, under any of its IDs.
     pub fn had(&self, member: &Member, job: &str) -> Result<bool> {
         let worker = self.store.get(job)?.and_then(|job| job.worker);
-        Ok(self.names()?.iter().any(|(id, name)| Some(id) == worker.as_ref() && *name == member.name))
+        Ok(self.store.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM members m WHERE m.id=?1 AND m.name=?2 AND
+              (m.id=?3 OR EXISTS(SELECT 1 FROM former_ids WHERE id=?3 AND current_id=m.id)))",
+            params![member.id, member.name, worker],
+            |row| row.get(0),
+        )?)
     }
 
     /// Write down that the results of a job are here. The first list counts.
@@ -369,23 +375,37 @@ impl Server {
         row.map(|(name, role)| Ok(Member { id: id.into(), name, role: serde_json::from_str(&role)? })).transpose()
     }
 
+    pub(super) fn set_admin(&mut self, id: &str) -> Result<()> {
+        self.store.0.execute("DELETE FROM members WHERE role=?", [to_text(Role::Admin)?])?;
+        self.add(id, "local", Role::Admin)?;
+        Ok(())
+    }
+
     /// A machine that leaves for good. Its open jobs are lost.
     pub fn remove(&mut self, name: &str) -> Result<()> {
-        let known = self.store.0.execute("DELETE FROM members WHERE name = ?", [name])? == 1;
+        let known = self
+            .store
+            .0
+            .execute("DELETE FROM members WHERE name = ? AND role = ?", [name, &to_text(Role::Machine)?])?
+            == 1;
         ensure!(known, "there is no machine called {name}");
         Ok(())
     }
 
     /// Remember that a member had this ID at an earlier server.
     pub fn was(&mut self, member: &Member, former: &str) -> Result<()> {
-        self.store.0.execute("INSERT OR IGNORE INTO former VALUES (?, ?)", [former, &member.name])?;
+        self.store.0.execute(
+            "INSERT INTO former_ids VALUES (?, ?)
+            ON CONFLICT(id) DO UPDATE SET current_id=excluded.current_id WHERE current_id<>excluded.current_id",
+            [former, &member.id],
+        )?;
         Ok(())
     }
 
     /// The names behind the IDs in job records.
     pub fn names(&self) -> Result<Vec<(String, String)>> {
         let mut query =
-            self.store.0.prepare_cached("SELECT id, name FROM members UNION SELECT id, name FROM former")?;
+            self.store.0.prepare_cached("SELECT id, name FROM members UNION SELECT f.id, m.name FROM former_ids f JOIN members m ON m.id=f.current_id")?;
         Ok(query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?)
     }
 }

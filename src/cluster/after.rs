@@ -189,7 +189,7 @@ impl Server {
 
     pub fn check_cleanup(&self, id: &str) -> Result<()> {
         for job in self.store.open_jobs()? {
-            if job.spec.is_empty() {
+            if job.server != self.id || job.spec.is_empty() {
                 continue;
             }
             for dep in serde_json::from_str::<Spec>(&job.spec)?.after {
@@ -265,7 +265,9 @@ impl Server {
             r#""end" IS NULL AND worker IS NULL ORDER BY
             coalesce((SELECT place FROM replacements WHERE new=jobs.id),rowid) LIMIT 20"#,
         )?);
-        jobs.extend(select(r#""end" IS NOT NULL ORDER BY changed DESC LIMIT 10"#)?);
+        jobs.extend(select(
+            r#""end" IS NOT NULL ORDER BY (SELECT rowid FROM finished WHERE job=jobs.id) DESC LIMIT 10"#,
+        )?);
         super::store::shorten(&mut jobs);
         Ok(jobs)
     }

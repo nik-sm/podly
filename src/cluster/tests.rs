@@ -3,7 +3,7 @@
 //! messages arrive late, again or never. An old server never stops.
 //!
 //! `verification/cluster/Cluster.tla` describes the same cluster. TLC must find
-//! the same number of states, so this code does exactly what the model does.
+//! the same number of states. Equal counts alone cannot prove equal transitions.
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, params};
@@ -718,5 +718,78 @@ fn overview_keeps_all_running_and_bounds_queue_and_history_within_each_project()
     for n in 0..50 {
         assert_eq!(jobs.iter().any(|job| job.id == format!("second-{n}")), (2..35).contains(&n));
     }
+    Ok(())
+}
+
+#[test]
+fn names_cannot_transfer_an_old_workers_jobs() -> Result<()> {
+    let mut s = server(memory(), 1);
+    let oak = s.add("current", "oak", Role::Machine)?;
+    let old = Job { worker: Some("former".into()), ..granted(0, 0) };
+    s.store.put(&old)?;
+    s.was(&oak, "former")?;
+    s.held(&[oak.id.clone(), "former".into()], &[ID.into()])?;
+    assert!(s.had(&oak, ID)?);
+    s.remove("oak")?;
+    let unrelated = s.add("unrelated", "oak", Role::Machine)?;
+    assert!(s.lost(&old)?);
+    assert!(!s.had(&unrelated, ID)?);
+    let pine = s.add("current", "pine", Role::Machine)?;
+    s.was(&pine, "former")?;
+    assert!(s.had(&pine, ID)?);
+    assert!(!s.lost(&old)?);
+    s.add("admin", "local", Role::Admin)?;
+    assert!(s.remove("local").is_err());
+    assert!(s.member("admin")?.is_some());
+    Ok(())
+}
+
+#[test]
+fn recovered_workspaces_are_occupied_until_the_original_build_ends() -> Result<()> {
+    let mut s = server(memory(), 1);
+    let oak = s.add("current", "oak", Role::Machine)?;
+    s.was(&oak, "former")?;
+    let spec = container::Spec {
+        input: Some(files::Content { hash: "f".repeat(64), size: 1 }),
+        incremental: Some(workspace::Workspace { name: "game".into(), worktree: "tree".into() }),
+        ..Default::default()
+    };
+    let key = spec.workspace()?.unwrap();
+    let spec = serde_json::to_string(&spec)?;
+    let mut old = Job { worker: Some("former".into()), spec: spec.clone(), ..granted(0, 0) };
+    s.store.put(&old)?;
+    let ids = vec![oak.id, "former".into()];
+    s.held(&ids, &[ID.into()])?;
+    s.submit(SERVERS[1], "new", &spec)?;
+    let next = s.latest("new")?;
+    assert!(!s.assign_build(&next, "current", vec![], &key)?);
+    old.end = Some(End { outcome: Outcome::Succeeded, reason: "done".into() });
+    s.learn(&[old], &ids)?;
+    assert!(s.assign_build(&next, "current", vec![], &key)?);
+    assert_eq!(s.reuse("new")?, None);
+    Ok(())
+}
+
+#[test]
+fn recovered_consumers_cannot_hold_files_and_replayed_reports_preserve_history() -> Result<()> {
+    let mut s = server(memory(), 1);
+    let mut old = granted(0, 0);
+    old.spec = serde_json::to_string(&container::Spec {
+        after: vec!["missing/path".parse()?, "first/file".parse()?],
+        ..Default::default()
+    })?;
+    s.store.put(&old)?;
+    s.check_cleanup("first")?;
+    for name in ["first", "second"] {
+        s.submit(SERVERS[1], name, "{}")?;
+        s.cancel(name)?;
+    }
+    let (_, seen) = s.store.changes(0)?;
+    let mut first = s.latest("first")?;
+    s.learn(&[first.clone()], &[])?;
+    assert!(s.store.changes(seen)?.0.is_empty());
+    first.spec = String::new();
+    s.store.put(&first)?;
+    assert_eq!(s.overview(None)?.last().unwrap().id, "first");
     Ok(())
 }

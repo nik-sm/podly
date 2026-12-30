@@ -37,6 +37,15 @@ impl Spec {
 
 impl Server {
     pub fn previous_build(&self, key: &str) -> Result<Option<Job>> {
+        // A replacement server has no local grant for a surviving build.
+        // Only a journal report can reserve the old workspace.
+        let recovered =
+            self.store.select(r#"WHERE "end" IS NULL AND id IN (SELECT job FROM survivors) AND spec<>''"#, [])?;
+        for job in recovered {
+            if !self.lost(&job)? && serde_json::from_str::<Spec>(&job.spec)?.workspace()?.as_deref() == Some(key) {
+                return Ok(Some(job));
+            }
+        }
         let id: Option<String> =
             self.store.0.query_row("SELECT job FROM workspaces WHERE key=?", [key], |r| r.get(0)).optional()?;
         match id {

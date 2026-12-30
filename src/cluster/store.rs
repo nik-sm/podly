@@ -180,7 +180,8 @@ impl Store {
         let mut write = self.0.prepare_cached(
             r#"INSERT INTO jobs SELECT ?1, ?2, ?3, ?4, ?5, ?6, coalesce(max(changed), 0) + 1, ?7 FROM jobs WHERE true
                ON CONFLICT (id) DO UPDATE
-               SET spec = ?3, canceled = ?4, worker = ?5, "end" = ?6, devices = ?7, changed = excluded.changed"#,
+               SET spec = ?3, canceled = ?4, worker = ?5, "end" = ?6, devices = ?7, changed = excluded.changed
+               WHERE (spec,canceled,worker,"end",devices) IS NOT (?3,?4,?5,?6,?7)"#,
         )?;
         write.execute(params![
             job.id,

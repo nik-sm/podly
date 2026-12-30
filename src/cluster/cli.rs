@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
 use super::{
-    Job, Journal, Membership, Outcome, Results, Role, Server, container,
+    Job, Journal, Membership, Outcome, Results, Server, container,
     container::{Spec, Stream},
     files::{Capture, Content, Entry, Files, Upload, download, stays_inside},
     link::ask,
@@ -647,8 +647,7 @@ fn start_server(
     // The user of this machine can do everything.
     let local =
         Membership { token: secret()?, server: key.id.clone(), addresses: format!("127.0.0.1:{}", here.port()) };
-    let _ = server.remove("local");
-    server.add(&local.id(), "local", Role::Admin)?;
+    server.set_admin(&local.id())?;
     save(client, &local)?;
     let addresses = if here.ip().is_unspecified() {
         // The name helps if the IP address changes. Not every network knows it, and asking for it can take long.

@@ -518,7 +518,7 @@ impl Service {
                     r#"WHERE (?1 IS NULL OR (spec<>'' AND json_extract(spec,'$.project')=?1))
                        ORDER BY ("end" IS NOT NULL), (worker IS NULL AND "end" IS NULL),
                        CASE WHEN "end" IS NULL THEN coalesce((SELECT place FROM replacements WHERE new=jobs.id),rowid)
-                            ELSE -changed END LIMIT 50 OFFSET ?2"#,
+                            ELSE -(SELECT rowid FROM finished WHERE job=jobs.id) END LIMIT 50 OFFSET ?2"#,
                     rusqlite::params![project, i64::try_from(skip)?],
                 )?;
                 super::store::shorten(&mut jobs);
@@ -1096,7 +1096,7 @@ impl Service {
             r#"SELECT (SELECT at FROM finished WHERE job=?1),
               (SELECT new FROM replacements WHERE old=?1),
               CASE WHEN "end" IS NULL THEN coalesce((SELECT place FROM replacements WHERE new=?1),rowid)
-                   ELSE -changed END FROM jobs WHERE id=?1"#,
+                   ELSE -(SELECT rowid FROM finished WHERE job=jobs.id) END FROM jobs WHERE id=?1"#,
         )?;
         for job in &jobs {
             let mut info = record.query_row([&job.id], |r| {

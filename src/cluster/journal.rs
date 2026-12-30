@@ -121,6 +121,7 @@ impl Journal {
     }
 
     /// End a job without starting it.
+    #[cfg(test)]
     pub fn give_up(&mut self, permit: Permit, reason: &str) -> Result<()> {
         self.end(&permit.job, End::not_started(reason))
     }
