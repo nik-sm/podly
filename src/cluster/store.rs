@@ -200,7 +200,7 @@ pub(super) fn shorten(jobs: &mut Vec<Job>) {
     let mut size = 0;
     let fits = jobs.iter().take_while(|job| {
         // A JSON string inside a job record escapes quotes and backslashes again.
-        size += 1000 + serde_json::to_vec(job).map_or(usize::MAX / 2, |bytes| bytes.len());
+        size += 1 + serde_json::to_vec(job).map_or(4 << 20, |bytes| bytes.len());
         size < 4 << 20
     });
     let count = fits.count().max(1);
@@ -217,4 +217,34 @@ fn a_file_system_is_refused_by_its_number() {
     assert!(local(Path::new("/no/such/folder")).is_err());
     let dir = tempfile::tempdir().unwrap();
     assert!(Store::open(&dir.path().join("jobs.db")).is_ok());
+}
+
+#[test]
+fn pages_count_escaped_bytes_and_always_return_the_first_record() {
+    let mut job = Job {
+        id: "id".into(),
+        server: "s".into(),
+        spec: String::new(),
+        worker: None,
+        canceled: false,
+        end: None,
+        devices: vec![],
+    };
+    let overhead = serde_json::to_vec(&job).unwrap().len() + 1;
+    job.spec = "x".repeat((2 << 20) - overhead);
+    let mut page = vec![job.clone(); 2];
+    shorten(&mut page);
+    assert_eq!(page.len(), 1);
+    job.spec.pop();
+    let mut page = vec![job.clone(); 2];
+    shorten(&mut page);
+    assert_eq!(page.len(), 2);
+    job.spec = "\"".repeat(1_100_000);
+    let mut page = vec![job.clone(); 2];
+    shorten(&mut page);
+    assert_eq!(page.len(), 1);
+    job.spec = "x".repeat(4 << 20);
+    let mut page = vec![job; 2];
+    shorten(&mut page);
+    assert_eq!(page.len(), 1);
 }
