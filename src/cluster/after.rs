@@ -1,0 +1,202 @@
+//! A dependency names an upstream job and, optionally, a result relative to output/.
+use std::{collections::BTreeSet, str::FromStr};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    check_id,
+    files::{Entry, Tree, stays_inside},
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "String", into = "String")]
+pub struct After {
+    pub job: String,
+    file: Option<String>,
+    name: Option<String>,
+}
+
+fn relative(path: &str) -> bool {
+    path.split('/').all(|part| !matches!(part, "" | "." | "..") && !part.contains([':', '\0']))
+}
+
+impl FromStr for After {
+    type Err = anyhow::Error;
+    fn from_str(text: &str) -> Result<Self> {
+        let (job, rest) = text.split_once('/').map_or((text, None), |(job, rest)| (job, Some(rest)));
+        check_id(job).context("expected --after ID, ID/PATH or ID/PATH:NAME")?;
+        let (file, name) = match rest {
+            None => (None, None),
+            Some(rest) => {
+                let (file, name) = rest.split_once(':').map_or((rest, None), |(file, name)| (file, Some(name)));
+                let file = file.trim_end_matches('/');
+                ensure!(relative(file) && !file.starts_with("output/"), "name a path relative to output/ for --after");
+                ensure!(
+                    name.is_none_or(|n| relative(n) && !n.contains('/')),
+                    "the new input name must be a single name"
+                );
+                (Some(file.to_owned()), name.map(str::to_owned))
+            }
+        };
+        Ok(Self { job: job.to_owned(), file, name })
+    }
+}
+
+impl TryFrom<String> for After {
+    type Error = anyhow::Error;
+    fn try_from(text: String) -> Result<Self> {
+        text.parse()
+    }
+}
+impl From<After> for String {
+    fn from(a: After) -> Self {
+        let mut text = a.job;
+        if let Some(file) = a.file {
+            text.push('/');
+            text += &file;
+        }
+        if let Some(name) = a.name {
+            text.push(':');
+            text += &name;
+        }
+        text
+    }
+}
+
+impl After {
+    pub fn target(&self) -> Option<&str> {
+        self.name.as_deref().or_else(|| self.file.as_deref()?.rsplit('/').next())
+    }
+
+    /// Select only the requested subtree. A link must still point inside
+    /// the selection after the worker has moved and possibly renamed it.
+    pub fn select(&self, source: &Tree, inputs: &mut Tree) -> Result<()> {
+        let (Some(path), Some(name)) = (&self.file, self.target()) else { return Ok(()) };
+        ensure!(source.0.contains_key(path), "job {} has no output {path}", self.job);
+        inputs.0.insert("input".into(), Entry::Folder);
+        for (from, entry) in &source.0 {
+            let Some(rest) = from.strip_prefix(path) else { continue };
+            if !rest.is_empty() && !rest.starts_with('/') {
+                continue;
+            }
+            if let Entry::Link(to) = entry {
+                ensure!(
+                    !rest.is_empty() && stays_inside(rest.trim_start_matches('/'), to),
+                    "link {from} points outside the selected files"
+                );
+            }
+            let dest = format!("input/{name}{rest}");
+            ensure!(inputs.0.insert(dest.clone(), entry.clone()).is_none(), "two inputs at {dest}");
+        }
+        Ok(())
+    }
+}
+
+pub fn check_names(after: &[After], tree: &Tree) -> Result<()> {
+    let mut names = BTreeSet::new();
+    for name in after.iter().filter_map(After::target) {
+        ensure!(
+            names.insert(name) && !tree.0.contains_key(&format!("input/{name}")),
+            "two inputs named {name}. Rename one with --after ID/PATH:NAME"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn paths_and_names_are_unambiguous() {
+    for bad in ["", "id/../x", "id//x", "id/output/x", "id/x:dir/y", "id/x:", "id/x:..", "id/a:x:y"] {
+        assert!(bad.parse::<After>().is_err(), "{bad}");
+    }
+    let dep: After = "one/app/bin:renamed".parse().unwrap();
+    assert_eq!(dep.target(), Some("renamed"));
+    assert_eq!(String::from(dep.clone()), "one/app/bin:renamed");
+    assert!(check_names(&[dep, "two/renamed".parse().unwrap()], &Tree::default()).is_err());
+    let mut source = Tree::default();
+    source.0.insert("a".into(), Entry::Folder);
+    source.0.insert("a/link".into(), Entry::Link("../secret".into()));
+    let directory: After = "one/a".parse().unwrap();
+    assert!(directory.select(&source, &mut Tree::default()).is_err());
+}
+
+use super::{Job, Outcome, Server, container::Spec, files::Content};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum Pending {
+    Waiting(String),
+    Blocked(String),
+}
+
+impl Server {
+    pub fn latest(&self, id: &str) -> Result<Job> {
+        use rusqlite::OptionalExtension;
+        let mut next = id.to_string();
+        let mut query = self.store.0.prepare_cached("SELECT new FROM replacements WHERE old=?")?;
+        while let Some(new) = query.query_row([&next], |row| row.get(0)).optional()? {
+            next = new;
+        }
+        self.store.get(&next)?.with_context(|| format!("unknown upstream job {next}"))
+    }
+
+    /// Walk all unfinished predecessors so a distant failure is visible immediately.
+    pub fn pending(&self, after: &[After], replacing: Option<&str>) -> Result<Option<Pending>> {
+        let mut stack = after.to_vec();
+        let mut seen = BTreeSet::new();
+        let mut waiting = None;
+        let mut blocked = None;
+        while let Some(need) = stack.pop() {
+            let job = self.latest(&need.job)?;
+            ensure!(Some(job.id.as_str()) != replacing, "replacement would create a dependency loop");
+            match job.end.as_ref().map(|end| end.outcome) {
+                Some(Outcome::Succeeded) => {
+                    if need.target().is_some() {
+                        match self.results(&job.id)? {
+                            Some(result) if result.list.is_none() => blocked = Some(job.id),
+                            Some(_) => {}
+                            None => waiting = Some(job.id),
+                        }
+                    }
+                }
+                Some(_) => blocked = Some(job.id),
+                None if seen.insert(job.id.clone()) => {
+                    waiting = Some(job.id);
+                    if !job.spec.is_empty() {
+                        stack.extend(serde_json::from_str::<Spec>(&job.spec)?.after);
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(blocked.map(Pending::Blocked).or_else(|| waiting.map(Pending::Waiting)))
+    }
+
+    pub fn sources(&self, id: &str) -> Result<Vec<Content>> {
+        let job = self.store.get(id)?.context("unknown job")?;
+        let spec: Spec = serde_json::from_str(&job.spec)?;
+        spec.after
+            .iter()
+            .filter(|dep| dep.target().is_some())
+            .map(|dep| {
+                let upstream = self.latest(&dep.job)?;
+                self.results(&upstream.id)?
+                    .and_then(|r| r.list)
+                    .with_context(|| format!("missing results of {}", upstream.id))
+            })
+            .collect()
+    }
+
+    pub fn check_cleanup(&self, id: &str) -> Result<()> {
+        for job in self.store.open_jobs()? {
+            if job.spec.is_empty() {
+                continue;
+            }
+            for dep in serde_json::from_str::<Spec>(&job.spec)?.after {
+                if dep.target().is_some() && self.latest(&dep.job)?.id == id {
+                    anyhow::bail!("job {} still needs files of {id}", job.id)
+                }
+            }
+        }
+        Ok(())
+    }
+}

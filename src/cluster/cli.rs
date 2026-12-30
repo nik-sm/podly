@@ -78,6 +78,9 @@ The script needs a shebang and execute permission.
 For --cmd or -, the image needs Bash. Podly uses set -euo pipefail. A failed
 pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     Submit {
+        /// Wait for success. Optionally copy output/PATH to input/NAME (repeatable).
+        #[arg(long, value_name = "ID[/PATH[:NAME]]")]
+        after: Vec<super::after::After>,
         #[command(flatten)]
         resources: Box<super::placement::Request>,
         /// Executable script to send, or - to read shell commands from standard input
@@ -381,7 +384,18 @@ impl Client {
 
     fn run(&mut self, command: ClusterCommand) -> Result<i32> {
         match command {
-            ClusterCommand::Submit { resources, script, cmd, input, worktree, exclude, collect, time_limit, id } => {
+            ClusterCommand::Submit {
+                after,
+                resources,
+                script,
+                cmd,
+                input,
+                worktree,
+                exclude,
+                collect,
+                time_limit,
+                id,
+            } => {
                 if let Some(folder) = &collect {
                     is_new(folder)?;
                 }
@@ -406,7 +420,8 @@ impl Client {
                     }
                 }
                 let id = id.map_or_else(names::job_id, Ok)?;
-                let spec = Spec { script: cmd, bash, timeout: time_limit, resources: *resources, ..Default::default() };
+                let spec =
+                    Spec { after, script: cmd, bash, timeout: time_limit, resources: *resources, ..Default::default() };
                 self.submit(&id, spec, capture)?;
                 println!("{id}");
                 if let Some(folder) = collect {
@@ -495,6 +510,7 @@ impl Client {
     /// accepts a job if it has all its files.
     fn submit(&mut self, id: &str, mut spec: Spec, mut capture: Capture) -> Result<()> {
         spec.resources.check()?;
+        super::after::check_names(&spec.after, &capture.tree)?;
         let list = tempfile::NamedTempFile::new()?;
         spec.input = if capture.tree.0.is_empty() { None } else { Some(capture.save(list.path())?) };
         let spec = serde_json::to_string(&spec)?;
@@ -529,11 +545,15 @@ impl Client {
     fn collect(&mut self, id: &str, folder: &Path, only: &[String]) -> Result<i32> {
         let mut told = String::new();
         let (outcome, results) = loop {
-            let Reply::List { jobs, results, workers, names, .. } = self.ask(&Request::Look { job: id.into() })?.0
+            let Reply::List { jobs, results, workers, names, pending, .. } =
+                self.ask(&Request::Look { job: id.into() })?.0
             else {
                 bail!("unexpected answer")
             };
             let (job, results) = (jobs.into_iter().next().context("unexpected answer")?, results.into_iter().next());
+            if let Some(super::after::Pending::Blocked(by)) = pending.get(id) {
+                bail!("job {id} is blocked by {by}");
+            }
             let outcome = job.end.as_ref().map(|end| end.outcome);
             ensure!(outcome != Some(Outcome::NotStarted), "job {id} never started");
             if let (Some(outcome), Some(results)) = (outcome, &results) {
@@ -608,18 +628,39 @@ impl Client {
     }
 
     fn status(&mut self) -> Result<Vec<Line>> {
+        let mut waits = HashMap::new();
         let (mut all, mut last, mut delivered) = (Vec::<Job>::new(), 0, HashMap::new());
         loop {
-            let Reply::List { jobs, results, seen, workers, names } = self.ask(&Request::List { seen: last })?.0 else {
+            let Reply::List { jobs, results, seen, workers, names, pending } =
+                self.ask(&Request::List { seen: last })?.0
+            else {
                 bail!("unexpected answer")
             };
             if seen == last {
                 let describe = |job: Job| {
                     let results = delivered.remove(&job.id);
-                    self.describe(job, results, &workers, &names)
+                    let mut line = self.describe(job, results, &workers, &names);
+                    if line.state == "queued" {
+                        match waits.remove(&line.id) {
+                            Some(super::after::Pending::Waiting(by)) => {
+                                line.state = "waiting";
+                                line.reason = format!("waiting for {by}");
+                            }
+                            Some(super::after::Pending::Blocked(by)) => {
+                                line.state = "blocked";
+                                line.reason = format!("blocked by {by}");
+                            }
+                            None => {}
+                        }
+                    }
+                    line
                 };
                 return Ok(all.into_iter().map(describe).collect());
             }
+            for job in &jobs {
+                waits.remove(&job.id);
+            }
+            waits.extend(pending);
             delivered.extend(results.into_iter().map(|results| (results.job.clone(), results)));
             // A job that changed in the meantime comes again.
             all.retain(|old| !jobs.iter().any(|job| job.id == old.id));

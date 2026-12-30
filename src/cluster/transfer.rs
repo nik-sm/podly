@@ -29,12 +29,14 @@ pub fn stage(
     job: &Job,
     canceled: &AtomicBool,
 ) -> Result<Prepared> {
-    let Spec { input, .. } = serde_json::from_str(&job.spec).context("cannot understand the job")?;
-    let Some(input) = input else { return containers.prepare(job, None) };
+    let spec: Spec = serde_json::from_str(&job.spec).context("cannot understand the job")?;
+    if spec.input.is_none() && spec.after.iter().all(|d| d.target().is_none()) {
+        return containers.prepare(job, None);
+    }
     let mut tries = 0;
     loop {
         ensure!(!canceled.load(Ordering::Relaxed), "canceled");
-        let error = match fetch(files, server, &input, canceled) {
+        let error = match fetch(files, server, &job.id, &spec, canceled) {
             Ok(tree) => match containers.prepare(job, Some((files, &tree))) {
                 Ok(prepared) => return Ok(prepared),
                 Err(error) => error,
@@ -54,7 +56,17 @@ pub fn stage(
     }
 }
 
-fn fetch(files: &Files, server: &mut Membership, input: &Content, canceled: &AtomicBool) -> Result<Tree> {
+fn fetch(files: &Files, server: &mut Membership, id: &str, spec: &Spec, canceled: &AtomicBool) -> Result<Tree> {
+    let needs: Vec<_> = spec.after.iter().filter(|d| d.target().is_some()).collect();
+    let sources = if needs.is_empty() {
+        vec![]
+    } else {
+        let Reply::Sources(lists) = call(server, &Request::Sources { job: id.into() }, &[])?.0 else {
+            bail!("unexpected answer")
+        };
+        ensure!(lists.len() == needs.len(), "upstream list mismatch");
+        lists
+    };
     let mut get = |wanted: Vec<(Content, u64)>| {
         download(
             wanted,
@@ -65,8 +77,12 @@ fn fetch(files: &Files, server: &mut Membership, input: &Content, canceled: &Ato
             |part, bytes| files.put(std::slice::from_ref(part), bytes).map(|_| ()),
         )
     };
-    get(files.missing([input])?)?;
-    let tree = files.tree(input)?;
+    get(files.missing(spec.input.iter().chain(&sources))?)?;
+    let mut tree = spec.input.as_ref().map(|c| files.tree(c)).transpose()?.unwrap_or_default();
+    for (dep, source) in needs.iter().zip(sources) {
+        dep.select(&files.tree(&source)?, &mut tree)?;
+    }
+    tree.check()?;
     get(files.missing(tree.contents())?)?;
     Ok(tree)
 }
@@ -252,6 +268,7 @@ mod tests {
         let files = Files::open(&dir.path().join("files"), false).unwrap();
         let input = Some(Content { hash: "0".repeat(64), size: 1 });
         let spec = serde_json::to_string(&Spec {
+            after: vec![],
             bash: false,
             resources: Default::default(),
             shared_output_gb: None,

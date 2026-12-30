@@ -38,6 +38,8 @@ pub(super) const LONGEST_OUTPUT: usize = 64 << 20;
 pub struct Spec {
     pub script: String,
     #[serde(default)]
+    pub after: Vec<super::after::After>,
+    #[serde(default)]
     pub bash: bool,
     #[serde(default)]
     pub resources: super::placement::Request,
@@ -196,6 +198,7 @@ impl Containers {
     pub fn check(&self) -> Result<()> {
         let id = format!("check-{}", super::digest(super::secret()?.as_bytes()));
         let spec = serde_json::to_string(&Spec {
+            after: vec![],
             bash: false,
             shared_output_gb: None,
             resources: super::placement::Request { ram_gb: 1, ..Default::default() },

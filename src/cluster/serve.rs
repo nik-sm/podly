@@ -73,6 +73,9 @@ pub enum Request {
     List {
         seen: i64,
     },
+    Sources {
+        job: String,
+    },
     /// Only this job.
     Look {
         job: String,
@@ -146,6 +149,7 @@ pub enum Reply {
         list: Vec<Job>,
         seen: i64,
     },
+    Sources(Vec<Content>),
     /// How many bytes of the output the server has.
     Saved(u64),
     List {
@@ -153,6 +157,7 @@ pub enum Reply {
         results: Vec<Results>,
         seen: i64,
         workers: Vec<Worker>,
+        pending: HashMap<String, super::after::Pending>,
         names: Vec<(String, String)>,
     },
     /// How much of each file the server has.
@@ -339,7 +344,9 @@ impl Service {
         let allowed = match request {
             Request::Join { .. } | Request::List { .. } | Request::Look { .. } | Request::Read { .. } => true,
             Request::Have(_) | Request::Put(_) | Request::Get(_) => true,
-            Request::Sync(_) | Request::Save { .. } | Request::Deliver { .. } => member.role == Role::Machine,
+            Request::Sources { .. } | Request::Sync(_) | Request::Save { .. } | Request::Deliver { .. } => {
+                member.role == Role::Machine
+            }
             Request::Submit { .. }
             | Request::Cancel { .. }
             | Request::Clean { .. }
@@ -353,6 +360,11 @@ impl Service {
             Request::Join { volume, .. } => {
                 self.check_volume(volume.as_deref())?;
                 Reply::Done
+            }
+            Request::Sources { job } => {
+                let server = self.server.lock();
+                ensure!(server.had(member, &job)?, "job {job} belongs to another worker");
+                Reply::Sources(server.sources(&job)?)
             }
             Request::Sync(sync) => self.sync(member, sync)?,
             Request::Save { job, stream, from } => Reply::Saved(self.save(member, &job, stream, from, bytes)?),
@@ -388,6 +400,20 @@ impl Service {
                     return Ok((Reply::Missing, Vec::new()));
                 }
                 let mut owner = self.server.lock();
+                if !settings.after.is_empty() && owner.store().get(&job)?.is_none() {
+                    let tree = settings.input.as_ref().map(|c| self.files.tree(c)).transpose()?.unwrap_or_default();
+                    super::after::check_names(&settings.after, &tree)?;
+                    owner.pending(&settings.after, None)?;
+                    for dep in settings.after.iter().filter(|d| d.target().is_some()) {
+                        let upstream = owner.latest(&dep.job)?;
+                        if let Some(result) = owner.results(&upstream.id)? {
+                            let list = result.list.context("the upstream files were deleted")?;
+                            if upstream.end.is_some_and(|e| e.outcome == super::Outcome::Succeeded) {
+                                dep.select(&self.files.tree(&list)?, &mut Default::default())?;
+                            }
+                        }
+                    }
+                }
                 // A repeated submission with the same ID must see the original limit.
                 settings.shared_output_gb = if let Some(old) = owner.store().get(&job)? {
                     serde_json::from_str::<Spec>(&old.spec)?.shared_output_gb
@@ -407,10 +433,12 @@ impl Service {
             Request::Clean { job, dry_run, shared } => {
                 let known = self.server.lock().store().get(&job)?.with_context(|| format!("there is no job {job}"))?;
                 ensure!(known.end.is_some(), "job {job} is not over. Cancel it first");
+                self.server.lock().check_cleanup(&job)?;
                 // Never hold the server lock while accessing a network file system.
                 let shared = shared
                     && self.volume.as_ref().context("this cluster has no shared volume")?.clean(&known, dry_run)?;
                 let mut server = self.server.lock();
+                server.check_cleanup(&job)?;
                 let lists = server.lists(&known)?;
                 let present = !lists.is_empty() || server.results(&job)?.is_none();
                 if !dry_run && present {
@@ -509,7 +537,12 @@ impl Service {
         waiting.retain(|id, _| queued.contains(id));
         let workers = self.workers.lock();
         for job in queue.iter().filter(|j| queued.contains(&j.id)) {
-            let request = serde_json::from_str::<Spec>(&job.spec)?.resources;
+            let spec: Spec = serde_json::from_str(&job.spec)?;
+            if server.pending(&spec.after, None)?.is_some() {
+                waiting.remove(&job.id);
+                continue;
+            }
+            let request = spec.resources;
             let wait = waiting.entry(job.id.clone()).or_default();
             let since = *wait.since.get_or_insert(now);
             if let Some(devices) = free.allocate(&member.name, &request) {
@@ -634,10 +667,17 @@ impl Service {
             .collect();
         workers.sort_by(|a, b| a.name.cmp(&b.name));
         let mut results = Vec::new();
+        let mut pending = HashMap::new();
         for job in &jobs {
+            if server.waits(job)
+                && !job.spec.is_empty()
+                && let Some(reason) = server.pending(&serde_json::from_str::<Spec>(&job.spec)?.after, None)?
+            {
+                pending.insert(job.id.clone(), reason);
+            }
             results.extend(server.results(&job.id)?);
         }
-        Ok(Reply::List { jobs, results, seen, workers, names: server.names()? })
+        Ok(Reply::List { jobs, results, seen, workers, pending, names: server.names()? })
     }
 }
 
@@ -710,7 +750,8 @@ mod tests {
         let text = String::new;
         // The first number says who may send it: 1 any machine, 2 the server's own user.
         let none = || Content { hash: "0".repeat(64), size: 1 };
-        let requests: [(u8, &dyn Fn() -> Request); 16] = [
+        let requests: [(u8, &dyn Fn() -> Request); 17] = [
+            (1, &|| Request::Sources { job: "job".into() }),
             (1, &|| Request::Sync(sync(0))),
             (1, &|| Request::Save { job: "job".into(), stream: Stream::Stdout, from: 0 }),
             (2, &|| Request::Submit { server: text(), job: text(), spec: text() }),
@@ -855,6 +896,7 @@ mod tests {
 
     fn spec(input: Option<Content>) -> String {
         serde_json::to_string(&Spec {
+            after: vec![],
             bash: false,
             resources: Default::default(),
             shared_output_gb: None,

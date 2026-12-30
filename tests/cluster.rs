@@ -1036,3 +1036,55 @@ fn an_inline_build_cannot_hide_a_failure_behind_an_echo_or_pipe() {
         assert!(!lab.path(name).join("success").exists());
     }
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn build_once_pass_selected_results_to_multiple_workers_and_block_on_failure() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.join("s1", "elm");
+    let build = lab.id("build");
+    lab.run("s1",&["cluster","submit","--id",&build,"--worker","oak","--cmd",
+        "mkdir output/assets; echo hello >output/assets/a; printf '#!/bin/sh\ncat input/data/a\n' >output/app; chmod +x output/app"]);
+    let app = format!("{build}/app:runner");
+    let data = format!("{build}/assets:data");
+    for name in ["one", "two"] {
+        lab.run(
+            "s1",
+            &[
+                "cluster",
+                "submit",
+                "--id",
+                &lab.id(name),
+                "--worker",
+                "elm",
+                "--after",
+                &app,
+                "--after",
+                &data,
+                "--cmd",
+                "./input/runner >output/result",
+            ],
+        );
+        assert_eq!(lab.status("s1", name).unwrap().state, "waiting");
+    }
+    let fail = lab.id("bad");
+    lab.run("s1", &["cluster", "submit", "--id", &fail, "--cmd", "exit 1"]);
+    lab.run("s1", &["cluster", "submit", "--id", &lab.id("blocked"), "--after", &fail, "--cmd", "echo wrong"]);
+    lab.work("oak", 2, "");
+    assert!(lab.collect("s1", "build", "done").status.success());
+    assert!(!lab.ask("s1", &["cluster", "cleanup", &build]).status.success());
+    assert!(
+        !lab.ask("s1", &["cluster", "submit", "--after", &format!("{build}/wrong"), "--cmd", "echo wrong"])
+            .status
+            .success()
+    );
+    lab.work("elm", 2, "");
+    for name in ["one", "two"] {
+        assert!(lab.collect("s1", name, name).status.success());
+        assert_eq!(fs::read_to_string(lab.path(name).join("result")).unwrap(), "hello\n");
+    }
+    lab.run("s1", &["cluster", "cleanup", &build]);
+    assert_eq!(lab.status("s1", "blocked").unwrap().state, "blocked");
+}
