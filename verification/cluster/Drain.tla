@@ -58,9 +58,11 @@ Boot ==
     /\ mode' = IF Fault = "restart" THEN "run" ELSE mode
     /\ late' = (mode' = "run")
     /\ UNCHANGED <<state,canceled,pending,supervisor>>
-Resume ==
-    /\ mode = "stopped" /\ mode' = "run"
-    /\ UNCHANGED <<state,late,canceled,pending,supervisor>>
+Resume(valid) ==
+    /\ mode = "stopped"
+    /\ mode' = IF valid \/ Fault = "invalid" THEN "run" ELSE mode
+    /\ late' = (~valid /\ mode' = "run")
+    /\ UNCHANGED <<state,canceled,pending,supervisor>>
 Crash ==
     /\ supervisor' = ~supervisor
     /\ UNCHANGED <<state,mode,late,canceled,pending>>
@@ -71,7 +73,7 @@ Delayed ==
     /\ pending /\ pending' = FALSE
     /\ late' = (late \/ (mode # "run" /\ Fault = "stale"))
     /\ UNCHANGED <<state,mode,canceled,supervisor>>
-Next == Crash \/ Offer \/ Delayed \/ Request \/ Boot \/ Resume \/ Stop \/ Quit \/ \E j \in Jobs : Grant(j) \/ Receive(j) \/ Refuse(j) \/ Start(j) \/ End(j)
+Next == Crash \/ Offer \/ Delayed \/ Request \/ Boot \/ Resume(TRUE) \/ Resume(FALSE) \/ Stop \/ Quit \/ \E j \in Jobs : Grant(j) \/ Receive(j) \/ Refuse(j) \/ Start(j) \/ End(j)
 Spec == Init /\ [][Next]_vars
 Safe == ~late /\ ~canceled /\ (mode = "stopped" => Done)
 =============================================================================
