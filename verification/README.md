@@ -35,3 +35,16 @@ The self-test needs rootless Podman on Linux or macOS, and internet access.
 cargo build --locked
 PODLY_BIN="$PWD/target/debug/podly" ./selftest.sh
 ```
+
+## NVIDIA GPU
+
+Run [the GPU check](gpu.py) on a Linux host with rootless Podman, Python 3, `nvidia-smi` and [NVIDIA CDI](../docs/cluster-operations.md#choose-a-container-runtime-and-gpus). Reserve one whole GPU at index 0, two CPUs and 2 GB of RAM. The script uses the local `localhost/podly-base` image from `podly build`. To use another local image, set `PODLY_TEST_IMAGE` to its name. The image must include Bash and Python 3.
+
+```sh
+cargo build --locked
+./verification/gpu.py target/debug/podly
+```
+
+Add `--runtime runc` or `--runtime crun` to select a runtime. On a host without CPU and RAM enforcement, add `--no-enforce-resource-limits` only if the jobs may exceed their reservations.
+
+The script starts a temporary server and worker on loopback and checks that a preview rejects a request for two GPUs. While one job holds GPU 0, a second GPU job must stay queued and a CPU job must finish without any NVIDIA devices. Both GPU jobs fill and read back CUDA memory and return the GPU UUID for comparison with the host. The script stops the worker and server and removes the temporary files.
