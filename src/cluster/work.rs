@@ -47,6 +47,7 @@ enum Mode {
 }
 
 fn lock_file(dir: &Path) -> Result<File> {
+    super::store::local(dir)?;
     Ok(File::options().create(true).truncate(false).read(true).write(true).open(dir.join("running"))?)
 }
 

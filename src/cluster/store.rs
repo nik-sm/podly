@@ -49,6 +49,10 @@ const NOT_LOCAL: &[(i64, &str)] = &[
 
 /// SQLite does not support this kind of database on a network file system. And
 /// the locks that keep a job from starting twice can get lost there.
+pub(super) fn local(folder: &Path) -> Result<()> {
+    check_disk(folder, NOT_LOCAL)
+}
+
 fn check_disk(folder: &Path, refused: &[(i64, &str)]) -> Result<()> {
     let path = CString::new(folder.as_os_str().as_bytes())?;
     let mut found = MaybeUninit::<libc::statfs>::uninit();
