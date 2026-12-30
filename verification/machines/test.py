@@ -331,6 +331,29 @@ def image_transfer(podly):
         assert json.loads(oak.do(f"podly cluster status --json {job}"))["details"]["image"] == "sha256:" + image
         assert elm.do("podman images --format '{{.Repository}}'") == "<none>"
 
+        # Two more images. The operator of elm tags the first of these.
+        def default(name):
+            """Restart the server with another default image, and run a job with it."""
+            oak.do(f"podman commit -q $(podman create {IMAGE} {name}) localhost/{name}")
+            oak.do("pkill -x podly")
+            wait("the server stops", lambda: oak.machine.ask("podly cluster status", user="dev")[0] != 0)
+            oak.start(f"podly cluster init --image localhost/{name}", "server.log")
+            wait("the worker is back", lambda: "2/2" in oak.machine.ask("podly cluster workers", user="dev")[1])
+            assert oak.results(oak.submit(name, 0)) == [name, name]
+            return oak.do(f"podman image inspect -f '{{{{.Id}}}}' localhost/{name}")
+
+        there = lambda image: elm.machine.ask(f"podman image exists {image}", user="dev")[0] == 0
+        tagged, unused = default("tagged"), default("unused")
+        elm.do(f"podman tag {tagged} localhost/mine")
+        assert there(image) and there(tagged) and there(unused)
+        elm.do("fallocate -l $(( $(df -B1 --output=avail . | tail -1) - $(df -B1 --output=size . | tail -1) / 50 )) filler")
+        wait("the worker removes the image that nobody needs", lambda: not there(unused))
+        assert there(image) and there(tagged), elm.do("podman images")
+        elm.do("rm filler")
+        wait("the worker takes jobs again", lambda: "2/2" in oak.do("podly cluster workers"))
+        again = oak.submit("again", 0)
+        assert oak.results(again) == [again, again] and there(unused)
+
 
 def services(podly):
     """Install both roles, lose power, drain and restart, then remove only Podly's units."""

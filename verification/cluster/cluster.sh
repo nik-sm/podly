@@ -125,6 +125,6 @@ done
 run_tlc Reclaim Spec 'INVARIANT Safe
 PROPERTY NoDuplicate' 0 'CONSTANT Fault = "none"'
 run_tlc Reclaim Spec 'PROPERTY NoDuplicate' 13 'CONSTANT Fault = "duplicate"'
-for fault in forget manifest shared image logs race; do
+for fault in forget manifest shared image name used submit logs race; do
     run_tlc Reclaim Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done

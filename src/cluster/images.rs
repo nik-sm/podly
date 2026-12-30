@@ -1,7 +1,9 @@
 //! A job records the digest of an OCI image config. The config includes the
 //! digests of all unpacked layers. Only Podman interprets the layer contents.
 use std::{
+    collections::HashSet,
     fs,
+    os::unix::fs::MetadataExt,
     path::Path,
     process::{Command, Stdio},
     sync::atomic::AtomicBool,
@@ -178,15 +180,22 @@ impl Image {
     }
 }
 
+/// Fetch an image unless Podman already has it. `ours` gets an empty file for
+/// each image that Podly brought here. The file's time is that of the last use.
 pub fn prepare(
     id: &str,
     server: &mut Membership,
     files: &Files,
+    ours: &Path,
     canceled: &AtomicBool,
     progress: &super::metrics::Progress,
 ) -> Result<()> {
     let key = hash(id)?;
+    let mark = ours.join(key);
     if local(key).as_deref().ok() == Some(id) {
+        if let Ok(mark) = fs::File::open(&mark) {
+            mark.set_modified(std::time::SystemTime::now())?;
+        }
         return Ok(());
     }
     let Reply::Image(image) = call(server, &Request::Image { id: id.to_string() }, &[])?.0 else {
@@ -196,14 +205,57 @@ pub fn prepare(
     let wanted = files.missing(image.contents()?.iter())?;
     progress.lock().fetched_image = true;
     super::transfer::receive(files, server, wanted, canceled, progress, true)?;
+    // Before the import, so that a crash leaves no image without its mark.
+    fs::create_dir_all(ours)?;
+    fs::File::create(mark)?.set_modified(std::time::SystemTime::now())?;
     image.import(files)
+}
+
+/// Remove images that Podly brought here, those unused for longest first.
+/// An image that the operator has tagged since then belongs to the operator.
+pub fn make_room(ours: &Path, used: &HashSet<String>, full: impl Fn() -> Result<bool>) -> Result<()> {
+    if !ours.try_exists()? {
+        return Ok(());
+    }
+    let podman = |args: &[&str]| -> Result<(Option<i32>, String)> {
+        let out = Command::new("podman").args(args).stdin(Stdio::null()).output().context("cannot run Podman")?;
+        Ok((out.status.code(), String::from_utf8_lossy(&out.stdout).trim().to_owned()))
+    };
+    let (_, store) = podman(&["info", "--format", "{{.Store.GraphRoot}}"])?;
+    if fs::metadata(&store).context("cannot find Podman's storage")?.dev() != fs::metadata(ours)?.dev() {
+        return Ok(()); // That would free space on another disk.
+    }
+    let mut marks = Vec::new();
+    for entry in fs::read_dir(ours)? {
+        let entry = entry?;
+        marks.push((entry.metadata()?.modified()?, entry.path(), entry.file_name().display().to_string()));
+    }
+    marks.sort_unstable();
+    for (_, mark, key) in marks.into_iter().filter(|(_, _, key)| !used.contains(key)) {
+        if !full()? {
+            break;
+        }
+        let tagged = match podman(&["image", "inspect", "--format", "{{len .RepoTags}}", &key])? {
+            (Some(0), tags) => tags != "0",
+            _ if podman(&["image", "exists", &key])?.0 == Some(1) => true, // Somebody else removed it.
+            _ => continue,
+        };
+        // Podman refuses if any container still uses the image.
+        if tagged || podman(&["image", "rm", "--no-prune", &key])?.0 == Some(0) {
+            fs::remove_file(mark)?;
+        }
+    }
+    Ok(())
 }
 
 impl Server {
     pub fn register_image(&mut self, project: &str, label: Option<&str>, image: &Image) -> Result<()> {
         let text = serde_json::to_string(image)?;
         self.store.together(|store| {
-            store.0.execute("INSERT OR IGNORE INTO images VALUES (?,?)", [image.id(), &text])?;
+            store.0.execute(
+                "INSERT INTO images VALUES (?,?,unixepoch()) ON CONFLICT (id) DO UPDATE SET published=excluded.published",
+                [image.id(), &text],
+            )?;
             store.0.execute("INSERT OR IGNORE INTO project_images VALUES (?,?)", [project, image.id()])?;
             if let Some(label) = label {
                 name(label)?;
@@ -239,6 +291,33 @@ impl Server {
             .with_context(|| {
                 format!("unknown image {label}. In a Podly cluster sandbox for this project, run podly cluster build --image {label} DIR. Omit --image to use the cluster default")
             })
+    }
+
+    /// Forget images that nobody has published or used for this long. A name,
+    /// the default and unfinished jobs keep theirs. One project only gives up
+    /// its own claim. The files go once no project has any.
+    pub fn clean_images(&mut self, age: u32, project: Option<&str>, default: &str, dry: bool) -> Result<Vec<String>> {
+        self.store.together(|store| {
+            let mut query = store.0.prepare(
+                r#"WITH used AS (
+                     SELECT DISTINCT json_extract(spec,'$.image') AS id FROM jobs LEFT JOIN finished ON job=jobs.id
+                     WHERE spec<>'' AND CASE WHEN "end" IS NULL THEN NOT canceled ELSE at>unixepoch()-?1 END)
+                   SELECT DISTINCT p.id FROM project_images p JOIN images i ON i.id=p.id
+                   WHERE i.published<=unixepoch()-?1 AND (?2 IS NULL OR p.project=?2) AND p.id<>?3
+                   AND NOT EXISTS (SELECT 1 FROM image_names n WHERE n.id=p.id)
+                   AND NOT EXISTS (SELECT 1 FROM used WHERE used.id=p.id) ORDER BY p.id"#,
+            )?;
+            let ids =
+                query.query_map(params![age, project, default], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+            if !dry {
+                for id in &ids {
+                    let claims = "DELETE FROM project_images WHERE id=?1 AND (?2 IS NULL OR project=?2)";
+                    store.0.execute(claims, params![id, project])?;
+                }
+                store.0.execute("DELETE FROM images WHERE id NOT IN (SELECT id FROM project_images)", [])?;
+            }
+            Ok(ids)
+        })
     }
 
     pub fn image(&self, id: &str) -> Result<Option<Image>> {

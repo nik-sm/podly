@@ -36,6 +36,7 @@ const PODMAN: &str = "Podman";
 const SERVER: &str = "the server";
 const RESULTS: &str = "results";
 const DISK: &str = "the disk";
+const IMAGES: &str = "removing old images";
 const LOOK_AT_DISK: Duration = Duration::from_secs(10);
 /// How much output one request contains.
 const PIECE: u64 = 1 << 20;
@@ -215,7 +216,15 @@ impl Worker {
     pub fn check(&mut self) -> Result<()> {
         if self.containers.image == "localhost/podly-base" && super::images::local(&self.containers.image).is_err() {
             let Reply::ImageId(id) = self.ask(&Request::DefaultImage, &[])? else { bail!("unexpected answer") };
-            super::images::prepare(&id, &mut self.server, &self.files, &AtomicBool::new(false), &Default::default())?;
+            let ours = self.containers.images();
+            super::images::prepare(
+                &id,
+                &mut self.server,
+                &self.files,
+                &ours,
+                &AtomicBool::new(false),
+                &Default::default(),
+            )?;
             self.containers.image = super::images::hash(&id)?.into();
         }
         self.containers.check(self.capacity.devices.keys().copied())
@@ -579,6 +588,8 @@ impl Worker {
         let folder = self.containers.folder.clone();
         if almost_full(&folder)? {
             self.files.make_room(|| almost_full(&folder))?;
+            let result = self.remove_images(&folder);
+            self.note(IMAGES, result);
             if almost_full(&folder)? {
                 super::workspace::make_room(folder.parent().context("missing worker directory")?, || {
                     almost_full(&folder)
@@ -589,6 +600,17 @@ impl Worker {
         self.full = Some((Instant::now(), full));
         self.note(DISK, if full { Err(anyhow!("almost full, so this worker takes no new jobs")) } else { Ok(()) });
         Ok(full)
+    }
+
+    /// Fetching an image again costs less than a build from scratch, so old
+    /// images go before the workspaces.
+    fn remove_images(&self, folder: &Path) -> Result<()> {
+        let mut used = HashSet::from([self.containers.image.clone()]);
+        for job in self.journal.store().open_jobs()?.iter().chain(self.preparing.values().map(|item| &item.job)) {
+            let image = serde_json::from_str::<super::container::Spec>(&job.spec)?.image;
+            used.extend(image.as_deref().map(super::images::hash).transpose()?.map(str::to_owned));
+        }
+        super::images::make_room(&self.containers.images(), &used, || almost_full(folder))
     }
 
     /// Send output that the server does not have yet. When it has all output

@@ -44,7 +44,7 @@ pub fn stage(
     let spec: Spec = serde_json::from_str(&job.spec).context("cannot understand the job")?;
     if let Some(id) = &spec.image {
         loop {
-            match super::images::prepare(id, server, files, canceled, progress) {
+            match super::images::prepare(id, server, files, &containers.images(), canceled, progress) {
                 Err(error) if error.is::<Away>() && !canceled.load(Ordering::Relaxed) => {
                     thread::sleep(Duration::from_secs(1))
                 }

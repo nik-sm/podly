@@ -136,6 +136,11 @@ impl Containers {
         self.folder.join(id)
     }
 
+    /// Marks for the images that Podly brought to this worker.
+    pub fn images(&self) -> PathBuf {
+        self.folder.with_file_name("images")
+    }
+
     pub fn output(&self, id: &str, stream: Stream) -> PathBuf {
         self.job(id).join(stream.file())
     }

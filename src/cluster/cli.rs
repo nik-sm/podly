@@ -302,6 +302,10 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         /// Preview changes without removing files
         #[arg(long)]
         dry_run: bool,
+        /// Also delete images that nobody has published or used for this long.
+        /// Podly keeps named images, the cluster default and images of unfinished jobs.
+        #[arg(long, conflicts_with = "jobs")]
+        images: bool,
         /// Also delete /shared/output/ID. Other jobs may still read these files.
         #[arg(long)]
         clean_shared_output: bool,
@@ -873,17 +877,19 @@ struct CleanupReport {
     server: Option<bool>,
     shared: Option<bool>,
     logs: Option<bool>,
+    /// Then the ID is that of the image.
+    image: bool,
     dry_run: bool,
     error: Option<String>,
 }
 
 impl CleanupReport {
     fn skipped(id: String, dry_run: bool, error: Option<String>) -> Self {
-        Self { id, server: Some(false), shared: Some(false), logs: Some(false), dry_run, error }
+        Self { id, server: Some(false), shared: Some(false), logs: Some(false), image: false, dry_run, error }
     }
 
     fn unchanged(&self) -> bool {
-        self.error.is_none() && ![self.server, self.shared, self.logs].contains(&Some(true))
+        self.error.is_none() && !self.image && ![self.server, self.shared, self.logs].contains(&Some(true))
     }
 
     fn print(&self, out: &mut impl Write, explicit: bool) -> Result<()> {
@@ -901,6 +907,9 @@ impl CleanupReport {
         }
         if self.logs == Some(true) {
             writeln!(out, "{job}: {action} logs")?;
+        }
+        if self.image {
+            writeln!(out, "{job}: {action} image")?;
         }
         if explicit && self.unchanged() {
             writeln!(out, "{job}: nothing to remove")?;
@@ -1005,10 +1014,17 @@ impl Client {
                 let folder = folder.unwrap_or_else(|| PathBuf::from(&job));
                 return self.collect(&job, &folder, &only, timeout, json);
             }
-            ClusterCommand::Cleanup { jobs, dry_run, clean_shared_output, logs, json, yes, older_than } => {
+            ClusterCommand::Cleanup { jobs, dry_run, clean_shared_output, logs, json, yes, older_than, images } => {
                 let mut jobs: Vec<_> = jobs.into_iter().map(|id| (id, false)).collect();
+                let mut old_images = Vec::new();
                 if let Some(age) = older_than {
                     ensure!(yes || dry_run, "preview --older-than with --dry-run or confirm deletion with --yes");
+                    if images {
+                        let Reply::Ids(ids) = self.ask(&Request::CleanImages { age, dry_run })?.0 else {
+                            bail!("unexpected answer")
+                        };
+                        old_images = ids;
+                    }
                     loop {
                         let after = jobs.last().map(|(id, _)| id.clone()).unwrap_or_default();
                         let Reply::CleanupPage(page) = self.ask(&Request::OlderThan { age, after, logs })?.0 else {
@@ -1021,7 +1037,7 @@ impl Client {
                     }
                 }
                 // Complete all requested operations before writing to a pipe that may close early.
-                let reports = jobs
+                let mut reports = jobs
                     .into_iter()
                     .map(|(id, already_clean)| {
                         if already_clean && !clean_shared_output {
@@ -1040,9 +1056,11 @@ impl Client {
                             ),
                             _ => bail!("unexpected answer"),
                         };
-                        Ok(CleanupReport { id, server, shared, logs, dry_run, error })
+                        Ok(CleanupReport { id, server, shared, logs, image: false, dry_run, error })
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let image = |id| CleanupReport { image: true, ..CleanupReport::skipped(id, dry_run, None) };
+                reports.extend(old_images.into_iter().map(image));
                 let mut out = stdout().lock();
                 if json {
                     writeln!(out, "{}", serde_json::to_string(&reports)?)?;

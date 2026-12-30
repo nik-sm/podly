@@ -654,22 +654,101 @@ fn a_successor_can_reclaim_files_without_the_original_inputs() -> Result<()> {
     Ok(())
 }
 
+/// Two of the files, as if they were an image.
+fn image(tree: &crate::cluster::files::Tree) -> Result<crate::cluster::images::Image> {
+    let blob = |name: &str, kind: &str| {
+        let (_, content, _) = tree.files().find(|(path, _, _)| *path == name).unwrap();
+        let kind = format!("application/vnd.oci.image.{kind}");
+        format!(r#"{{"mediaType":"{kind}","size":{},"digest":"sha256:{}"}}"#, content.size, content.hash)
+    };
+    Ok(serde_json::from_str(&format!(
+        r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{},"layers":[{}]}}"#,
+        blob("config", "config.v1+json"),
+        blob("layer", "layer.v1.tar")
+    ))?)
+}
+
+#[test]
+fn cleanup_forgets_only_old_images_that_nobody_needs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let s = service(dir.path());
+    let agent = |id: &str| Member { id: id.into(), role: Role::Agent, name: "agent".into() };
+    let (game, tool) = (agent("game"), agent("tool"));
+    let admin = member(&s, "admin", Role::Admin);
+    let build = |s: &Arc<Service>, who: &Member, name: &str, text: &str| -> Result<String> {
+        let list = store(s, &[("config", &format!("config {text}")), ("layer", text)]);
+        let image = image(&s.files.tree(&list)?)?;
+        s.remember(&who.id, image.contents()?.iter())?;
+        s.clone().answer(who, Request::Publish { name: name.into(), image: image.clone() }, &[])?;
+        Ok(image.id().to_owned())
+    };
+    let sql = |s: &Arc<Service>, text: &str| s.server.lock().store.0.execute_batch(text).unwrap();
+    let clean = |s: &Arc<Service>, who: &Member, dry_run| match s
+        .clone()
+        .answer(who, Request::CleanImages { age: 1000, dry_run }, &[])
+        .unwrap()
+        .0
+    {
+        Reply::Ids(ids) => ids,
+        reply => panic!("{reply:?}"),
+    };
+    let run = |s: &Arc<Service>, job: &str, image: &str| {
+        let spec = serde_json::to_string(&Spec { image: Some(image.into()), ..Default::default() })?;
+        let request = Request::Submit { preview: false, server: s.key.id.clone(), job: job.into(), spec };
+        s.clone().answer(&game, request, &[])
+    };
+
+    // The name moves on to the second image, and another project has the first one too.
+    let first = build(&s, &game, "app", "first")?;
+    let second = build(&s, &game, "app", "second")?;
+    assert_eq!(build(&s, &tool, "other", "first")?, first);
+    assert!(clean(&s, &admin, false).is_empty(), "both are new");
+    let age = "UPDATE images SET published=published-2000; UPDATE finished SET at=at-2000;";
+    sql(&s, age);
+    assert!(clean(&s, &admin, false).is_empty(), "both have a name");
+    build(&s, &tool, "other", "third")?;
+    sql(&s, age);
+
+    // A job by ID protects its image until it has been over for that long.
+    run(&s, "job", &first)?;
+    assert!(clean(&s, &admin, false).is_empty());
+    s.server.lock().cancel("job")?;
+    assert!(clean(&s, &admin, false).is_empty(), "used a moment ago");
+    sql(&s, age);
+    // One project gives up its claim. The other one can still use the image.
+    assert_eq!(clean(&s, &game, true), [first.as_str()]);
+    assert_eq!(clean(&s, &game, false), [first.as_str()]);
+    assert!(run(&s, "late", &first).unwrap_err().to_string().contains("unknown image"));
+    assert!(s.server.lock().image(&first)?.is_some());
+    // The default needs no name.
+    assert!(s.server.lock().clean_images(1000, None, &first, false)?.is_empty());
+
+    // Cleanup waits for a submission that has already checked its image.
+    let using = s.using.read();
+    thread::scope(|scope| {
+        let (sent, done) = std::sync::mpsc::channel();
+        let (service, admin, clean) = (&s, &admin, &clean);
+        scope.spawn(move || sent.send(clean(service, admin, false)));
+        assert!(done.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(using);
+        assert_eq!(done.recv().unwrap(), [first.as_str()]);
+    });
+    assert!(s.server.lock().image(&first)?.is_none());
+    s.sweep_now(None)?;
+    let there =
+        |text: &str| -> Result<bool> { Ok(s.files.have(&crate::cluster::files::content(text.as_bytes()))? > 0) };
+    assert!(!there("first")? && !there("config first")? && there("second")? && there("third")?);
+    assert_eq!(s.server.lock().image_id("game", "app", "")?, second);
+    Ok(())
+}
+
 #[test]
 fn startup_reclaims_interrupted_uploads_but_keeps_published_images() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let s = service(dir.path());
     let list = store(&s, &[("config", "cfg"), ("layer", "layer"), ("unique", "unshared")]);
     let tree = s.files.tree(&list)?;
-    let hash = |name: &str| &tree.files().find(|(path, _, _)| *path == name).unwrap().1.hash;
-    let image: crate::cluster::images::Image = serde_json::from_str(&format!(
-        r#"{{
-        "schemaVersion":2, "mediaType":"application/vnd.oci.image.manifest.v1+json",
-        "config":{{"mediaType":"application/vnd.oci.image.config.v1+json","size":3,"digest":"sha256:{}"}},
-        "layers":[{{"mediaType":"application/vnd.oci.image.layer.v1.tar","size":5,"digest":"sha256:{}"}}]
-    }}"#,
-        hash("config"),
-        hash("layer")
-    ))?;
+    let image = image(&tree)?;
     let agent = Member { id: "project".into(), role: Role::Agent, name: "agent".into() };
     let contents = image.contents()?;
     s.remember(&agent.id, contents.iter())?;

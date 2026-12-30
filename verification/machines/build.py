@@ -1,6 +1,8 @@
 """Test the image builder in an ordinary sandbox with its own PID namespace."""
+import json
 import re
 import sys
+import time
 from pathlib import Path
 
 from lab import Lab
@@ -96,6 +98,25 @@ podly cluster build --image network online'""", seconds=120), flush=True)
     assert "enforced" in oak.do("podly cluster workers")
     oak.do("podly cluster wait --timeout 60 test-build")
     assert oak.do("podly cluster logs --follow test-build") == "hello"
+
+    # Both names move on to a new image. Only then cleanup removes the old one.
+    clean = "podly cluster cleanup --older-than 0s --images --json"
+    images = lambda options: [row["id"] for row in json.loads(oak.do(f"{clean} {options}")) if row["image"]]
+    assert not images("--dry-run")
+    old = json.loads(oak.do("podly cluster status --json test-build"))["details"]["image"]
+    oak.do("""cd project && printf changed >game/marker
+cat >again <<'END'
+podman load -q -i image.tar
+podly cluster build --image game game
+podly cluster build --image second game
+END
+podly tmp --offline --cluster -- bash -eu again""", seconds=100)
+    time.sleep(1)
+    assert images("--dry-run") == [old]
+    assert images("--yes") == [old]
+    assert not images("--yes")
+    code, text = host.ask(f"cd project && podly cluster submit --image {old} --image-entrypoint", user="dev")
+    assert code == 1 and "unknown image" in text, text
 
     # Run the README sandbox session and the job examples in fresh projects.
     repo = Path(__file__).resolve().parents[2]

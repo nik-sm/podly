@@ -3073,6 +3073,9 @@ fn cleanup_requires_confirmation_and_preserves_logs_by_default() {
     assert_eq!(lab.run("s1", &["cluster", "cleanup", "--older-than", "1d", "--dry-run", "--json"]), "[]");
     let empty = "No files qualify for cleanup.";
     assert_eq!(lab.run("s1", &["cluster", "cleanup", "--older-than", "1d", "--dry-run"]), empty);
+    assert_eq!(lab.run("s1", &["cluster", "cleanup", "--older-than", "1d", "--images", "--dry-run"]), empty);
+    assert!(!lab.ask("s1", &["cluster", "cleanup", &id, "--images"]).status.success(), "images have no job ID");
+    assert_eq!(report[0]["image"], false);
     assert!(bulk(&["--yes"]).status.success());
     assert_eq!(lab.run("s1", &["cluster", "cleanup", "--older-than", "0s", "--dry-run"]), empty);
     let again = bulk(&["--dry-run", "--json"]);

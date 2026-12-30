@@ -153,6 +153,11 @@ fn copy(mut from: impl Read, mut to: impl Write) -> io::Result<Content> {
     }
 }
 
+#[cfg(test)]
+pub(super) fn content(bytes: &[u8]) -> Content {
+    copy(bytes, io::sink()).unwrap()
+}
+
 /// Files by their content, in a folder that one process uses.
 pub struct Files {
     folder: PathBuf,
@@ -735,10 +740,6 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
-
-    fn content(bytes: &[u8]) -> Content {
-        copy(bytes, io::sink()).unwrap()
-    }
 
     fn part(bytes: &[u8], from: u64, length: u64) -> Part {
         Part { content: content(bytes), from, length }

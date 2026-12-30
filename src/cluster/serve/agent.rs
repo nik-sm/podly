@@ -33,6 +33,7 @@ impl Service {
             | Request::Resolve { .. }
             | Request::Publish { .. }
             | Request::OlderThan { .. }
+            | Request::CleanImages { .. }
             | Request::Overview { .. }
             | Request::Workers
             | Request::List { .. }

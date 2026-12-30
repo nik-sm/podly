@@ -134,6 +134,11 @@ pub enum Request {
         dry_run: bool,
         shared: bool,
     },
+    /// Forget published images that nobody needs any more.
+    CleanImages {
+        age: u32,
+        dry_run: bool,
+    },
     /// Output of a job from this byte on.
     Read {
         job: String,
@@ -511,6 +516,7 @@ impl Service {
                 | Request::Cancel { .. }
                 | Request::OlderThan { .. }
                 | Request::Clean { .. }
+                | Request::CleanImages { .. }
                 | Request::SetLimit { .. }
                 | Request::Invite
                 | Request::Remove { .. } => member.role == Role::Admin,
@@ -642,6 +648,18 @@ impl Service {
                 Reply::CleanupPage(self.server.lock().older_than(age, &after, project, logs)?)
             }
             Request::Clean { job, dry_run, shared, logs } => self.clean(job, dry_run, shared, logs)?,
+            Request::CleanImages { age, dry_run } => {
+                // A submission checks its image before it commits the job.
+                let using = self.using.write();
+                let ids = self.server.lock().clean_images(age, project, &self.default_image, dry_run)?;
+                drop(using);
+                if !dry_run && !ids.is_empty() {
+                    // Another upload may just have found some of the files
+                    // here. The sweep leaves those for a day.
+                    self.clone().sweep(HashSet::new());
+                }
+                Reply::Ids(ids)
+            }
             Request::Cancel { job } => {
                 ensure!(
                     self.server.lock().cancel(&job)?,
