@@ -388,12 +388,12 @@ impl Files {
             let first = place.file_name();
             for file in fs::read_dir(place.path())? {
                 let file = file?;
-                let name = file.file_name();
-                let hash = if first == "new" { name } else { [first.as_os_str(), &name].into_iter().collect() };
+                // Keep the "new" prefix so a live digest protects only the complete file.
+                let key = format!("{}{}", first.display(), file.file_name().display());
                 // It may just have been completed.
                 let Ok(meta) = file.metadata() else { continue };
                 let age = meta.modified()?.elapsed().unwrap_or_default();
-                found.push((hash.to_string_lossy().into_owned(), file.path(), age, meta.len()));
+                found.push((key, file.path(), age, meta.len()));
             }
         }
         Ok(found)
@@ -403,9 +403,8 @@ impl Files {
     /// recent uploads for a day unless cleanup explicitly selected them.
     pub fn sweep(&self, needed: &HashSet<String>, old: Option<&HashSet<String>>) -> Result<u64> {
         let mut freed = 0;
-        for (hash, path, age, size) in self.all()? {
-            if !needed.contains(&hash)
-                && (old.is_none_or(|old| old.contains(&hash)) || age > Duration::from_secs(86_400))
+        for (key, path, age, size) in self.all()? {
+            if !needed.contains(&key) && (old.is_none_or(|old| old.contains(&key)) || age > Duration::from_secs(86_400))
             {
                 fs::remove_file(path)?;
                 super::step("erasing");
@@ -1047,6 +1046,28 @@ mod tests {
         fs::write(&path, "short").unwrap();
         upload.left.retain(|(place, _)| *place == 0);
         assert!(upload.step(|_, _| Ok(vec![])).unwrap_err().to_string().contains("changed while it was sent"));
+    }
+
+    #[test]
+    fn a_live_file_does_not_keep_a_duplicate_partial_upload() {
+        let (dir, files) = store();
+        let new = dir.path().join("files/new");
+        let full = [part(b"aged", 0, 4), part(b"live", 0, 4)];
+        let needed = full.iter().map(|part| part.content.hash.clone()).collect();
+        // A project finishes two files independently of the worker.
+        let prefixes = [part(b"aged", 0, 2), part(b"live", 0, 2), part(b"next", 0, 2)];
+        assert_eq!(files.put(&prefixes, b"agline").unwrap(), [2, 2, 2]);
+        assert_eq!(files.receive(&full, b"agedlive", Some("project")).unwrap(), [4, 4]);
+        let aged = new.join(content(b"aged").hash);
+        File::open(&aged).unwrap().set_modified(SystemTime::now() - Duration::from_secs(25 * 3600)).unwrap();
+
+        let cleanup = files.sweep(&needed, Some(&HashSet::new())).unwrap();
+        assert_eq!(files.have(&content(b"next")).unwrap(), 2);
+        assert_eq!(fs::read(new.join(content(b"live").hash)).unwrap(), b"li");
+        let restart = files.sweep(&needed, None).unwrap();
+        assert_eq!((cleanup, restart), (2, 4));
+        assert_eq!(fs::read_dir(new).unwrap().count(), 0);
+        assert_eq!(files.get(&full).unwrap(), b"agedlive");
     }
 
     #[test]

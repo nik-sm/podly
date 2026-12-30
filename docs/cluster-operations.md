@@ -172,7 +172,9 @@ Keep the shared filesystem mounted at a stable path while Podman creates contain
 
 The server pauses uploads when free space falls below the smaller of 5% of disk capacity and 20 GB. On the server host, preview old jobs across all projects with `podly cluster cleanup --older-than 7d --dry-run`. Collect any results you need, then replace `--dry-run` with `--yes`. The server removes references to the selected inputs and results, then deletes unused files in the background.
 
-If an upload stops before the server records the result, unreferenced files can remain until a later cleanup sweep finds them more than 24 hours old. To reclaim space sooner, restart the server with the original `PODLY_STATE_DIR` and settings. Uploads wait for the startup scan. Workers resend missing results. Clients may need to repeat interrupted uploads.
+If an upload stops before the server records the result, unreferenced files can remain until a later cleanup sweep finds them more than 24 hours old. Repeating cleanup on already cleaned jobs schedules no sweep.
+
+To reclaim space sooner, restart the server with the original `PODLY_STATE_DIR` and settings. Startup needs space for database writes. If the filesystem is full, free space outside Podly’s state directory or expand the filesystem first. Uploads wait for the startup scan. Workers resend missing results. Clients may need to repeat interrupted uploads.
 
 ## Retire a worker
 
