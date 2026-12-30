@@ -252,6 +252,7 @@ mod tests {
         let files = Files::open(&dir.path().join("files"), false).unwrap();
         let input = Some(Content { hash: "0".repeat(64), size: 1 });
         let spec = serde_json::to_string(&Spec {
+            bash: false,
             resources: Default::default(),
             shared_output_gb: None,
             script: String::new(),

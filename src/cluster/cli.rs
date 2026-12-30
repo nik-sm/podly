@@ -67,18 +67,21 @@ pub enum ClusterCommand {
     /// `worktree/`. What it writes to `output/` comes back to the server.
     /// Each job reserves 1 CPU and 4 GB RAM by default. Use --cpus and
     /// --ram-gb for parallel builds and larger computations.
+    #[command(group(clap::ArgGroup::new("source").required(true).args(["script","cmd"])))]
     #[command(after_help = "Examples:
   podly cluster submit --cmd 'echo hello'
   podly cluster submit --input data.csv ./run.py
   printf 'echo hello\\n' | podly cluster submit -
 
 Podly sends ./run.py as input/run.py and runs ./input/run.py in the job container.
-The script needs a shebang and execute permission. Use --cmd or - for shell text.")]
+The script needs a shebang and execute permission.
+For --cmd or -, the image needs Bash. Podly uses set -euo pipefail. A failed
+pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     Submit {
         #[command(flatten)]
         resources: Box<super::placement::Request>,
         /// Executable script to send, or - to read shell commands from standard input
-        #[arg(value_name = "SCRIPT", required_unless_present = "cmd", conflicts_with = "cmd")]
+        #[arg(value_name = "SCRIPT")]
         script: Option<PathBuf>,
         /// Shell command or script text
         #[arg(long, value_name = "COMMAND", allow_hyphen_values = true)]
@@ -383,6 +386,7 @@ impl Client {
                     is_new(folder)?;
                 }
                 let mut capture = Capture::default();
+                let bash = cmd.is_some() || script.as_deref() == Some(Path::new("-"));
                 let cmd = match (cmd, script) {
                     (Some(cmd), None) => cmd,
                     (None, Some(path)) if path == Path::new("-") => {
@@ -402,7 +406,8 @@ impl Client {
                     }
                 }
                 let id = id.map_or_else(names::job_id, Ok)?;
-                self.submit(&id, cmd, time_limit, capture, *resources)?;
+                let spec = Spec { script: cmd, bash, timeout: time_limit, resources: *resources, ..Default::default() };
+                self.submit(&id, spec, capture)?;
                 println!("{id}");
                 if let Some(folder) = collect {
                     stdout().flush()?;
@@ -488,18 +493,11 @@ impl Client {
 
     /// Send what the server does not have, and then the job. The server only
     /// accepts a job if it has all its files.
-    fn submit(
-        &mut self,
-        id: &str,
-        script: String,
-        timeout: Option<u32>,
-        mut capture: Capture,
-        resources: super::placement::Request,
-    ) -> Result<()> {
-        resources.check()?;
+    fn submit(&mut self, id: &str, mut spec: Spec, mut capture: Capture) -> Result<()> {
+        spec.resources.check()?;
         let list = tempfile::NamedTempFile::new()?;
-        let input = if capture.tree.0.is_empty() { None } else { Some(capture.save(list.path())?) };
-        let spec = serde_json::to_string(&Spec { resources, shared_output_gb: None, script, timeout, input })?;
+        spec.input = if capture.tree.0.is_empty() { None } else { Some(capture.save(list.path())?) };
+        let spec = serde_json::to_string(&spec)?;
         let request = Request::Submit { server: self.0.server.clone(), job: id.into(), spec };
         let mut upload = Upload::new(capture);
         for _ in 0..5 {

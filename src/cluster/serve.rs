@@ -855,6 +855,7 @@ mod tests {
 
     fn spec(input: Option<Content>) -> String {
         serde_json::to_string(&Spec {
+            bash: false,
             resources: Default::default(),
             shared_output_gb: None,
             script: String::new(),

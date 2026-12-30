@@ -33,10 +33,12 @@ use super::{
 pub(super) const LONGEST_OUTPUT: usize = 64 << 20;
 
 /// What a client asks for. It never becomes part of a command.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
     pub script: String,
+    #[serde(default)]
+    pub bash: bool,
     #[serde(default)]
     pub resources: super::placement::Request,
     /// In seconds.
@@ -110,7 +112,13 @@ impl Containers {
             files.unpack(tree, &folder.join("files"))?;
         }
         let guard = self.volume.as_ref().map(|v| v.prepare(&job.id, &job.server)).transpose()?.unwrap_or_default();
-        fs::write(folder.join("files/script"), guard + &spec.script)?;
+        let script = if spec.bash {
+            fs::write(folder.join("files/command"), &spec.script)?;
+            "command -v bash >/dev/null || { echo 'This job needs Bash in the image for --cmd or standard input.' >&2; exit 127; }\nexec bash -euo pipefail /job/command"
+        } else {
+            &spec.script
+        };
+        fs::write(folder.join("files/script"), guard + script)?;
         fs::create_dir(folder.join("files/output"))?;
         let mut lock = File::options().create_new(true).read(true).write(true).open(folder.join("lock"))?;
         lock.lock()?;
@@ -188,6 +196,7 @@ impl Containers {
     pub fn check(&self) -> Result<()> {
         let id = format!("check-{}", super::digest(super::secret()?.as_bytes()));
         let spec = serde_json::to_string(&Spec {
+            bash: false,
             shared_output_gb: None,
             resources: super::placement::Request { ram_gb: 1, ..Default::default() },
             script: if self.enforced { format!("{LIMIT_CHECK}\n{CHECK}") } else { CHECK.into() },

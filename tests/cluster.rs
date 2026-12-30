@@ -1019,3 +1019,20 @@ fn saved_worker_resources_and_job_requests_control_real_jobs() {
     assert_eq!(fs::read_to_string(lab.path("second/resources")).unwrap(), "1 3\n");
     assert_eq!(lab.status("s1", "large").unwrap().state, "queued");
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn an_inline_build_cannot_hide_a_failure_behind_an_echo_or_pipe() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 2, "");
+    for (name, text) in [("pipe", "false | cat"), ("failed", "false"), ("unset", "echo $PODLY_MISSING_VALUE")] {
+        lab.run(
+            "s1",
+            &["cluster", "submit", "--id", &lab.id(name), "--cmd", &format!("{text}\necho wrong >output/success")],
+        );
+        assert_eq!(lab.collect("s1", name, name).status.code(), Some(1));
+        assert!(!lab.path(name).join("success").exists());
+    }
+}
