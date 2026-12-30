@@ -423,8 +423,8 @@ pub struct Submission {
     /// End the job after a duration such as 90s, 30m, 4h or 2d. Jobs have no time limit by default
     #[arg(long, value_name = "TIME",value_parser=seconds)]
     time_limit: Option<u32>,
-    /// Repeat a submission that got no answer
-    #[arg(long)]
+    /// Repeat an unanswered submission on the original server. Copy the full value from the error.
+    #[arg(long, value_name = "JOB_ID@SERVER_ID")]
     id: Option<String>,
 }
 
@@ -934,6 +934,18 @@ impl Client {
     }
 
     fn queue(&mut self, old: Option<String>, options: Submission) -> Result<i32> {
+        let id = if let Some(value) = &options.id {
+            let (id, origin) =
+                value.split_once('@').context("repeat the full --id JOB_ID@SERVER_ID from the original error")?;
+            super::check_id(id)?;
+            ensure!(
+                origin == self.0.server,
+                "job {id} was submitted to another server and may have run there. Check the original server"
+            );
+            id.to_owned()
+        } else {
+            names::job_id()?
+        };
         if let Some(folder) = &options.collect {
             is_new(folder)?;
         }
@@ -1060,7 +1072,7 @@ impl Client {
         }
         spec.resources.check()?;
         super::after::check_names(&spec.after, &capture.tree)?;
-        let retry = options.id.as_ref().is_some_and(|id| self.lookup(id).is_ok());
+        let retry = options.id.is_some() && self.lookup(&id).is_ok();
         if !retry || options.dry_run {
             let info = inspect::Preview::new(&spec.resources, &capture.tree, self.workers()?);
             let problem = info.problem();
@@ -1078,7 +1090,6 @@ impl Client {
                 return Ok(0);
             }
         }
-        let id = options.id.map_or_else(names::job_id, Ok)?;
         self.submit(&id, spec, capture)?;
         if options.wait {
             eprintln!("{id}");
@@ -1135,12 +1146,17 @@ impl Client {
         let request = Request::Submit { server: self.0.server.clone(), job: id.into(), spec };
         let mut upload = Upload::new(capture);
         for _ in 0..5 {
-            let answer = self.ask(&request).with_context(|| {
-                format!("job {id} may exist or not. Check the status, or repeat this with --id {id}")
-            })?;
-            match answer.0 {
-                Reply::Done => return Ok(()),
-                Reply::Missing => {}
+            match ask(&mut self.0, &request, &[]) {
+                Err(e) if e.is::<super::link::Unanswered>() => {
+                    bail!(
+                        "{e:#}. Submission of job {id} is uncertain. Check podly cluster status {id}, or repeat the same command with --id {id}@{}",
+                        self.0.server
+                    );
+                }
+                Err(e) => return Err(e),
+                Ok((Reply::Refused(why), _)) => bail!("{why}"),
+                Ok((Reply::Done, _)) => return Ok(()),
+                Ok((Reply::Missing, _)) => {}
                 _ => bail!("unexpected answer"),
             }
             self.send(&mut upload)?;

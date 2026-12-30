@@ -52,7 +52,7 @@ image_id=$(podly cluster build --image game game)
 test "$image_id" = "$(podly cluster build --image second game)"
 podly cluster build --target export --output type=local,dest=./artifacts game
 test "$(cat artifacts/test)" = hello
-podly cluster submit --force --id test-build --image "$image_id" --image-entrypoint
+podly cluster submit --force --id test-build@"$(cat /run/podly-cluster/server)" --image "$image_id" --image-entrypoint
 END
 """)
     print(oak.do("cd project && podly tmp --offline --cluster -- bash run", seconds=100), flush=True)

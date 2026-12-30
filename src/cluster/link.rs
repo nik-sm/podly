@@ -265,6 +265,16 @@ fn reach(member: &mut Membership) -> Result<Link> {
     Err(anyhow!("cannot reach the server at {}", problems.join(", ")))
 }
 
+/// The request was sent, but the client has no definitive answer.
+#[derive(Debug)]
+pub(super) struct Unanswered;
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no reply from the server")
+    }
+}
+
 /// Ask the server that this machine belongs to.
 pub fn ask<Q: Serialize, R: DeserializeOwned>(
     member: &mut Membership,
@@ -278,12 +288,12 @@ pub fn ask<Q: Serialize, R: DeserializeOwned>(
             std::os::unix::net::UnixStream::connect(path).context("cannot reach this project's cluster socket")?;
         let mut caller = Caller::local(stream)?;
         caller.answer(request, body)?;
-        return caller.request(true);
+        return caller.request(true).context(Unanswered);
     }
     let mut link = reach(member)?;
     link.get_mut().write_all(format!("{}\n", member.token).as_bytes())?;
     send(&mut link, request, body)?;
-    receive(&mut link, LONGEST)
+    receive(&mut link, LONGEST).context(Unanswered)
 }
 
 /// Somebody who connected to this server.

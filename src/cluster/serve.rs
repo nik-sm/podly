@@ -570,6 +570,8 @@ impl Service {
                 Reply::Done
             }
             Request::Submit { server, job, spec } => {
+                ensure!(server == self.key.id, "job belongs to another server");
+                super::check_id(&job)?;
                 let _using = self.using.read();
                 let mut settings: Spec = serde_json::from_str(&spec).context("cannot understand the job")?;
                 settings.resources.check()?;

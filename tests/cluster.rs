@@ -84,8 +84,17 @@ exec {podman} \"$@\"
         command
             .env("PODLY_STATE_DIR", self.path(machine))
             .env("PATH", format!("{}:{path}", self.path("bin").display()))
-            .env_remove("PODLY_CRASH")
-            .args(args);
+            .env_remove("PODLY_CRASH");
+        // Fixed test IDs stand in for the tokens in unanswered submissions.
+        for (index, arg) in args.iter().enumerate() {
+            if index > 0 && args[index - 1] == "--id" && !arg.contains('@') {
+                let file = self.path(machine).join("cluster/client/server.json");
+                let member: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+                command.arg(format!("{arg}@{}", member["server"].as_str().unwrap()));
+            } else {
+                command.arg(arg);
+            }
+        }
         command
     }
 
@@ -1404,7 +1413,7 @@ fn two_real_sandboxes_only_control_their_own_jobs() {
         test ! -w /run/podly-cluster/server
         echo private >file
         podly cluster workers --json
-        podly cluster submit --force --id {id} --input file --collect result --cmd 'cat input/file >output/from-agent'
+        podly cluster submit --force --id {id}@"$(cat /run/podly-cluster/server)" --input file --collect result --cmd 'cat input/file >output/from-agent'
         test "$(cat result/from-agent)" = private
         podly cluster status {id}
     "#
@@ -1637,4 +1646,30 @@ fn lost_inputs_do_not_block_cleanup_or_leave_file_consumers_waiting() {
     assert!(present());
     lab.run("s2", &["cluster", "cleanup", &new]);
     wait("new result deleted", || (!present()).then_some(()));
+}
+
+#[test]
+fn retry_advice_is_only_for_a_lost_reply_and_names_the_original_server() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "submitted");
+    let submit = ["cluster", "submit", "--force", "--cmd", "true"];
+    let out = lab.ask("s1", &submit);
+    assert!(!out.status.success());
+    lab.crashed("s1");
+    let diagnostic = String::from_utf8(out.stderr).unwrap();
+    let token = diagnostic.split_once("--id ").unwrap().1.trim();
+    let (id, _) = token.split_once('@').unwrap();
+    let retry = [&submit[..], &["--id", token]].concat();
+    lab.serve("s2", "");
+    let rejected = lab.ask("s2", &retry);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("another server"));
+    assert!(!lab.command("s2", &submit).args(["--id", id]).output().unwrap().status.success());
+    assert!(!lab.ask("s2", &["cluster", "status", id]).status.success());
+    lab.serve("s1", "");
+    assert_eq!(lab.run("s1", &retry), id);
+    let out = lab.ask("s1", &[&submit[..], &["--after", "absent"]].concat());
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(error.contains("unknown upstream") && !error.contains("--id"), "{error}");
 }

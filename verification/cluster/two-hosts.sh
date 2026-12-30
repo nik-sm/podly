@@ -98,7 +98,8 @@ test "$rc" = 1
 test "$(cat "$failed/saved")" = partial
 cluster cleanup --dry-run --older-than 0s
 cluster cleanup --yes --older-than 0s --logs
-cluster submit --id test-complete --cmd true
+origin=$(sed -n 's/.*"server":"\([a-f0-9]*\)".*/\1/p' "$PODLY_STATE_DIR/cluster/client/server.json")
+cluster submit --id "test-complete@$origin" --cmd true
 cluster wait --timeout 120 test-complete
 offline() { ! cluster workers | grep -q ready && ! cluster workers | grep -q online; }
 wait_for 45 offline
