@@ -10,13 +10,19 @@ Init ==
     /\ mode = "run" /\ state = [j \in Jobs |-> "queued"]
     /\ supervisor = TRUE /\ pending = FALSE
     /\ late = FALSE /\ canceled = FALSE
-Stop ==
-    /\ mode = "run" /\ mode' \in {"cancel","drain"}
+\* A non-waiting stop records the request; capacity may still be on offer.
+Request ==
+    /\ mode = "run" /\ mode' \in {"requestCancel","requestDrain"}
     /\ UNCHANGED <<state,late,canceled,pending,supervisor>>
+Stop ==
+    /\ mode \in {"requestCancel","requestDrain"}
+    /\ mode' = IF mode = "requestCancel" THEN "cancel" ELSE "drain"
+    /\ UNCHANGED <<state,late,canceled,pending,supervisor>>
+Offering == mode \in {"run","requestCancel","requestDrain"}
 Grant(j) ==
-    /\ state[j] = "queued" /\ (mode = "run" \/ Fault = "late")
+    /\ state[j] = "queued" /\ (Offering \/ Fault = "late")
     /\ state' = [state EXCEPT ![j] = "inTransit"]
-    /\ late' = (mode # "run") /\ UNCHANGED <<mode,canceled,pending,supervisor>>
+    /\ late' = ~Offering /\ UNCHANGED <<mode,canceled,pending,supervisor>>
 Receive(j) ==
     /\ supervisor /\ state[j] = "inTransit"
     /\ state' = [state EXCEPT ![j] = "granted"]
@@ -65,7 +71,7 @@ Delayed ==
     /\ pending /\ pending' = FALSE
     /\ late' = (late \/ (mode # "run" /\ Fault = "stale"))
     /\ UNCHANGED <<state,mode,canceled,supervisor>>
-Next == Crash \/ Offer \/ Delayed \/ Boot \/ Resume \/ Stop \/ Quit \/ \E j \in Jobs : Grant(j) \/ Receive(j) \/ Refuse(j) \/ Start(j) \/ End(j)
+Next == Crash \/ Offer \/ Delayed \/ Request \/ Boot \/ Resume \/ Stop \/ Quit \/ \E j \in Jobs : Grant(j) \/ Receive(j) \/ Refuse(j) \/ Start(j) \/ End(j)
 Spec == Init /\ [][Next]_vars
 Safe == ~late /\ ~canceled /\ (mode = "stopped" => Done)
 =============================================================================

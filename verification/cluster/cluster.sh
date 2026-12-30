@@ -67,7 +67,7 @@ for fault in late cancel early restart stale unlocked localOnly; do
     run_tlc Drain Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Workspace Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
-for fault in overlap reuse failed forgetRecovered; do
+for fault in overlap reuse failed forgetRecovered partial; do
     run_tlc Workspace Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Affinity Spec 'INVARIANT Safe
