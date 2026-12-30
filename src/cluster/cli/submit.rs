@@ -38,7 +38,8 @@ impl Client {
             };
             spec.image = Some(id);
         }
-        for path in &spec.required {
+        for path in &mut spec.required {
+            *path = path.trim_start_matches("./").to_owned();
             ensure!(crate::cluster::after::relative(path), "expected a file name relative to output/");
             if let Some(relative) = path.strip_prefix("output/") {
                 notice(format_args!(

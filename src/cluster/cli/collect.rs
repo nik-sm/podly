@@ -133,10 +133,11 @@ impl Client {
             let wanted = |path: &str, name: &str| {
                 path.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
             };
-            for name in only {
-                ensure!(tree.0.contains_key(name.trim_end_matches('/')), "the job left no `{name}`");
+            let on_the_way: Vec<_> =
+                only.iter().map(|name| name.trim_start_matches("./").trim_end_matches('/')).collect();
+            for &name in &on_the_way {
+                ensure!(tree.0.contains_key(name), "the job left no `{name}`");
             }
-            let on_the_way: Vec<_> = only.iter().map(|name| name.trim_end_matches('/')).collect();
             tree.0.retain(|path, _| on_the_way.iter().any(|name| wanted(path, name) || wanted(name, path)));
         }
         // A worker made this list. Do not follow it out of the folder.

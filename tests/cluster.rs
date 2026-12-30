@@ -937,6 +937,33 @@ fn files_travel_with_a_job_and_back() {
     assert!(lab.collect("s1", "closed", "reopened").status.success());
     assert_eq!(contents(&lab.path("reopened")), names(&[("test", "contents\n")]));
 
+    let nested = lab.run(
+        "s1",
+        &[
+            "cluster",
+            "submit",
+            "--cmd",
+            "mkdir output/output; echo ok >output/output/foo",
+            "--require-output",
+            "./output/foo",
+        ],
+    );
+    let dest = lab.path("nested");
+    lab.run("s1", &["cluster", "collect", &nested, dest.to_str().unwrap(), "--only", "./output/foo"]);
+    assert_eq!(fs::read(dest.join("output/foo")).unwrap(), b"ok\n");
+    lab.run(
+        "s1",
+        &[
+            "cluster",
+            "submit",
+            "--after",
+            &format!("{nested}/output/foo:result"),
+            "--cmd",
+            "grep -qx ok input/result",
+            "--wait",
+        ],
+    );
+
     // A partial collection preserves a relative link. The caller chooses
     // whether to download its target, which might be a large directory.
     submit(&lab, "links", "mkdir output/bin; echo app >output/bin/app; ln -s bin/app output/latest");

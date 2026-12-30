@@ -30,7 +30,7 @@ impl FromStr for After {
             None => (None, None),
             Some(rest) => {
                 let (file, name) = rest.split_once(':').map_or((rest, None), |(file, name)| (file, Some(name)));
-                let file = file.trim_end_matches('/');
+                let file = file.trim_start_matches("./").trim_end_matches('/');
                 ensure!(relative(file), "name a path relative to output/ for --after");
                 ensure!(
                     name.is_none_or(|n| relative(n) && !n.contains('/')),
@@ -114,7 +114,7 @@ fn paths_and_names_are_unambiguous() {
     for bad in ["", "id/../x", "id//x", "id/x:dir/y", "id/x:", "id/x:..", "id/a:x:y"] {
         assert!(bad.parse::<After>().is_err(), "{bad}");
     }
-    assert!("id/output/x".parse::<After>().is_ok());
+    assert_eq!("id/./output/x".parse::<After>().unwrap(), "id/output/x".parse().unwrap());
     let dep: After = "one/app/bin:renamed".parse().unwrap();
     assert_eq!(dep.target(), Some("renamed"));
     assert_eq!(String::from(dep.clone()), "one/app/bin:renamed");
