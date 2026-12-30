@@ -256,10 +256,13 @@ impl Files {
         };
         let have = file.metadata()?.len();
         // A complete partial file may have survived a crash before verification.
-        if have != *from && have != content.size {
+        let bytes = if have == *from {
+            bytes
+        } else if have == content.size {
+            &[]
+        } else {
             return Ok(have);
-        }
-        let bytes = if have == content.size && have != *from { &[] } else { bytes };
+        };
         let now = have + bytes.len() as u64;
         ensure!(now <= content.size, "{} is longer than it should be", content.hash);
         file.write_all(bytes)?;
@@ -284,7 +287,7 @@ impl Files {
     }
 
     pub fn get(&self, parts: &[Part]) -> Result<Vec<u8>> {
-        ensure!(parts.iter().map(|part| part.length).sum::<u64>() <= PIECE, "this is too much at once");
+        ensure!(parts.iter().fold(0u64, |n, part| n.saturating_add(part.length)) <= PIECE, "this is too much at once");
         let mut bytes = Vec::new();
         for part in parts {
             let mut file = File::open(self.place(&part.content)?).context("the server does not have this file")?;
@@ -703,6 +706,7 @@ mod tests {
         assert!(files.put(&[part(b"x", 0, 1)], b"xy").is_err() && files.put(&[part(b"x", 0, 1)], b"").is_err());
         let much = |length| Part { content: whole.clone(), from: 0, length };
         assert!(files.get(&[much(PIECE), much(1)]).unwrap_err().to_string().contains("too much"));
+        assert!(files.get(&[much(u64::MAX), much(1)]).unwrap_err().to_string().contains("too much"));
     }
 
     #[test]
@@ -731,6 +735,12 @@ mod tests {
         let (dir, files) = store();
         let new = dir.path().join("files/new");
         let (good, bad) = (content(b"good"), content(b"bad!"));
+        let partial = |c: &Content| new.join(format!("project-{}-{}", c.hash, c.size));
+        fs::write(partial(&good), "good").unwrap();
+        fs::write(partial(&bad), "good").unwrap();
+        assert_eq!(files.receive(&[part(b"good", 0, 4)], b"good", Some("project")).unwrap(), [4]);
+        assert!(files.receive(&[part(b"bad!", 0, 4)], b"bad!", Some("project")).is_err());
+        fs::remove_file(files.place(&good).unwrap()).unwrap();
         fs::write(new.join(&good.hash), "good").unwrap();
         fs::write(new.join(&bad.hash), "good").unwrap();
         assert_eq!((files.have(&good).unwrap(), files.have(&bad).unwrap()), (4, 0));
