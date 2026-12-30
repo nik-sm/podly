@@ -122,14 +122,18 @@ fn cache(folder: &Path, key: &str) -> Result<PathBuf> {
     Ok(worker.join("workspaces").join(key))
 }
 
-// The disk check and an incoming job may both want the same directory.
-// Only the winner of the rename may enter it.
-fn take(from: &Path, to: &Path) -> Result<bool> {
-    match fs::rename(from, to) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+// A build and disk cleanup can race for one idle workspace. Only a
+// missing entry is expected when the other process wins the rename.
+fn if_present<T>(result: std::io::Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+fn take(from: &Path, to: &Path) -> Result<bool> {
+    Ok(if_present(fs::rename(from, to))?.is_some())
 }
 
 pub(super) fn make_room(worker: &Path, full: impl Fn() -> Result<bool>) -> Result<()> {
@@ -142,10 +146,8 @@ pub(super) fn make_room(worker: &Path, full: impl Fn() -> Result<bool>) -> Resul
     let mut idle = Vec::new();
     for entry in fs::read_dir(root)? {
         let path = entry?.path();
-        match path.symlink_metadata() {
-            Ok(meta) => idle.push((meta.modified()?, path)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        if let Some(meta) = if_present(path.symlink_metadata())? {
+            idle.push((meta.modified()?, path));
         }
     }
     idle.sort_unstable();
@@ -175,6 +177,11 @@ fn disk_pressure_reclaims_the_oldest_idle_build_first() -> Result<()> {
     assert!(new.exists());
     assert!(!old.exists());
     assert!(!take(&old, &dir.join("jobs"))?);
+    assert!(if_present(old.symlink_metadata())?.is_none());
+    let file = dir.join("file");
+    fs::write(&file, [])?;
+    assert!(take(&new, &file).is_err());
+    assert!(if_present(file.join("child").symlink_metadata()).is_err());
     assert!(take(&new, &dir.join("jobs"))?);
     make_room(dir, || Ok(true))?;
     assert!(dir.join("jobs").exists());
