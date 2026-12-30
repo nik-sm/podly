@@ -27,6 +27,8 @@ Test sandboxes and networking on a host with rootless Podman and internet access
 PODLY_BIN="$PWD/target/debug/podly" ./selftest.sh    # test a particular binary
 ```
 
+For each review finding, first look for a simpler way to meet the specification. Remove unnecessary behavior. For a required behavior, check whether a TLA+ model can express the failure. Add a Rust regression test when possible. Use the real CLI for observable behavior and the crash tests for interrupted operations.
+
 Before you change the rules for starting jobs, read `verification/cluster/README.md`, and change the model first. Then run all of these.
 
 ```sh
