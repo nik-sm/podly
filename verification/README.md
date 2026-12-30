@@ -4,8 +4,8 @@ The cluster models check that a job starts at most once and that the reported ou
 
 | Check | Coverage |
 |---|---|
-| [Model of the cluster](cluster/README.md) in TLA+, checked with TLC | Every order of crashes, delays and lost replies, for two workers and two servers |
-| [Rust test](../src/cluster/tests.rs) of every state | The real rules and SQLite must reach the same number of states as the main model. Equal counts cannot establish that every transition agrees |
+| [Models of the cluster](cluster/README.md) in TLA+, checked with TLC | Every order of crashes, delays and lost replies for one job, and every order of requests for up to four jobs that depend on each other |
+| Rust tests of [one job](../src/cluster/tests.rs) and of [several jobs](../src/cluster/serve/supply.rs) | The real server with SQLite takes the same steps. For one job the numbers of states and transitions must agree. For several jobs every transition must be the same |
 | [Crash tests](../tests/cluster.rs) | Real processes and containers, killed at each step and at random moments |
 | `cargo mutants` | The tool changes one expression at a time and reports changes that the tests miss |
 | [Virtual machines](machines/test.py) | Three complete Linux systems. Real network file systems, cut cables and power failures at random moments |
@@ -17,7 +17,7 @@ Run the model from the repository root on Linux x86-64. The script downloads its
 ./verification/check.sh
 ```
 
-`cluster/cluster.sh` lists all cases. Some cases disable one rule. TLC must find the expected counterexample for each disabled rule.
+`cluster/cluster.sh`, `cluster/supply.sh` and `cluster/others.sh` list all cases. Some cases disable one rule. TLC must find the expected counterexample for each disabled rule.
 
 The virtual machines need x86-64 Linux with rootless Podman. They are slow without `/dev/kvm`. If QEMU is missing, the script downloads Debian's into `target/machines`.
 

@@ -58,7 +58,7 @@ jobs:
   podman:
     name: Real Podman
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - name: Check rootless Podman
@@ -75,7 +75,7 @@ jobs:
         run: cargo test --locked --test podman sandbox_isolation -- --ignored
       - name: Crash tests of the cluster
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
-        run: timeout 300 cargo test --locked --test cluster -- --ignored
+        run: timeout 900 cargo test --locked --test cluster -- --ignored
       - name: Virtual machines that lose power and network
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         run: |

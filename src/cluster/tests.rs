@@ -3,7 +3,7 @@
 //! messages arrive late, again or never. An old server never stops.
 //!
 //! `verification/cluster/Cluster.tla` describes the same cluster. TLC must find
-//! the same number of states. Equal counts alone cannot prove equal transitions.
+//! the same number of states and of transitions between them.
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, params};
@@ -312,30 +312,33 @@ fn check(w: &World, real: &Real, workers: usize) {
     }
 }
 
-fn explore(workers: usize, tokens: usize) -> usize {
+/// States, and transitions between different ones.
+fn explore(workers: usize, tokens: usize) -> String {
     let mut real = Real { records: vec![None], answers: HashMap::new() };
     let mut seen = HashSet::from([World::default()]);
     let mut open = vec![World::default()];
+    let mut transitions = 0;
     while let Some(w) = open.pop() {
         check(&w, &real, workers);
-        for after in steps(&w, &mut real, workers, tokens) {
+        let next: HashSet<_> = steps(&w, &mut real, workers, tokens).into_iter().filter(|after| *after != w).collect();
+        transitions += next.len();
+        for after in next {
             for s in 0..SERVERS.len() {
                 let end = real.end(w.servers[s]);
                 assert!(end.is_none() || end == real.end(after.servers[s]), "a server took back an end: {w:?}");
             }
-            if after != w && seen.insert(after) {
+            if seen.insert(after) {
                 open.push(after);
             }
         }
     }
-    seen.len()
+    format!("{} states, {transitions} transitions", seen.len())
 }
 
-/// What TLC counted. `verification/check.sh cluster` compares the same file.
-fn expected(line: &str) -> usize {
+/// What TLC counted. `verification/check.sh` compares the same file.
+fn expected(setup: &str) -> &'static str {
     let all = include_str!("../../verification/cluster/states.txt");
-    let count = all.lines().find_map(|l| l.strip_prefix(line)?.strip_suffix(" states")).unwrap();
-    count.parse().unwrap()
+    all.lines().find_map(|line| line.strip_prefix(setup)).unwrap()
 }
 
 #[test]
@@ -636,8 +639,8 @@ fn replacement_chain_keeps_place_and_never_redirects_a_started_job() -> anyhow::
     assert_eq!(s.latest("a")?.id, "newer");
     assert!(s.replace(me, "bad", "a", &spec("")).is_err());
     assert!(s.replace(me, "bad", "newer", &spec("a")).is_err());
-    assert!(s.check_cleanup("newer").is_err());
-    assert!(s.check_cleanup("a").is_ok());
+    assert!(s.check_cleanup(&s.store.get("newer")?.unwrap()).is_err());
+    assert!(s.check_cleanup(&s.store.get("a")?.unwrap()).is_ok());
     let waiting = spec("c");
     assert_eq!(s.pending(&waiting.after, None)?, Some(Waiting("newer".into())));
     s.add("node", "oak", Role::Machine)?;
@@ -674,9 +677,9 @@ fn replacement_chain_keeps_place_and_never_redirects_a_started_job() -> anyhow::
     assert_eq!(s.pending(&spec("a/file").after, None)?, Some(Blocked("fixed".into())));
     s.grant("d", "node")?;
     s.remove("oak")?;
-    assert!(s.check_cleanup("c").is_err());
+    assert!(s.check_cleanup(&s.store.get("c")?.unwrap()).is_err());
     s.replace(me, "explicit", "d", &spec(""))?;
-    s.check_cleanup("c")?;
+    s.check_cleanup(&s.store.get("c")?.unwrap())?;
     assert_eq!(s.latest("d")?.id, "explicit");
     assert!(s.store.get("d")?.unwrap().canceled);
     Ok(())
@@ -831,7 +834,7 @@ fn recovered_consumers_cannot_hold_files_and_replayed_reports_preserve_history()
         ..Default::default()
     })?;
     s.store.put(&old)?;
-    s.check_cleanup("first")?;
+    s.check_cleanup(&Job { id: "first".into(), end: Some(End::canceled()), worker: None, ..old.clone() })?;
     for name in ["first", "second"] {
         s.submit(SERVERS[1], name, "{}")?;
         s.cancel(name)?;
@@ -1060,6 +1063,23 @@ fn removal_blocks_existing_grants_as_producers_but_never_rewrites_their_inputs()
     finish(&mut s, "new")?;
     assert!(s.pending(&spec.after, None)?.is_none());
     assert_eq!(s.sources("held")?, [("current".into(), list)]);
-    assert!(s.check_cleanup("current").is_err());
+    assert!(s.check_cleanup(&s.store.get("current")?.unwrap()).is_err());
+    Ok(())
+}
+
+#[test]
+fn programs_read_the_cause_and_people_read_the_message() -> Result<()> {
+    assert_eq!(End::exited(0).outcome, Outcome::Succeeded);
+    assert_eq!(End::exited(7), End::failed(Cause::Exited(7), "exit code 7"));
+    assert_eq!(Cause::Exited(7).name(), "exited");
+    let causes = [Cause::Canceled, Cause::TimedOut, Cause::MissingOutput, Cause::MissingDependency, Cause::Other];
+    for cause in causes {
+        // The status shows the same names that the database contains.
+        assert_eq!(serde_json::to_string(&cause)?, format!("\"{}\"", cause.name()));
+    }
+    let end = End { logs: "stdout: cut".into(), ..End::exited(7) };
+    assert_eq!(end.text().to_string(), "exit code 7, stdout: cut");
+    assert_eq!(End::exited(7).text().to_string(), "exit code 7");
+    assert!(Message::default().is_empty() && !end.logs.is_empty());
     Ok(())
 }

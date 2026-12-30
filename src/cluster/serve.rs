@@ -839,18 +839,9 @@ impl Service {
 
     fn clean(self: &Arc<Self>, job: String, dry_run: bool, shared: bool, remove_logs: bool) -> Result<Reply> {
         let known = self.server.lock().store().get(&job)?.with_context(|| format!("there is no job {job}"))?;
-        let end = known.end.as_ref().with_context(|| format!("job {job} is not over. Cancel it first"))?;
-        let check = |server: &Server| {
-            ensure!(
-                end.outcome == super::Outcome::NotStarted
-                    || server.results(&job)?.is_some()
-                    || !server.has_owner(&known)?,
-                "job {job} has ended but the worker has not finished sending logs and results. Retry cleanup after delivery"
-            );
-            server.check_cleanup(&job)
-        };
+        ensure!(known.end.is_some(), "job {job} is not over. Cancel it first");
         if shared {
-            check(&self.server.lock())?;
+            self.server.lock().check_cleanup(&known)?;
         }
         // Never hold the server lock while accessing a network file system.
         let shared =
@@ -859,7 +850,7 @@ impl Service {
         let _using = self.using.read();
         let mut server = self.server.lock();
         // Recheck under the commit lock. The worker may have rejoined.
-        check(&server)?;
+        server.check_cleanup(&known)?;
         let logs = remove_logs && !server.logs_deleted(&job)?;
         let lists = server.lists(Some(&job))?;
         let present = !lists.is_empty() || server.results(&job)?.is_none();
@@ -1332,5 +1323,7 @@ impl Server {
     }
 }
 
+#[cfg(test)]
+mod supply;
 #[cfg(test)]
 mod tests;

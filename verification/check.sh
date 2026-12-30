@@ -4,7 +4,7 @@ set -eu
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 root=$(dirname "$0")
-cp "$root"/cluster/*.tla "$root"/cluster/cluster.sh "$root"/cluster/states.txt "$work"
+cp "$root"/cluster/*.tla "$root"/cluster/cluster.sh "$root"/cluster/supply.sh "$root"/cluster/others.sh "$root"/cluster/graph.py "$root"/cluster/states.txt "$work"
 cd "$work"
 
 curl -fsSL -o jre.tar.gz \
@@ -29,10 +29,10 @@ CHECK_DEADLOCK FALSE
 $property
 CFG
     # TLC's default directory names can collide between runs in the same second.
-    states=$(mktemp -d "$work/states.XXXXXX")
+    states=$(mktemp -d ./states.XXXXXX)
     status=0
-    jre/bin/java -Djava.io.tmpdir="$work" -XX:+UseParallelGC -Xmx128m -jar tla2tools.jar \
-        -workers "${workers:-1}" -metadir "$states" -difftrace "$module.tla" > log 2>&1 || status=$?
+    ../jre/bin/java -Djava.io.tmpdir="$PWD" -XX:+UseParallelGC -Xmx128m -jar ../tla2tools.jar \
+        -workers "${workers:-1}" -metadir "$states" -difftrace ${dump:-} "$module.tla" > log 2>&1 || status=$?
 
     case "$expected" in
         0)  message="Model checking completed. No error has been found." ;;
@@ -56,4 +56,24 @@ CFG
     fi
 }
 
-. ./cluster.sh
+# The Rust tests read the same lines and must find as much, or exactly the same.
+says() {
+    grep -Fxq "$1" states.txt || { echo "states.txt does not say $1" >&2; exit 1; }
+}
+found() {
+    sed -n 's/^[0-9]* states generated, \([0-9]*\) distinct states found, 0 states left on queue\.$/\1 states/p' log
+}
+
+# Each part has its own folder, so they can run side by side.
+for part in cluster supply others; do
+    mkdir "$part"
+    cp ./*.tla ./*.sh graph.py states.txt "$part"
+    (cd "$part" && . "./$part.sh") > "$part.log" 2>&1 &
+    eval "$part=$!"
+done
+result=0
+for part in cluster supply others; do
+    eval "wait \$$part" || { result=1; echo "$part failed" >&2; }
+    cat "$part.log"
+done
+exit "$result"

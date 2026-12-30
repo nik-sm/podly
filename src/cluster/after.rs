@@ -290,13 +290,20 @@ impl Server {
             .collect()
     }
 
-    pub fn check_cleanup(&self, id: &str) -> Result<()> {
+    /// Whether nobody needs the files of a job that is over any more.
+    pub fn check_cleanup(&self, known: &Job) -> Result<()> {
+        let id = &known.id;
+        let ran = known.end.as_ref().is_none_or(|end| end.outcome != Outcome::NotStarted);
+        ensure!(
+            !ran || self.results(id)?.is_some() || !self.has_owner(known)?,
+            "job {id} has ended but the worker has not finished sending logs and results. Retry cleanup after delivery"
+        );
         for job in self.store.open_jobs()? {
             if job.server != self.id || job.canceled || job.spec.is_empty() {
                 continue;
             }
             for (index, dep) in serde_json::from_str::<Spec>(&job.spec)?.after.iter().enumerate() {
-                if dep.target().is_some() && self.producer(&job, index, &dep.job)? == id {
+                if dep.target().is_some() && self.producer(&job, index, &dep.job)? == *id {
                     anyhow::bail!("job {} still needs files of {id}", job.id)
                 }
             }

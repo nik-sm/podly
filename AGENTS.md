@@ -27,12 +27,15 @@ Test sandboxes and networking on a host with rootless Podman and internet access
 PODLY_BIN="$PWD/target/debug/podly" ./selftest.sh    # test a particular binary
 ```
 
-For each review finding, first look for a simpler way to meet the specification. Remove unnecessary behavior. For a required behavior, check whether a TLA+ model can express the failure. Add a Rust regression test when possible. Use the real CLI for observable behavior and the crash tests for interrupted operations.
+For each review finding, name the rule that the program breaks. Fix the rule for every case, not only for the reported one. First look for a simpler way to meet the specification, and remove unnecessary behavior. Never decide anything by the words of a message. Add a field instead. Add a Rust regression test. Use the real CLI for observable behavior and the crash tests for interrupted operations.
+
+Rules for dependencies, replacement, worker removal, cleanup and recovery belong in `verification/cluster/Supply.tla`. The tests compare every transition of that model with the real server. Avoid new models that no test compares with the code.
 
 Before you change the rules for starting jobs, read `verification/cluster/README.md`, and change the model first. Then run all of these.
 
 ```sh
 cargo test --locked --lib cluster::                 # the rules, in every state of a small cluster
+cargo test --release --locked --lib serve::supply -- --ignored --test-threads=1    # the rules, in larger clusters
 cargo test --locked --test cluster -- --ignored --test-threads=2   # real containers and crashes
 ./verification/check.sh                             # the model
 cargo mutants -j 4                                  # does a test notice each small mistake?

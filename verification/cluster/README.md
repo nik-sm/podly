@@ -3,13 +3,15 @@
 The rules of the [cluster](../../docs/cluster-design.md) for starting a job at most once.
 
 - [Cluster.tla](Cluster.tla) models the steps that can change permission to start a job or report an outcome. TLC visits all states of a small cluster: two workers, two servers one after the other, one job, one cancellation and an old copy of the job list. The script also checks that TLC finds a counterexample for each fault.
-- [src/cluster](../../src/cluster/mod.rs) is the real code. [Its tests](../../src/cluster/tests.rs) take it through the same cluster, with real SQLite databases, and must reach exactly as many states. Both read the numbers in [states.txt](states.txt). Equal counts can detect some changes. Equal counts alone cannot prove that both models have the same transitions.
+- [src/cluster](../../src/cluster/mod.rs) is the real code. [Its tests](../../src/cluster/tests.rs) take it through the same cluster, with real SQLite databases, and must find exactly as many states and transitions. Both read the numbers in [states.txt](states.txt).
+- [Supply.tla](Supply.tla) models several jobs that depend on each other. [Its test](../../src/cluster/serve/supply.rs) compares every transition of the real server with the model. See [below](#several-jobs).
 - [The crash tests](../../tests/cluster.rs) run real processes and containers, and kill them at each step and at random moments. Each script adds a line to a file that Podly does not know. So the tests can compare what Podly says with what really happened.
 - `cargo mutants` changes one expression at a time in the [configured modules](../../.cargo/mutants.toml). The default selection covers storage, scheduling, transfer helpers and the core protocol. The process tests cover worker supervision and request handling.
 
 ```sh
 ./verification/check.sh                # all cluster models
 cargo test --locked --lib cluster::    # the rules in Rust
+cargo test --release --locked --lib serve::supply -- --ignored --test-threads=1    # more jobs and workers
 cargo test --locked --test cluster -- --ignored --test-threads=2    # the crash tests. They need rootless Podman and `podly build`,
                                                     # or another image in PODLY_TEST_IMAGE
 cargo mutants -j 4                     # do the tests notice mistakes? Install with `cargo install --locked cargo-mutants`
@@ -72,9 +74,38 @@ If you change a rule, change the model first. TLC then reports the new number of
 | `Conclude` | `Containers::look` returns a `Gone` if the lock is free and the container is gone. Only that allows `Journal::finish` |
 | `starts` | The witness of the crash tests |
 
+## Several jobs
+
+[Supply.tla](Supply.tla) covers dependencies, replacement, cancellation, worker removal and rejoining, delivery, cleanup and a server that loses its disk. TLC and the Rust test explore five setups.
+
+| Setup | Jobs | Workers | What can happen besides submitting, replacing, canceling and running jobs |
+|---|---|---|---|
+| `small` | 2 | 1 | Files travel, workers leave and rejoin, the server loses its disk |
+| `plain` | 4 | 1 | Nothing |
+| `workers` | 3 | 2 | Workers leave and rejoin |
+| `files` | 3 | 1 | Files travel, cleanup deletes them, workers leave and rejoin |
+| `lost` | 3 | 1 | Workers leave and rejoin, the server loses its disk |
+
+The Rust test sends each request to the real server code in each state. A refused request must change nothing. Both sides sort all transitions and compute a digest. [states.txt](states.txt) contains the digests. So the server cannot allow a step that the model forbids, or refuse a step that the model allows.
+
+TLC checks these properties.
+
+| Name | Promise |
+|---|---|
+| `Fed` | Every producer of a started job has succeeded |
+| `Kept` | Cleanup keeps the files of a producer until the jobs that got them have ended |
+| `Fresh` | No new job uses a producer from a removed registration. A new server starts no job of the old one |
+| `NoLoop` | No job waits for itself |
+| `WayOut` | Somebody can unblock every blocked job by replacing its blocker, at once or after the blocker ends |
+| `Clear` | A job that is not blocked waits for something that can still happen |
+
+If a rule changes, change the model first and run `check.sh`. The script prints the new line for `states.txt`. If the Rust test then disagrees, set `SUPPLY_LINES` to a folder. The test writes its transitions there, one per line. `graph.py` prints the transitions of the model in the same form.
+
+The test covers the decisions of the server for small numbers of jobs. The crash tests and virtual machines cover timing, the network, file contents and the worker.
+
 ## Other models and tests
 
-The cluster check also runs the following models and verifies counterexamples with selected rules disabled.
+The cluster check also runs the following models and verifies counterexamples with selected rules disabled. No test compares these models with the code step by step.
 
 | Model | Rules |
 |---|---|
@@ -92,7 +123,7 @@ The cluster check also runs the following models and verifies counterexamples wi
 | [Workspace](Workspace.tla) | Serial builds across recovery and reuse after success |
 | [Drain](Drain.tla) | Assignments in transit, late reports, refusal without a supervisor, separate termination, result delivery, confirmation and explicit restart |
 | [Volume](Volume.tla) | Shared volume identity, enabling sharing after submission, interrupted preparation and mount changes before launch |
-| [Reclaim](Reclaim.tla) | Cleanup commits, interrupted deletion, log visibility, shared files, published images and new uploads after restart |
+| [Reclaim](Reclaim.tla) | Cleanup commits, interrupted deletion, log visibility, shared files, cleanup of images during a submission and new uploads after restart |
 
 The [SharedOutput model](SharedOutput.tla) checks the decision to report success during one worker process. A periodic scan can finish after the command exits. The worker waits for the pending scan and remembers any excess. A periodic read error leaves the final check responsible for the decision. The final check must read the original volume and find the output within the limit. The model assumes a stable job directory after exit. A worker crash can lose an observation held only in memory. The restarted worker checks the original directory again before reporting success.
 
