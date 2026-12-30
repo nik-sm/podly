@@ -1,5 +1,15 @@
 # Examples
 
+## Demo of the cluster
+
+[demo.sh](demo.sh) starts a temporary cluster on one Linux machine, prints the output of the main commands and opens the dashboard. The script removes everything when you press q.
+
+```sh
+podly build
+cargo build --locked
+bash examples/demo.sh
+```
+
 ## Project settings
 
 Each folder contains files for a project's `.podly/`:

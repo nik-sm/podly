@@ -73,6 +73,9 @@ jobs:
       - name: Sandbox isolation and network rules
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         run: cargo test --locked --test podman sandbox_isolation -- --ignored
+      - name: Demo of the cluster commands
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        run: timeout 170 bash examples/demo.sh </dev/null
       - name: Crash tests of the cluster
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         run: timeout 900 cargo test --locked --test cluster -- --ignored
