@@ -597,11 +597,11 @@ fn run_cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
                     );
                 }
                 super::images::local(&image)?;
-                Volume::server(&server, shared_data.as_deref())?;
                 let message = services::install(
                     state,
                     services::SERVER,
                     &["cluster", "init", "--listen", &listen, "--image", &image],
+                    || Volume::server(&server, shared_data.as_deref()).map(|_| ()),
                 )?;
                 let began = Instant::now();
                 while !ready() {
@@ -641,7 +641,7 @@ fn run_cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
                     let lock = super::work::running(&dir, true)?;
                     ensure!(super::work::activate(&dir)?, "worker start canceled by stop");
                     drop(lock);
-                    println!("{}", services::install(state, services::WORKER, &["worker", "service"])?);
+                    println!("{}", services::install(state, services::WORKER, &["worker", "service"], || Ok(()))?);
                 }
             }
         }

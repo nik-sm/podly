@@ -943,9 +943,46 @@ esac
     assert!(!active.exists());
 
     lab.kill("oak");
+    // Even a stopped service must keep its installed arguments.
+    let unit = lab.path("xdg/systemd/user/podly-server.service");
+    let original = fs::read(&unit).unwrap();
+    let out = lab
+        .command("oak", &["cluster", "init", "--install-services", "--listen", "127.0.0.1:7312", "--shared-data"])
+        .arg(&shared)
+        .env("XDG_CONFIG_HOME", lab.path("xdg"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("different settings"), "{out:?}");
+    assert_eq!(fs::read(unit).unwrap(), original);
+    assert!(!active.exists());
+    assert!(!lab.path("oak/cluster/server/volume.json").exists());
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 0);
+    lab.serve("oak", "");
+    lab.join("oak", "elm");
+    lab.kill("oak");
+
     start(&mut lab, &mut command);
     assert!(shared.join(".podly-volume").is_file());
     assert!(command.output().unwrap().status.success());
+}
+
+#[test]
+fn an_unavailable_service_manager_cannot_enable_shared_storage() {
+    let lab = Lab::new();
+    lab.fake_default_image();
+    program::write_program(&lab.path("bin/systemctl"), "#!/bin/sh\nexit 1\n");
+    let shared = lab.path("shared");
+    fs::create_dir(&shared).unwrap();
+    let out = lab
+        .command("oak", &["cluster", "init", "--install-services", "--shared-data"])
+        .arg(&shared)
+        .env("XDG_CONFIG_HOME", lab.path("xdg"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("systemctl --user show"), "{out:?}");
+    assert!(!lab.path("xdg/systemd/user/podly-server.service").exists());
+    assert!(!lab.path("oak/cluster/server/volume.json").exists());
+    assert_eq!(fs::read_dir(shared).unwrap().count(), 0);
 }
 
 #[test]

@@ -110,7 +110,7 @@ pub(super) fn server_active(state: &Path) -> Result<bool> {
     Ok(installed(state, SERVER)? && ctl(&["is-active", SERVER]).is_ok())
 }
 
-pub(super) fn install(state: &Path, unit: &str, args: &[&str]) -> Result<String> {
+pub(super) fn install(state: &Path, unit: &str, args: &[&str], prepare: impl FnOnce() -> Result<()>) -> Result<String> {
     let path = unit_path(unit)?;
     let text = contents(state, unit, args)?;
     let exists = installed(state, unit)?;
@@ -121,8 +121,9 @@ pub(super) fn install(state: &Path, unit: &str, args: &[&str]) -> Result<String>
             path.display()
         );
     }
-    // A unit on disk routes future worker starts to the manager.
+    // Check the manager before saving a shared volume or routing worker starts to a new unit.
     ctl(&["show", "--property=Version"])?;
+    prepare()?;
     if !exists {
         let dir = path.parent().context("missing systemd directory")?;
         fs::create_dir_all(dir)?;

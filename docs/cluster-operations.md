@@ -151,7 +151,7 @@ Podly removes the local Podly units and keeps job data, settings and linger. Use
 
 Mount the same shared filesystem on every machine. Pass `--shared-data DIR` to the server and to each joining machine. The local paths may differ. The operator supplies datasets in `DIR/data` or approves an agent mount for staging data.
 
-The server reads the shared folder setting at startup. To add shared storage to a running server service, run `systemctl --user stop podly-server.service` first. Then repeat `podly cluster init --install-services` with `--shared-data DIR`.
+The server reads the shared folder setting at startup. To add shared storage to a running server service, run `systemctl --user stop podly-server.service` first. Repeat `podly cluster init --install-services` with the original `--listen` and `--image` settings and add `--shared-data DIR`. Podly checks the unit settings and the user service manager before saving the folder. The saved setting remains in effect if the service fails to start.
 
 | Job path | Access | Source |
 |---|---|---|
