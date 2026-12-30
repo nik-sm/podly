@@ -899,7 +899,10 @@ fn files_travel_with_a_job_and_back() {
 
     // A job that fails still gives back what it has.
     submit(&lab, "failed", "echo log >output/log; exit 3");
-    assert_eq!(lab.collect("s1", "failed", "log").status.code(), Some(1));
+    let failure = lab.collect("s1", "failed", "log");
+    assert_eq!(failure.status.code(), Some(1));
+    let message = String::from_utf8(failure.stderr).unwrap();
+    assert!(message.contains("exit code 3") && message.contains("Copied available results"), "{message}");
     assert_eq!(contents(&lab.path("log")), names(&[("log", "log\n")]));
 
     // Cleaning up one job leaves the files of the others.

@@ -15,7 +15,7 @@ podly cluster collect "$job_id" first-result
 cat first-result/message
 ```
 
-The client prints a job ID on standard output. The job starts in `/job`. The worker streams stdout and stderr and returns `output/` after the job ends, including after failure. The `collect` command waits for the files and creates a new directory on the client machine. To submit and download in one command, use `submit --collect DIR`. Use `collect ID DIR --only bin/app` to copy `output/bin/app` to `DIR/bin/app`. Both download forms accept `--timeout` and `--json`. The client refuses to overwrite a directory and exits 1 for an unsuccessful job.
+The client prints a job ID on standard output. The job starts in `/job`. The worker streams stdout and stderr and returns `output/` after the job ends, including after failure. The `collect` command waits for the files and creates a new directory on the client machine. To submit and download in one command, use `submit --collect DIR`. Use `collect ID DIR --only bin/app` to copy `output/bin/app` to `DIR/bin/app`. The client preserves symbolic links. With `--only`, include each link target separately if you need the target. Both download forms accept `--timeout` and `--json`. The client refuses to overwrite a directory and exits 1 for an unsuccessful job.
 
 **The default request is 1 CPU, 4 GB RAM, 1 GB scratch space and no GPU.** A job has no default time limit. CPU limits can slow a parallel build. The kernel can terminate a job that exceeds the memory limit. Workers marked **accounting only** reserve capacity without enforcing CPU and RAM limits.
 

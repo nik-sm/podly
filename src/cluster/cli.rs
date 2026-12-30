@@ -248,6 +248,7 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         #[arg(value_name = "DIR")]
         folder: Option<PathBuf>,
         /// Select a path relative to output/ (repeatable). --only bin/app creates DIR/bin/app.
+        /// For a symbolic link, select the target separately.
         #[arg(long, value_name = "PATH")]
         only: Vec<String>,
         /// Limit waiting and downloading, for example 30s or 2h. Exit 124 on timeout.

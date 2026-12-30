@@ -504,6 +504,7 @@ dependencies = [
  "libc",
  "parking_lot",
  "rusqlite",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

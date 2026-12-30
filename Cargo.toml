@@ -33,6 +33,7 @@ walkdir = "2.5"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 parking_lot = "0.12"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
+rustix = { version = "1", features = ["fs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [dev-dependencies]

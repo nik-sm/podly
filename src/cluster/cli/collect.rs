@@ -8,9 +8,12 @@ impl Client {
         let mut reader = Client(self.0.clone());
         let (send, recv) = std::sync::mpsc::channel();
         thread::spawn(move || {
-            let _ = send.send(reader.ask(&request));
+            let answer = reader.ask(&request);
+            let _ = send.send((reader, answer));
         });
-        recv.recv_timeout(end.saturating_duration_since(Instant::now()))?
+        let (reader, answer) = recv.recv_timeout(end.saturating_duration_since(Instant::now()))?;
+        *self = reader;
+        answer
     }
 
     pub(super) fn collect(
@@ -55,7 +58,7 @@ impl Client {
             {
                 let code = if line.state == "blocked" { 5 } else { 1 };
                 if json {
-                    print_lines(&[line], true, true)?;
+                    print_lines(std::slice::from_ref(&line), true, true)?;
                 } else {
                     eprintln!("podly: job {id} {}. {}", line.state, line.reason);
                 }
@@ -88,13 +91,18 @@ impl Client {
         self.fetch(&list, folder, only, deadline)?;
         let failed = line.state != "succeeded";
         if json {
-            print_lines(&[line], true, true)?;
+            print_lines(std::slice::from_ref(&line), true, true)?;
         }
         if !results.problem.is_empty() {
             notice(format_args!("job {id}: {}", results.problem));
         }
         if failed {
-            notice(format_args!("job {id} did not succeed"));
+            notice(format_args!(
+                "job {id} {}. {}. Copied available results to {}",
+                line.state,
+                line.reason,
+                folder.display()
+            ));
         }
         Ok(i32::from(failed))
     }
@@ -140,7 +148,28 @@ impl Client {
         fs::create_dir(&results)?;
         store.move_out(&tree, &results)?;
         ensure!(deadline.is_none_or(|end| Instant::now() < end), "collection timed out");
-        is_new(folder)?;
-        fs::rename(&results, folder).with_context(|| format!("cannot create {}", folder.display()))
+        publish(&results, folder)
     }
+}
+
+// The destination may appear while the client downloads the files.
+fn publish(results: &Path, folder: &Path) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, results, CWD, folder, RenameFlags::NOREPLACE)
+        .with_context(|| format!("cannot create {}", folder.display()))
+}
+
+#[test]
+fn collection_preserves_even_an_empty_destination_created_during_download() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let results = temp.path().join("ready");
+    let folder = temp.path().join("destination");
+    fs::create_dir(&results)?;
+    fs::write(results.join("data"), b"complete")?;
+    is_new(&folder)?;
+    fs::create_dir(&folder)?;
+    assert!(publish(&results, &folder).is_err());
+    assert!(fs::read_dir(&folder)?.next().is_none());
+    assert_eq!(fs::read(results.join("data"))?, b"complete");
+    Ok(())
 }
