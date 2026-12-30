@@ -817,3 +817,24 @@ fn scripts_run_only_in_the_job_and_keep_their_names() {
     assert!(lab.collect("s1", "pipe", "piped").status.success());
     assert_eq!(fs::read_to_string(lab.path("piped/greeting")).unwrap(), "hello\n");
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn long_logs_keep_the_error_at_the_end_without_inserting_text() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let id = lab.id("noisy");
+    lab.run(
+        "s1",
+        &["cluster", "submit", "--id", &id, "--cmd", "printf start; head -c 67108864 /dev/zero; printf end; exit 1"],
+    );
+    assert_eq!(lab.collect("s1", "noisy", "out").status.code(), Some(1));
+    assert!(lab.status("s1", "noisy").unwrap().reason.contains("stdout: omitted 8 bytes"));
+    let saved = lab.ask("s1", &["cluster", "logs", &id]);
+    assert!(saved.status.success());
+    assert_eq!(saved.stdout.len(), 64 << 20);
+    assert!(saved.stdout.starts_with(b"start") && saved.stdout.ends_with(b"end"));
+    assert!(saved.stdout[5..saved.stdout.len() - 3].iter().all(|b| *b == 0));
+}

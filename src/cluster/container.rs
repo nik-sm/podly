@@ -9,6 +9,7 @@
 //! rm --force`, and `podman container exists`. It does not read container
 //! states, because those can be wrong after a crash and differ by version.
 use std::{
+    collections::VecDeque,
     fs::{self, File, TryLockError},
     io::{Read, Write},
     os::unix::{fs::MetadataExt, process::CommandExt},
@@ -302,7 +303,8 @@ fn run(folder: &Path, args: &[String], stop: &AtomicBool) -> Result<End> {
     let saved = thread::scope(|scope| {
         let out = scope.spawn(|| save(out, &folder.join(Stream::Stdout.file()), LONGEST_OUTPUT));
         let err = save(err, &folder.join(Stream::Stderr.file()), LONGEST_OUTPUT);
-        out.join().unwrap_or_else(|_| Err(anyhow!("cannot save the output"))).and(err)
+        let stdout = out.join().unwrap_or_else(|_| Err(anyhow!("cannot save the output")));
+        [("stdout", stdout), ("stderr", err)]
     });
     let status = podman.wait()?;
     let mut end = match status.code() {
@@ -312,37 +314,48 @@ fn run(folder: &Path, args: &[String], stop: &AtomicBool) -> Result<End> {
         Some(code) => End::failed(format!("exit code {code}")),
         None => End::failed("Podman was killed"),
     };
-    if let Err(error) = saved {
-        end.reason = format!("{}, but {error:#}", end.reason);
+    for (stream, result) in saved {
+        if let Err(error) = result {
+            end.reason.push_str(&format!(", {stream}: {error:#}"));
+        }
     }
     Ok(end)
 }
 
-/// Save output up to a limit. Read all of it, or the job would wait forever.
+/// The worker sends the prefix as the job runs. Append the tail only at EOF,
+/// so the worker never has to withdraw bytes the server has already published.
+/// Always drain the pipe, even when the disk fills up.
 fn save(mut from: impl Read, path: &Path, limit: usize) -> Result<()> {
     let mut file = File::create(path);
-    let mut left = limit;
+    let mut head = limit / 2;
+    let keep = limit - head;
+    let mut tail = VecDeque::new();
     let mut buffer = vec![0; 1 << 16];
-    let mut problem = Ok(());
+    let mut dropped = 0u64;
     loop {
         let length = from.read(&mut buffer)?;
         if length == 0 {
-            return problem;
+            break;
         }
-        let part = buffer.get(..length.min(left)).unwrap_or_default();
-        if part.len() < length && problem.is_ok() {
-            problem = Err(anyhow!("its output was cut off at {limit} bytes"));
-        }
-        left -= part.len();
-        if let Ok(open) = &mut file
-            && let Err(error) = open.write_all(part)
-        {
+        let Ok(open) = &mut file else { continue };
+        let (first, rest) = buffer.get(..length).unwrap_or_default().split_at(length.min(head));
+        if let Err(error) = open.write_all(first) {
             file = Err(error);
+            continue;
         }
-        if let Err(error) = &file {
-            problem = Err(anyhow!("its output could not be saved: {error}"));
-        }
+        head -= first.len();
+        let skip = (tail.len() + rest.len()).saturating_sub(keep);
+        dropped += skip as u64;
+        let remove = skip.min(tail.len());
+        tail.drain(..remove);
+        tail.extend(rest.iter().skip(skip - remove).copied());
     }
+    let mut file = file.context("output could not be saved")?;
+    let (a, b) = tail.as_slices();
+    file.write_all(a)?;
+    file.write_all(b)?;
+    ensure!(dropped == 0, "omitted {dropped} bytes in the middle");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -373,15 +386,23 @@ mod tests {
     fn output_is_cut_off_at_the_limit_but_read_to_its_end() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("stdout");
-        let text = vec![b'x'; 200_000];
-        for (limit, problem) in [(200_000, None), (199_999, Some("cut off at 199999 bytes")), (70_000, Some("cut off"))]
-        {
+        let text: Vec<_> = (0..=250u8).cycle().take(200_000).collect();
+        for limit in [200_001, 200_000, 199_999, 70_000, 1025, 1, 0] {
             let mut from = text.as_slice();
             let result = save(&mut from, &path, limit);
             assert!(from.is_empty(), "the job would wait forever");
-            assert_eq!(fs::read(&path)?.len(), limit);
-            assert_eq!(result.is_err(), problem.is_some());
-            assert!(result.err().is_none_or(|error| error.to_string().contains(problem.unwrap_or_default())));
+            let saved = fs::read(&path)?;
+            if limit >= text.len() {
+                result?;
+                assert_eq!(saved, text);
+            } else {
+                assert_eq!(saved.len(), limit);
+                assert_eq!(saved.split_at(limit / 2), (&text[..limit / 2], &text[text.len() - limit.div_ceil(2)..]));
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    format!("omitted {} bytes in the middle", text.len() - limit)
+                );
+            }
         }
         let nowhere = save(text.as_slice(), &dir.path().join("missing/stdout"), 200_000);
         assert!(nowhere.unwrap_err().to_string().contains("could not be saved"));
