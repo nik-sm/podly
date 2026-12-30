@@ -47,7 +47,7 @@ impl Server {
 
     pub fn busy(&self, prior: Option<&Job>) -> Result<bool> {
         let Some(active) = prior.filter(|p| p.end.is_none()) else { return Ok(false) };
-        Ok(self.names()?.iter().any(|(id, _)| Some(id) == active.worker.as_ref()))
+        Ok(!self.lost(active)?)
     }
 
     pub fn reuse(&self, job: &str) -> Result<Option<String>> {
@@ -263,7 +263,9 @@ fn merge_sources(old: &Path, before: &Tree, new: &Path, after: &Tree) -> Result<
                     "previous job modified a source file"
                 );
                 if same {
-                    fs::rename(from, new.join(name))?;
+                    let target = new.join(name);
+                    ensure!(meta.mode() == target.symlink_metadata()?.mode(), "source permissions changed");
+                    fs::rename(from, target)?;
                 }
             }
             Entry::Link(to) => {
@@ -380,7 +382,10 @@ fn refresh_sources_and_keep_private_build_products() -> Result<()> {
     assert!(merge_sources(&old, before, &new, &external).is_err());
     fs::set_permissions(&same, fs::Permissions::from_mode(0o755))?;
     assert!(merge_sources(&old, before, &new, after).is_err());
-    fs::set_permissions(&same, fs::Permissions::from_mode(0o644))?;
+    fs::rename(new.join("worktree/link"), &old_link)?;
+    fs::set_permissions(&same, fs::Permissions::from_mode(0o444))?;
+    assert!(merge_sources(&old, before, &new, after).unwrap_err().to_string().contains("permissions"));
+    fs::set_permissions(&same, new.join("worktree/same").metadata()?.permissions())?;
     fs::rename(new.join("worktree/product"), old.join("worktree/product"))?;
     fs::rename(new.join("worktree/link"), &old_link)?;
     merge_sources(&old, before, &new, after)?;
