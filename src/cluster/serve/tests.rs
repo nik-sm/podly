@@ -628,6 +628,12 @@ fn a_partial_recovery_reserves_the_workspace_before_the_full_job_arrives() -> Re
     drop(first);
     let again = service(root.path());
     assert!(work(&again, &elm, sync(2)).0.is_empty());
+    // The same journal can return with a different membership before the
+    // description arrives. The first membership no longer holds the key.
+    again.server.lock().remove("oak")?;
+    let oak = member(&again, "pine", Role::Machine);
+    work(&again, &oak, report(vec![]));
+    assert!(work(&again, &elm, sync(2)).0.is_empty());
     work(&again, &oak, report(vec![recovered.clone()]));
     assert!(work(&again, &elm, sync(2)).0.is_empty());
     recovered.end = Some(End::failed("failed"));

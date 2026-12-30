@@ -2594,6 +2594,65 @@ fn wait_any_selects_the_earliest_end_and_never_treats_file_names_as_cancellation
 
 #[test]
 #[ignore = "requires rootless Podman and the podly base image"]
+fn a_returning_build_blocks_new_grants_even_after_another_worker_finished_a_build() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 2, "");
+    let repo = lab.path("repo");
+    assert!(Command::new("git").args(["init", "-q"]).arg(&repo).status().unwrap().success());
+    fs::write(repo.join("file"), "source").unwrap();
+    let build = |lab: &Lab, id: &str, worker: &str, cmd: &str| {
+        lab.run(
+            "s1",
+            &[
+                "cluster",
+                "submit",
+                "--force",
+                "--worktree",
+                repo.to_str().unwrap(),
+                "--incremental",
+                "game",
+                "--worker",
+                worker,
+                "--id",
+                &lab.id(id),
+                "--time-limit",
+                "60s",
+                "--cmd",
+                cmd,
+            ],
+        )
+    };
+    let a = build(
+        &lab,
+        "a",
+        "oak",
+        "echo a >>/witness/starts; while ! test -f /witness/release; do sleep .1; done; touch /witness/done",
+    );
+    lab.started("a");
+    lab.kill("oak");
+    lab.remove_offline("s1", "oak");
+    lab.join("s1", "elm");
+    lab.work("elm", 1, "");
+    let b = build(&lab, "b", "elm", "true");
+    lab.run("s1", &["cluster", "wait", &b, "--timeout", "12s"]);
+
+    lab.join("s1", "oak");
+    lab.work("oak", 2, "");
+    wait("oak resumes a", || lab.status("s1", "a").filter(|s| s.state == "running"));
+    let c = build(&lab, "c", "oak", "echo c >>/witness/starts; test -f /witness/done");
+    lab.run("s1", &["cluster", "submit", "--worker", "oak", "--wait", "--timeout", "12s", "--cmd", "true"]);
+    let status = lab.run("s1", &["cluster", "status", &c]);
+    assert!(status.contains("waiting") && status.contains(&a), "{status}");
+    assert_eq!(lab.seen("starts", "c"), 0);
+    fs::write(lab.path("witness/release"), "").unwrap();
+    lab.run("s1", &["cluster", "wait", &a, &c, "--timeout", "12s"]);
+    assert_eq!(lab.seen("starts", "c"), 1);
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
 fn a_surviving_build_keeps_its_workspace_and_identity_after_a_server_change_and_rename() {
     let mut lab = Lab::new();
     lab.serve("s1", "");

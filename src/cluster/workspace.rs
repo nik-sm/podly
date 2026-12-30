@@ -1,6 +1,7 @@
 //! An incremental workspace is private to one project, worktree and name.
 //! The grant records the only previous job whose files may be reused.
 use std::{
+    collections::HashMap,
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Job, Outcome, Server,
+    after::Pending,
     container::Spec,
     digest,
     files::{Entry, Files, Tree, remove_all},
@@ -35,43 +37,52 @@ impl Spec {
     }
 }
 
-impl Server {
-    // The open IDs and workspace keys travel in every report. Full job
-    // descriptions may arrive on a later page. Protect the gap across reboots.
-    pub(super) fn recovering(&self, key: &str) -> Result<Option<String>> {
-        Ok(self
-            .store
-            .0
-            .query_row(
-                r#"SELECT r.job FROM recovering r JOIN members m ON m.id=r.member
-               LEFT JOIN jobs j ON j.id=r.job WHERE r.workspace=? AND j."end" IS NULL LIMIT 1"#,
-                [key],
-                |row| row.get(0),
-            )
-            .optional()?)
-    }
+/// One queue scan or status page under the server lock. Load on the first
+/// incremental job and include any grants made during this scan.
+#[derive(Default)]
+pub(super) struct ActiveBuilds(Option<HashMap<String, String>>);
 
-    pub fn previous_build(&self, key: &str) -> Result<Option<Job>> {
-        // A replacement server has no local grant for a surviving build.
-        // Only a journal report can reserve the old workspace.
-        let recovered =
-            self.store.select(r#"WHERE "end" IS NULL AND id IN (SELECT job FROM survivors) AND spec<>''"#, [])?;
-        for job in recovered {
-            if !self.lost(&job)? && serde_json::from_str::<Spec>(&job.spec)?.workspace()?.as_deref() == Some(key) {
-                return Ok(Some(job));
+impl ActiveBuilds {
+    fn occupied(&mut self, server: &Server) -> Result<&mut HashMap<String, String>> {
+        if let Some(ref mut known) = self.0 {
+            return Ok(known);
+        }
+        // A journal can report a workspace before the full job description.
+        let mut query = server.store.0.prepare_cached(
+            r#"SELECT r.workspace,r.job FROM recovering r JOIN members m ON m.id=r.member
+               LEFT JOIN jobs j ON j.id=r.job WHERE j."end" IS NULL"#,
+        )?;
+        let mut known =
+            query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<HashMap<_, _>, _>>()?;
+        // A returning worker may hold a grant that predates the latest build.
+        // The server can send the grant even before it reaches the journal.
+        for job in server.store.select(r#"WHERE "end" IS NULL AND worker IS NOT NULL AND spec<>''"#, [])? {
+            if let Some(key) = serde_json::from_str::<Spec>(&job.spec)?.workspace()?
+                && !server.lost(&job)?
+            {
+                known.insert(key, job.id);
             }
         }
+        Ok(self.0.insert(known))
+    }
+
+    pub(super) fn pending(&mut self, server: &Server, spec: &Spec, key: Option<&str>) -> Result<Option<Pending>> {
+        if let Some(reason) = server.pending(&spec.after, None)? {
+            return Ok(Some(reason));
+        }
+        let Some(key) = key else { return Ok(None) };
+        Ok(self.occupied(server)?.get(key).cloned().map(Pending::Waiting))
+    }
+}
+
+impl Server {
+    pub fn previous_build(&self, key: &str) -> Result<Option<Job>> {
         let id: Option<String> =
             self.store.0.query_row("SELECT job FROM workspaces WHERE key=?", [key], |r| r.get(0)).optional()?;
         match id {
             Some(id) => self.store.get(&id),
             None => Ok(None),
         }
-    }
-
-    pub fn busy(&self, prior: Option<&Job>) -> Result<bool> {
-        let Some(active) = prior.filter(|p| p.end.is_none()) else { return Ok(false) };
-        Ok(!self.lost(active)?)
     }
 
     pub fn reuse(&self, job: &str) -> Result<Option<String>> {
@@ -85,13 +96,21 @@ impl Server {
 
     /// A lost worker can still finish its own job. It cannot write to the
     /// next worker's directory, and its late report cannot change this row.
-    pub fn assign_build(&mut self, job: &Job, worker: &str, devices: Vec<u32>, key: &str) -> Result<bool> {
+    pub(super) fn assign_build(
+        &mut self,
+        job: &Job,
+        worker: &str,
+        devices: Vec<u32>,
+        key: &str,
+        builds: &mut ActiveBuilds,
+    ) -> Result<bool> {
         let Some(record) = self.assignment(&job.id, worker, devices)? else { return Ok(false) };
-        let prior = self.previous_build(key)?;
-        if self.recovering(key)?.is_some() || self.busy(prior.as_ref())? {
+        let occupied = builds.occupied(self)?;
+        if occupied.contains_key(key) {
             return Ok(false);
         }
-        let reuse = prior
+        let reuse = self
+            .previous_build(key)?
             .filter(|p| {
                 p.worker.as_deref() == Some(worker)
                     && p.end.as_ref().is_some_and(|end| end.outcome == Outcome::Succeeded)
@@ -100,8 +119,10 @@ impl Server {
         self.store.together(|store| {
             store.put(&record)?;
             store.0.execute("INSERT OR REPLACE INTO workspaces VALUES (?,?,?)", params![key, job.id, reuse])?;
-            Ok(true)
-        })
+            Ok(())
+        })?;
+        occupied.insert(key.to_owned(), job.id.clone());
+        Ok(true)
     }
 }
 
@@ -327,22 +348,31 @@ fn only_the_last_success_on_the_same_worker_is_reusable() -> Result<()> {
     let id = server.id().to_owned();
     server.add("a", "oak", Role::Machine)?;
     server.add("b", "pine", Role::Machine)?;
+    let spec = Spec {
+        input: Some(super::files::Content { hash: "f".repeat(64), size: 1 }),
+        incremental: Some(Workspace { name: "game".into(), worktree: "tree".into() }),
+        ..Default::default()
+    };
+    let key = &spec.workspace()?.unwrap();
+    let spec = serde_json::to_string(&spec)?;
     let jobs: Vec<_> = (0..7)
         .map(|n| -> Result<Job> {
             let job = format!("build{n}");
-            server.submit(&id, &job, "{}")?;
+            server.submit(&id, &job, &spec)?;
             Ok(server.store().get(&job)?.unwrap())
         })
         .collect::<Result<_>>()?;
-    let key = "game";
     assert!(server.previous_build(key)?.is_none());
-    assert!(server.assign_build(&jobs[0], "a", vec![2], key)?);
+    let mut builds = ActiveBuilds::default();
+    assert!(server.assign_build(&jobs[0], "a", vec![2], key, &mut builds)?);
+    assert_eq!(builds.pending(&server, &Spec::default(), Some(key))?, Some(Pending::Waiting(jobs[0].id.clone())));
+    assert!(!server.assign_build(&jobs[1], "b", vec![], key, &mut builds)?);
     assert_eq!(server.previous_build(key)?.unwrap().devices, [2]);
     assert!(server.reuse(&jobs[0].id)?.is_none());
-    assert!(!server.assign_build(&jobs[0], "b", vec![], "other")?);
+    assert!(!server.assign_build(&jobs[0], "b", vec![], "other", &mut Default::default())?);
     drop(server);
     let (mut server, _) = Server::open(&db)?;
-    assert!(!server.assign_build(&jobs[1], "b", vec![], key)?);
+    assert!(!server.assign_build(&jobs[1], "b", vec![], key, &mut Default::default())?);
     for (n, worker, outcome, next, reuse) in [
         (0, "a", Outcome::Succeeded, "a", true),
         (1, "a", Outcome::Failed, "a", false),
@@ -354,14 +384,21 @@ fn only_the_last_success_on_the_same_worker_is_reusable() -> Result<()> {
         assert_eq!(job.worker.as_deref(), Some(worker));
         job.end = Some(End { outcome, reason: String::new() });
         server.learn(&[job], &[worker.to_owned()])?;
-        assert!(server.assign_build(&jobs[n + 1], next, vec![], key)?);
+        assert!(server.assign_build(&jobs[n + 1], next, vec![], key, &mut Default::default())?);
         assert_eq!(server.reuse(&jobs[n + 1].id)?, reuse.then(|| jobs[n].id.clone()));
     }
     server.remove("oak")?;
-    assert!(server.assign_build(&jobs[5], "b", vec![], key)?);
+    assert!(server.assign_build(&jobs[5], "b", vec![], key, &mut Default::default())?);
     assert!(server.reuse(&jobs[5].id)?.is_none());
+    // The original worker returns with no journal entry for its old grant.
+    let mut newer = server.previous_build(key)?.unwrap();
+    newer.end = Some(End { outcome: Outcome::Succeeded, reason: String::new() });
+    server.learn(&[newer], &["b".into()])?;
+    server.add("a", "oak", Role::Machine)?;
+    assert_eq!(server.held(&["a".into()], &[])?[0].id, jobs[4].id);
+    assert!(!server.assign_build(&jobs[6], "b", vec![], key, &mut Default::default())?);
     assert!(server.cancel(&jobs[6].id)?);
-    assert!(!server.assign_build(&jobs[6], "b", vec![], "other")?);
+    assert!(!server.assign_build(&jobs[6], "b", vec![], "other", &mut Default::default())?);
     Ok(())
 }
 

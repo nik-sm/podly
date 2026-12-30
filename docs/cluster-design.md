@@ -21,9 +21,11 @@ Podly assumes cooperative agents and trusted machines. Project scopes prevent ac
 
 ## Scheduling
 
-The server scans one queue in submission order. A job becomes ready after successful dependencies deliver the requested files and the previous job in the same named workspace finishes. The server and worker account for assigned jobs, including jobs that still need files. The server allocates whole GPUs. The worker enforces CPU and RAM limits unless the operator accepts accounting alone.
+The server scans one queue in submission order. A job becomes ready after successful dependencies deliver the requested files and all known assignments for the same named workspace finish. The server and worker account for assigned jobs, including jobs that still need files. The server allocates whole GPUs. The worker enforces CPU and RAM limits unless the operator accepts accounting alone.
 
 **One 30-second interval starts when the job becomes ready.** Suppose a ready job needs eight CPUs and only two CPUs are free. For 30 seconds the server can assign smaller jobs to those two CPUs. After 30 seconds the server holds back new assignments behind the waiting job on one suitable worker. Running jobs finish normally. Another worker can still take the eight-CPU job first. An impossible request reserves no worker.
+
+A grant reserves the workspace before the worker records the job. Removing a worker releases the reservation even if the build is still running. A new build can overlap the disconnected build. Once the worker returns and the server recognizes the assignment, the server waits for both builds to end before granting another build in that workspace.
 
 An incremental build prefers the worker that completed the previous build with the same image during that same interval. An offline or unsuitable worker gets no preference. The server restarts the timers after a server restart.
 

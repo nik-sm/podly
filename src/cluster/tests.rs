@@ -785,10 +785,10 @@ fn recovered_workspaces_are_occupied_until_the_original_build_ends() -> Result<(
     assert!(s.previous_build("another-workspace")?.is_none());
     s.submit(SERVERS[1], "new", &spec)?;
     let next = s.latest("new")?;
-    assert!(!s.assign_build(&next, "current", vec![], &key)?);
+    assert!(!s.assign_build(&next, "current", vec![], &key, &mut Default::default())?);
     old.end = Some(End { outcome: Outcome::Succeeded, reason: "done".into() });
     s.learn(&[old], &ids)?;
-    assert!(s.assign_build(&next, "current", vec![], &key)?);
+    assert!(s.assign_build(&next, "current", vec![], &key, &mut Default::default())?);
     assert_eq!(s.reuse("new")?, None);
     Ok(())
 }
@@ -858,13 +858,14 @@ fn an_open_workspace_is_reserved_before_the_complete_job_description_arrives() -
     let mut s = server(memory(), 1);
     s.add("current", "oak", Role::Machine)?;
     s.store.0.execute("INSERT INTO recovering VALUES (?,?,?)", [ID, "current", "build"])?;
-    assert_eq!(s.recovering("build")?.as_deref(), Some(ID));
-    assert_eq!(s.recovering("other")?, None);
+    let mut builds = workspace::ActiveBuilds::default();
+    assert_eq!(builds.pending(&s, &Default::default(), Some("build"))?, Some(after::Pending::Waiting(ID.into())));
+    assert_eq!(builds.pending(&s, &Default::default(), Some("other"))?, None);
     s.submit(SERVERS[1], "new", "{}")?;
     let next = s.latest("new")?;
-    assert!(!s.assign_build(&next, "another", vec![], "build")?);
+    assert!(!s.assign_build(&next, "another", vec![], "build", &mut Default::default())?);
     s.remove("oak")?;
-    assert!(s.assign_build(&next, "another", vec![], "build")?);
+    assert!(s.assign_build(&next, "another", vec![], "build", &mut Default::default())?);
     Ok(())
 }
 

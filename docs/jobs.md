@@ -75,7 +75,7 @@ podly cluster submit --worktree . --incremental game --cpus 2 --wait \
 
 A normal build starts clean. A named workspace keeps generated files under `worktree/` for the same project, worktree and name. Podly applies source edits, additions, renames and deletions. The build tool must track dependencies and remove obsolete products, just as in a local build. Keep build products inside the worktree. For example, Cargo can use its default `target/` directory. Keep dependencies available offline in the image or inputs.
 
-Jobs using the same workspace run in sequence. Different worktrees can build concurrently. Podly waits up to 30 seconds for a suitable previous worker. A worker change, reboot, new image ID, changed external inputs, failed build or lost cache forces a fresh workspace. The job sees `PODLY_INCREMENTAL=fresh` or `reused`. Omit the flag for a clean reference build.
+Jobs using the same workspace run in sequence. Different worktrees can build concurrently. Removing a worker can allow another build to start while the disconnected worker still runs the first build. A returning build blocks further starts until the build ends. Podly waits up to 30 seconds for a suitable previous worker. A worker change, reboot, new image ID, changed external inputs, failed build or lost cache forces a fresh workspace. The job sees `PODLY_INCREMENTAL=fresh` or `reused`. Omit the flag for a clean reference build.
 
 ## Build a job image
 

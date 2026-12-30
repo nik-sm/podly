@@ -22,6 +22,7 @@ use super::{
     link::{Caller, Key, ask},
     step,
     volume::Volume,
+    workspace::ActiveBuilds,
 };
 use crate::output::bytes;
 
@@ -859,7 +860,11 @@ impl Service {
         }
         for (job, key) in &sync.workspaces {
             ensure!(sync.open.contains(job), "unreported build");
-            server.store().0.execute("INSERT OR IGNORE INTO recovering VALUES (?,?,?)", [job, &member.id, key])?;
+            server.store().0.execute(
+                "INSERT INTO recovering VALUES (?,?,?) ON CONFLICT(job)
+                 DO UPDATE SET member=excluded.member WHERE member<>excluded.member",
+                [job, &member.id, key],
+            )?;
         }
         server.learn(&sync.news, &ids)?;
         for job in sync.returned {
@@ -937,21 +942,15 @@ impl Service {
         let mut free = super::placement::available(capacity, held)?;
         let now = Instant::now();
         let mut waiting = self.waiting.lock();
+        let mut builds = ActiveBuilds::default();
         let queue = server.queue()?;
         let queued: HashSet<_> = queue.iter().filter(|j| server.waits(j)).map(|j| &j.id).collect();
         waiting.retain(|id, _| queued.contains(id));
         let workers = self.workers.lock();
         for job in queue.iter().filter(|j| queued.contains(&j.id)) {
             let spec: Spec = serde_json::from_str(&job.spec)?;
-            if server.pending(&spec.after, None)?.is_some() {
-                waiting.remove(&job.id);
-                continue;
-            }
             let key = spec.workspace()?;
-            let prior = key.as_deref().map(|key| server.previous_build(key)).transpose()?.flatten();
-            if key.as_deref().map(|k| server.recovering(k)).transpose()?.flatten().is_some()
-                || server.busy(prior.as_ref())?
-            {
+            if builds.pending(server, &spec, key.as_deref())?.is_some() {
                 waiting.remove(&job.id);
                 continue;
             }
@@ -960,7 +959,8 @@ impl Service {
             // Both timers start when dependencies and the workspace are ready.
             wait.preferred = None;
             if now.duration_since(since) < super::placement::GRACE
-                && let Some(prior) = prior
+                && let Some(key) = &key
+                && let Some(prior) = server.previous_build(key)?
                 && prior.end.is_some_and(|e| e.outcome == super::Outcome::Succeeded)
                 && let Some(id) = prior.worker
                 && let Some(owner) = server.member(&id)?
@@ -977,7 +977,7 @@ impl Service {
             let request = spec.resources;
             if let Some(devices) = free.allocate(&member.name, &request) {
                 let assigned = if let Some(key) = &key {
-                    server.assign_build(job, &member.id, devices.clone(), key)?
+                    server.assign_build(job, &member.id, devices.clone(), key, &mut builds)?
                 } else {
                     server.assign(&job.id, &member.id, devices.clone())?
                 };
@@ -1176,6 +1176,7 @@ impl Service {
         let mut results = Vec::new();
         let mut pending = HashMap::new();
         let mut history = HashMap::new();
+        let mut builds = ActiveBuilds::default();
         let mut record = server.store.0.prepare_cached(
             r#"SELECT (SELECT at FROM finished WHERE job=?1),
               (SELECT new FROM replacements WHERE old=?1),
@@ -1204,26 +1205,19 @@ impl Service {
             }
             history.insert(job.id.clone(), info);
             if server.waits(job) && !job.spec.is_empty() {
-                if let Some(reason) = server.pending(&spec.after, None)? {
+                let key = spec.workspace()?;
+                if let Some(reason) = builds.pending(&server, &spec, key.as_deref())? {
                     pending.insert(job.id.clone(), reason);
-                } else if let Some(key) = spec.workspace()? {
-                    let prior = server.previous_build(&key)?;
-                    if let Some(active) = server.recovering(&key)? {
-                        pending.insert(job.id.clone(), super::after::Pending::Waiting(active));
-                    } else if let Some(active) = &prior
-                        && server.busy(prior.as_ref())?
-                    {
-                        pending.insert(job.id.clone(), super::after::Pending::Waiting(active.id.clone()));
-                    } else if let Some(name) = self
+                } else if key.is_some()
+                    && let Some(name) = self
                         .waiting
                         .lock()
                         .get(&job.id)
                         .filter(|w| w.since.is_some_and(|start| start.elapsed() < super::placement::GRACE))
                         .and_then(|w| w.preferred.clone())
-                        && workers.iter().any(|w| w.online && w.name == name && w.capacity.is_some())
-                    {
-                        pending.insert(job.id.clone(), super::after::Pending::Preferred(name));
-                    }
+                    && workers.iter().any(|w| w.online && w.name == name && w.capacity.is_some())
+                {
+                    pending.insert(job.id.clone(), super::after::Pending::Preferred(name));
                 }
             }
             results.extend(server.results(&job.id)?);
