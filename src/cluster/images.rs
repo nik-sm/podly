@@ -225,7 +225,8 @@ impl Server {
 
     pub fn image_id(&self, project: &str, label: &str, default: &str) -> Result<String> {
         if label.contains(':') {
-            hash(label)?;
+            hash(label)
+                .context("use a published Podly image name or sha256:ID. Omit --image to use the cluster default")?;
             let known: bool = self.store.0.query_row(
                 "SELECT EXISTS(SELECT 1 FROM project_images WHERE (project=? OR project='') AND id=?)",
                 params![project, label],

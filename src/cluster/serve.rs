@@ -95,6 +95,7 @@ pub enum Request {
         problem: String,
     },
     Submit {
+        preview: bool,
         server: String,
         job: String,
         spec: String,
@@ -572,7 +573,7 @@ impl Service {
                     .execute("INSERT OR REPLACE INTO settings VALUES ('shared-output-gb', ?)", [gb])?;
                 Reply::Done
             }
-            Request::Submit { server, job, spec } => {
+            Request::Submit { preview, server, job, spec } => {
                 ensure!(server == self.key.id, "job belongs to another server");
                 super::check_id(&job)?;
                 let _using = self.using.read();
@@ -587,7 +588,7 @@ impl Service {
                 if let Some(project) = project {
                     settings.project = project.to_owned();
                 }
-                if let Some(input) = &settings.input {
+                if !preview && let Some(input) = &settings.input {
                     if !self.access(project, std::slice::from_ref(input))?.into_iter().all(|yes| yes) {
                         return Ok((Reply::Missing, Vec::new()));
                     }
@@ -621,8 +622,10 @@ impl Service {
                 }
                 let mut owner = self.server.lock();
                 if !settings.after.is_empty() && owner.store().get(&job)?.is_none() {
-                    let tree = settings.input.as_ref().map(|c| self.files.tree(c)).transpose()?.unwrap_or_default();
-                    super::after::check_names(&settings.after, &tree)?;
+                    if !preview {
+                        let tree = settings.input.as_ref().map(|c| self.files.tree(c)).transpose()?.unwrap_or_default();
+                        super::after::check_names(&settings.after, &tree)?;
+                    }
                     owner.pending(&settings.after, None)?;
                     for dep in settings.after.iter().filter(|d| d.target().is_some()) {
                         let upstream = owner.latest(&dep.job)?;
@@ -662,6 +665,17 @@ impl Service {
                 } else {
                     None
                 };
+                if preview {
+                    if let Some(original) = owner.store().get(&job)? {
+                        ensure!(
+                            original.server == server && original.spec == serde_json::to_string(&settings)?,
+                            "there is another job {job}"
+                        );
+                    } else if let Some(old) = &settings.replaces {
+                        owner.replaceable(old, &settings)?;
+                    }
+                    return Ok((Reply::Done, Vec::new()));
+                }
                 if let Some(old) = &settings.replaces {
                     owner.replace(&server, &job, old, &settings)?;
                 } else {
@@ -1193,7 +1207,7 @@ mod tests {
             (1, &|| Request::Sources { job: "job".into() }),
             (1, &|| Request::Sync(sync(0))),
             (1, &|| Request::Save { job: "job".into(), stream: Stream::Stdout, from: 0 }),
-            (2, &|| Request::Submit { server: text(), job: text(), spec: text() }),
+            (2, &|| Request::Submit { preview: false, server: text(), job: text(), spec: text() }),
             (2, &|| Request::Cancel { job: text() }),
             (3, &|| Request::Overview),
             (3, &|| Request::Workers),
@@ -1459,13 +1473,17 @@ mod tests {
         let id = service.server.lock().id().to_owned();
         let ask = |who: &Member, request| service.clone().answer(who, request, &[]).map(|(reply, _)| reply);
         let submit = |job: &str, input: Option<Content>| {
-            ask(&admin, Request::Submit { server: id.clone(), job: job.into(), spec: spec(input) }).unwrap()
+            ask(&admin, Request::Submit { preview: false, server: id.clone(), job: job.into(), spec: spec(input) })
+                .unwrap()
         };
         // A job is only accepted with all its files.
         let nothing = Content { hash: "0".repeat(64), size: 1 };
         assert!(matches!(submit("a", Some(nothing.clone())), Reply::Missing));
         assert!(service.server.lock().store().get("a").unwrap().is_none());
-        assert!(ask(&admin, Request::Submit { server: id.clone(), job: "a".into(), spec: "?".into() }).is_err());
+        assert!(
+            ask(&admin, Request::Submit { preview: false, server: id.clone(), job: "a".into(), spec: "?".into() })
+                .is_err()
+        );
         let (first, second) =
             (store(&service, &[("x", "shared"), ("y", "first")]), store(&service, &[("x", "shared")]));
         assert!(matches!(submit("a", Some(first.clone())), Reply::Done));

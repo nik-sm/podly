@@ -364,7 +364,7 @@ pub struct Submission {
     /// Queue even when no online worker matches. Podly still warns.
     #[arg(long)]
     force: bool,
-    /// Check local files and worker eligibility without uploading or queuing
+    /// Check files, permissions, dependencies and current worker offers without uploading or queuing
     #[arg(long,conflicts_with_all=["wait","collect"])]
     dry_run: bool,
     /// Print the ID to stderr and the final status to stdout. Use --quiet for just the ID on stdout.
@@ -1090,10 +1090,17 @@ impl Client {
         super::after::check_names(&spec.after, &capture.tree)?;
         let retry = options.id.is_some() && self.lookup(&id).is_ok();
         if !retry || options.dry_run {
-            let info = inspect::Preview::new(&spec.resources, &capture.tree, self.workers()?);
+            let resources = spec.resources.clone();
+            let info = inspect::Preview::new(&resources, &capture.tree, self.workers()?);
             let problem = info.problem();
             if options.dry_run {
+                self.submit(&id, spec, capture, true)?;
                 info.show(options.json)?;
+                if let Some(reason) = problem {
+                    eprintln!("{reason}. Use --force to queue anyway.");
+                    return Ok(i32::from(!options.force));
+                }
+                return Ok(0);
             }
             if let Some(reason) = problem {
                 if !options.force {
@@ -1102,11 +1109,8 @@ impl Client {
                 }
                 eprintln!("Warning: {reason}. The job may wait indefinitely.");
             }
-            if options.dry_run {
-                return Ok(0);
-            }
         }
-        self.submit(&id, spec, capture)?;
+        self.submit(&id, spec, capture, false)?;
         drop(command);
         if options.wait || options.collect.is_some() && options.json {
             if options.quiet {
@@ -1162,11 +1166,15 @@ impl Client {
 
     /// Send what the server does not have, and then the job. The server only
     /// accepts a job if it has all its files.
-    fn submit(&mut self, id: &str, mut spec: Spec, mut capture: Capture) -> Result<()> {
+    fn submit(&mut self, id: &str, mut spec: Spec, mut capture: Capture, preview: bool) -> Result<()> {
         let list = tempfile::NamedTempFile::new()?;
         spec.input = if capture.tree.0.is_empty() { None } else { Some(capture.save(list.path())?) };
         let spec = serde_json::to_string(&spec)?;
-        let request = Request::Submit { server: self.0.server.clone(), job: id.into(), spec };
+        let request = Request::Submit { preview, server: self.0.server.clone(), job: id.into(), spec };
+        if preview {
+            self.ask(&request)?;
+            return Ok(());
+        }
         let mut upload = Upload::new(capture);
         for _ in 0..5 {
             match ask(&mut self.0, &request, &[]) {

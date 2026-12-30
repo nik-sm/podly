@@ -1314,6 +1314,16 @@ fn resubmit_redirects_waiters_and_keeps_inputs_and_settings() {
     assert!(lab.collect("s1", "test", "ok").status.success());
     assert_eq!(fs::read_to_string(lab.path("ok/result")).unwrap(), format!("{fixed} it's ok 2 unchanged\n"));
     assert!(!lab.ask("s1", &["cluster", "resubmit", &fixed]).status.success());
+    for (machine, args, message) in [
+        ("s1", vec!["resubmit", &fixed], "successful job"),
+        ("s1", vec!["submit", "--after", "unknown", "--cmd", "true"], "unknown upstream"),
+        ("s1", vec!["submit", "--after", &format!("{fixed}/missing"), "--cmd", "true"], "missing"),
+        ("s1", vec!["submit", "--id", &fixed, "--cmd", "false"], "another job"),
+        ("oak", vec!["submit", "--cmd", "true"], "only the machine"),
+    ] {
+        let out = lab.ask(machine, &[&["cluster"][..], &args, &["--dry-run"]].concat());
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains(message), "{out:?}");
+    }
 }
 
 #[test]
