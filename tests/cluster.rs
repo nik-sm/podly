@@ -1351,3 +1351,55 @@ fn direct_tools_receive_literal_arguments_and_only_podly_managed_mounts() {
     assert!(out.status.success(), "{out:?}: {}", lab.run("s1", &["cluster", "logs", "--stderr", &id]));
     assert_eq!(fs::read_to_string(lab.path("results/item")).unwrap(), "hello world --privileged $HOME\n");
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn two_real_sandboxes_only_control_their_own_jobs() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 2, "");
+    for name in ["alpha", "beta"] {
+        fs::create_dir(lab.path(name)).unwrap();
+    }
+    let id = lab.id("alpha");
+    let sandbox = |project: &str, script: &str| {
+        Command::new(env!("CARGO_BIN_EXE_podly"))
+            .current_dir(lab.path(project))
+            .env("PODLY_STATE_DIR", lab.path("s1"))
+            .env("PODLY_CONFIG_DIR", lab.path("config"))
+            .args(["tmp", "--cluster", "--offline", "--", "bash", "-euc", script])
+            .output()
+            .unwrap()
+    };
+    let first = sandbox(
+        "alpha",
+        &format!(
+            r#"
+        test -S /run/podly-cluster/socket
+        test ! -e /run/podly-cluster/server.json
+        test ! -w /run/podly-cluster/server
+        echo private >file
+        podly cluster workers --json
+        podly cluster submit --force --id {id} --input file --collect result --cmd 'cat input/file >output/from-agent'
+        test "$(cat result/from-agent)" = private
+        podly cluster status {id}
+    "#
+        ),
+    );
+    assert!(first.status.success(), "{first:?}");
+    let other = sandbox(
+        "beta",
+        &format!(
+            r#"
+        test "$(podly cluster status --all --json)" = '[]'
+        for command in 'invite' 'remove oak' 'status {id}' 'cancel {id}' 'logs {id}' 'resubmit {id}' 'cleanup {id}' 'collect {id}' 'submit --force --cmd true --after {id}'; do
+            if podly cluster $command; then echo "allowed $command"; exit 1; fi
+        done
+        podly cluster submit --force --wait --cmd true
+    "#
+        ),
+    );
+    assert!(other.status.success(), "{other:?}");
+    assert!(lab.collect("s1", "alpha", "host-result").status.success());
+}

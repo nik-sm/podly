@@ -213,6 +213,10 @@ impl PodmanOptArgs {
 
 #[derive(Debug, Args, Default, PartialEq)]
 pub struct SandboxLaunchArgs {
+    /// Allow this sandbox to submit and manage this project's jobs on the local server
+    #[cfg(target_os = "linux")]
+    #[arg(long, help_heading = "Sandbox Options")]
+    pub cluster: bool,
     /// Set or forward a variable (repeatable)
     #[arg(short = 'e', value_name = "VAR[=VALUE]", help_heading = "Sandbox Options")]
     pub envs: Vec<String>,
@@ -906,6 +910,15 @@ fn reenter_sandbox(
     if saved.workspace != source_identity(&loc.ws)? || !agent.has_bind(&loc.ws, &loc.cws, true) {
         bail!("the project folder was replaced. Run `podly stop` then `podly run` to refresh mounts");
     }
+    #[cfg(target_os = "linux")]
+    if req.cluster {
+        let directory = crate::cluster::cli::access(&app.paths.state_dir, &loc.ws)?;
+        ensure!(
+            agent.has_bind(&directory, "/run/podly-cluster", false)
+                && agent.has_bind(&std::env::current_exe()?, "/usr/local/bin/podly", false),
+            "this sandbox lacks the cluster mounts. Run podly stop and then podly run --cluster"
+        );
+    }
     let settings = resolve_settings(app.paths, loc, saved.offline, &saved.allow, &saved.podman_opts)?;
     announce(loc, app.paths);
     settings.print_notices();
@@ -1053,6 +1066,13 @@ fn launch_fresh_session(
     let workspace = source_identity(&loc.ws)?;
     let signals = (kind == SessionKind::SingleUse).then(|| Signals::new([SIGINT, SIGTERM, SIGHUP])).transpose()?;
     let (mut args, guard) = build_session_run_args(app, loc, &settings, names, kind, &req.envs)?;
+    #[cfg(target_os = "linux")]
+    if req.cluster {
+        let directory = crate::cluster::cli::access(&paths.state_dir, &loc.ws)?;
+        args.vol(&directory, "/run/podly-cluster", "ro")
+            .vol(&std::env::current_exe()?, "/usr/local/bin/podly", "ro")
+            .env("PODLY_CLUSTER_DIR=/run/podly-cluster");
+    }
     if let Some(lock) = lock {
         args.extend_str(["-d", &settings.image, "sleep", "infinity"]);
         // Losing the launch response may leave the sandbox running. Preserve

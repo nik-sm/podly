@@ -375,6 +375,12 @@ fn folder(state: &Path, name: &str) -> Result<PathBuf> {
 }
 
 pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Result<i32> {
+    if let Some(directory) = std::env::var_os("PODLY_CLUSTER_DIR") {
+        let dir = PathBuf::from(directory);
+        let server = fs::read_to_string(dir.join("server"))?;
+        let socket = dir.join("socket").to_str().context("invalid cluster directory")?.to_owned();
+        return Client(Membership { token: String::new(), server, addresses: format!("unix:{socket}") }).run(command);
+    }
     let client = folder(state, "client")?;
     match command {
         ClusterCommand::Serve { listen, shared_data } => {
@@ -496,6 +502,19 @@ fn join(worker: &Path, client: &Path, name: &str, shared: Option<&Path>) -> Resu
 }
 
 struct Client(Membership);
+
+pub(crate) fn access(state: &Path, ws: &Path) -> Result<PathBuf> {
+    let project = project_id(ws);
+    let mut client = Client::open(&state.join("cluster/client"))?;
+    let Reply::Done = client.ask(&Request::Access { project: project.clone() })?.0 else { bail!("unexpected answer") };
+    let dir = state.join("cluster/server/agents").join(project);
+    ensure!(dir.join("socket").try_exists()?, "run --cluster on the server machine");
+    Ok(dir)
+}
+
+pub(crate) fn project_id(ws: &Path) -> String {
+    super::digest(ws.as_os_str().as_encoded_bytes())
+}
 
 #[derive(Serialize)]
 struct Response {
@@ -664,6 +683,9 @@ impl Client {
         } else {
             Spec::default()
         };
+        if old.is_none() {
+            spec.project = project_id(&crate::config::WorkspaceLocation::locate(&std::env::current_dir()?).ws);
+        }
         spec.replaces = old;
         options.resources.apply(&mut spec.resources);
         if options.time_limit.is_some() {

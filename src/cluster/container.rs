@@ -38,6 +38,8 @@ pub(super) const LONGEST_OUTPUT: usize = 64 << 20;
 pub struct Spec {
     pub script: String,
     #[serde(default)]
+    pub project: String,
+    #[serde(default)]
     pub runtime: super::runtime::Runtime,
     #[serde(default)]
     pub replaces: Option<String>,

@@ -36,7 +36,7 @@ use super::{Membership, digest};
 
 /// Change this with every change that another version would not understand.
 /// Different versions then refuse to talk to each other.
-const PROTOCOL: &[u8] = b"podly/10";
+const PROTOCOL: &[u8] = b"podly/11";
 /// How much one side sends at once, and how much a stranger may send.
 const LONGEST: u64 = 16 << 20;
 const STRANGER: u64 = 4 << 10;
@@ -264,6 +264,15 @@ pub fn ask<Q: Serialize, R: DeserializeOwned>(
     request: &Q,
     body: &[u8],
 ) -> Result<(R, Vec<u8>)> {
+    if member.token.is_empty()
+        && let Some(path) = member.addresses.strip_prefix("unix:")
+    {
+        let stream =
+            std::os::unix::net::UnixStream::connect(path).context("cannot reach this project's cluster socket")?;
+        let mut caller = Caller::local(stream)?;
+        caller.answer(request, body)?;
+        return caller.request(true);
+    }
     let mut link = reach(member)?;
     link.get_mut().write_all(format!("{}\n", member.token).as_bytes())?;
     send(&mut link, request, body)?;
@@ -277,6 +286,11 @@ pub struct Caller {
 }
 
 impl Caller {
+    pub(super) fn local(stream: std::os::unix::net::UnixStream) -> Result<Self> {
+        stream.set_read_timeout(Some(PATIENCE))?;
+        stream.set_write_timeout(Some(PATIENCE))?;
+        Ok(Self { link: BufReader::new(Box::new(stream)), token: String::new() })
+    }
     pub fn accept(stream: TcpStream, key: &Key) -> Result<Self> {
         let mut stream = Timed::new(stream)?;
         let mut config = ServerConfig::builder_with_provider(Arc::new(default_provider()))

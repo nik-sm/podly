@@ -25,6 +25,8 @@ use super::{
 };
 use crate::output::bytes;
 
+mod agent;
+
 /// How many connections of unknown machines one address may have.
 const STRANGERS: usize = 64;
 /// How much output one answer contains.
@@ -35,6 +37,9 @@ const ONLINE: Duration = Duration::from_secs(10);
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    Access {
+        project: String,
+    },
     /// Become a member, with the secret of an invitation.
     Join {
         secret: String,
@@ -237,6 +242,7 @@ struct Waiting {
 }
 
 struct Service {
+    sockets: Mutex<HashSet<String>>,
     waiting: Mutex<HashMap<String, Waiting>>,
     volume: Option<Volume>,
     server: Mutex<Server>,
@@ -283,6 +289,7 @@ pub fn serve(
     let (server, workers, strangers) = (Mutex::new(server), Mutex::default(), Mutex::default());
     let using = RwLock::default();
     let service = Arc::new(Service {
+        sockets: Mutex::default(),
         waiting: Mutex::default(),
         volume,
         server,
@@ -294,6 +301,7 @@ pub fn serve(
         workers,
         strangers,
     });
+    service.restore_sockets()?;
     service.clone().sweep(HashSet::new());
     for stream in listener.incoming() {
         let service = service.clone();
@@ -350,26 +358,37 @@ impl Service {
     }
 
     fn answer(self: Arc<Self>, member: &Member, request: Request, bytes: &[u8]) -> Result<(Reply, Vec<u8>)> {
-        let allowed = match request {
-            Request::Overview
-            | Request::Workers
-            | Request::Join { .. }
-            | Request::List { .. }
-            | Request::Look { .. }
-            | Request::Read { .. } => true,
-            Request::Have(_) | Request::Put(_) | Request::Get(_) => true,
-            Request::Sources { .. } | Request::Sync(_) | Request::Save { .. } | Request::Deliver { .. } => {
-                member.role == Role::Machine
+        let project = (member.role == Role::Agent).then_some(member.id.as_str());
+        let allowed = if let Some(project) = project {
+            self.check_agent(project, &request)?;
+            true
+        } else {
+            match request {
+                Request::Overview
+                | Request::Workers
+                | Request::Join { .. }
+                | Request::List { .. }
+                | Request::Look { .. }
+                | Request::Read { .. } => true,
+                Request::Have(_) | Request::Put(_) | Request::Get(_) => true,
+                Request::Sources { .. } | Request::Sync(_) | Request::Save { .. } | Request::Deliver { .. } => {
+                    member.role == Role::Machine
+                }
+                Request::Access { .. }
+                | Request::Submit { .. }
+                | Request::Cancel { .. }
+                | Request::Clean { .. }
+                | Request::SetLimit { .. }
+                | Request::Invite
+                | Request::Remove { .. } => member.role == Role::Admin,
             }
-            Request::Submit { .. }
-            | Request::Cancel { .. }
-            | Request::Clean { .. }
-            | Request::SetLimit { .. }
-            | Request::Invite
-            | Request::Remove { .. } => member.role == Role::Admin,
         };
         ensure!(allowed, "only the machine of the server can do this. Other machines can look at jobs and run them");
-        let reply = match request {
+        let mut reply = match request {
+            Request::Access { project } => {
+                self.open_socket(&project)?;
+                Reply::Done
+            }
             // The first answer got lost.
             Request::Join { volume, .. } => {
                 self.check_volume(volume.as_deref())?;
@@ -383,13 +402,28 @@ impl Service {
             Request::Sync(sync) => self.sync(member, sync)?,
             Request::Save { job, stream, from } => Reply::Saved(self.save(member, &job, stream, from, bytes)?),
             Request::Have(files) => {
-                Reply::Have(files.iter().map(|content| self.files.have(content)).collect::<Result<_>>()?)
+                let access = self.access(project, &files)?;
+                Reply::Have(
+                    files
+                        .iter()
+                        .zip(access)
+                        .map(|(c, allowed)| if allowed { self.files.have(c) } else { Ok(0) })
+                        .collect::<Result<_>>()?,
+                )
             }
             Request::Put(parts) => {
                 if almost_full(&self.outputs)? {
                     Reply::Full
                 } else {
-                    Reply::Have(self.files.put(&parts, bytes)?)
+                    let _using = self.using.read();
+                    let sizes = self.files.receive(&parts, bytes, project)?;
+                    if let Some(id) = project {
+                        self.remember(
+                            id,
+                            parts.iter().zip(&sizes).filter(|(p, n)| p.content.size == **n).map(|(p, _)| &p.content),
+                        )?;
+                    }
+                    Reply::Have(sizes)
                 }
             }
             Request::Get(parts) => return Ok((Reply::Output, self.files.get(&parts)?)),
@@ -409,10 +443,34 @@ impl Service {
                 let mut settings: Spec = serde_json::from_str(&spec).context("cannot understand the job")?;
                 settings.resources.check()?;
                 settings.runtime.check()?;
-                if let Some(input) = &settings.input
-                    && self.files.complete(input)?.is_none()
-                {
-                    return Ok((Reply::Missing, Vec::new()));
+                if let Some(project) = project {
+                    settings.project = project.to_owned();
+                }
+                if let Some(input) = &settings.input {
+                    if !self.access(project, std::slice::from_ref(input))?.into_iter().all(|yes| yes) {
+                        return Ok((Reply::Missing, Vec::new()));
+                    }
+                    let Some(tree) = self.files.complete(input)? else { return Ok((Reply::Missing, Vec::new())) };
+                    let contents: Vec<_> = tree.contents().into_iter().cloned().collect();
+                    if !self.access(project, &contents)?.into_iter().all(|yes| yes) {
+                        return Ok((Reply::Missing, Vec::new()));
+                    }
+                    ensure!(
+                        project.is_none()
+                            || tree.0.iter().all(|(path, entry)| {
+                                match path.split_once('/') {
+                                    None => {
+                                        matches!(path.as_str(), "input" | "worktree")
+                                            && matches!(entry, super::files::Entry::Folder)
+                                    }
+                                    Some((dir, _)) => matches!(dir, "input" | "worktree"),
+                                }
+                            }),
+                        "expected input or worktree files"
+                    );
+                    if project.is_none() && !settings.project.is_empty() {
+                        self.remember(&settings.project, contents.iter().chain([input]))?;
+                    }
                 }
                 let mut owner = self.server.lock();
                 if !settings.after.is_empty() && owner.store().get(&job)?.is_none() {
@@ -463,7 +521,7 @@ impl Service {
                 if !dry_run && present {
                     server.clean(&job)?;
                     drop(server);
-                    self.sweep(lists.into_iter().collect());
+                    self.clone().sweep(lists.into_iter().collect());
                 }
                 Reply::Cleaned { server: present, shared }
             }
@@ -475,12 +533,12 @@ impl Service {
                 Reply::Done
             }
             Request::Overview => {
-                let jobs = self.server.lock().overview()?;
+                let jobs = self.server.lock().overview(project)?;
                 self.list(jobs, 0)?
             }
             Request::Workers => Reply::Workers(self.worker_list()),
             Request::List { seen } => {
-                let (jobs, seen) = self.server.lock().store().changes(seen)?;
+                let (jobs, seen) = self.server.lock().store().project_changes(seen, project)?;
                 self.list(jobs, seen)?
             }
             Request::Look { job } => {
@@ -497,6 +555,9 @@ impl Service {
                 Reply::Done
             }
         };
+        if let Some(project) = project {
+            self.restrict(project, &mut reply)?;
+        }
         Ok((reply, Vec::new()))
     }
 
@@ -638,6 +699,12 @@ impl Service {
         ensure!(self.server.lock().had(member, &job)?, "job {job} belongs to another worker");
         let Some(tree) = self.files.complete(&list)? else { return Ok(Reply::Missing) };
         let (files, bytes) = (tree.files().count() as u64, tree.bytes());
+        let known = self.server.lock().store().get(&job)?.context("unknown job")?;
+        if let Ok(spec) = serde_json::from_str::<Spec>(&known.spec)
+            && !spec.project.is_empty()
+        {
+            self.remember(&spec.project, tree.contents().into_iter().chain([&list]))?;
+        }
         self.server.lock().deliver(&Results { job, list: Some(list), files, bytes, problem })?;
         step("delivered");
         Ok(Reply::Done)
@@ -733,6 +800,7 @@ mod tests {
         let (server, workers, strangers) = (Mutex::new(server), Mutex::default(), Mutex::default());
         let (files, using) = (Files::open(&folder.join("files"), true).unwrap(), RwLock::default());
         Arc::new(Service {
+            sockets: Mutex::default(),
             waiting: Mutex::default(),
             volume: None,
             server,
@@ -788,7 +856,7 @@ mod tests {
         let text = String::new;
         // The first number says who may send it: 1 any machine, 2 the server's own user.
         let none = || Content { hash: "0".repeat(64), size: 1 };
-        let requests: [(u8, &dyn Fn() -> Request); 19] = [
+        let requests: [(u8, &dyn Fn() -> Request); 20] = [
             (1, &|| Request::Sources { job: "job".into() }),
             (1, &|| Request::Sync(sync(0))),
             (1, &|| Request::Save { job: "job".into(), stream: Stream::Stdout, from: 0 }),
@@ -799,6 +867,7 @@ mod tests {
             (3, &|| Request::List { seen: 0 }),
             (3, &|| Request::Read { job: text(), stream: Stream::Stdout, from: 0 }),
             (2, &|| Request::SetLimit { gb: 100 }),
+            (2, &|| Request::Access { project: text() }),
             (2, &|| Request::Invite),
             (2, &|| Request::Remove { name: text() }),
             (3, &|| Request::Join { volume: None, secret: text(), name: text() }),
@@ -1035,5 +1104,32 @@ mod tests {
         assert_eq!(service.read("a", Stream::Stdout, 4).unwrap(), b"two");
         assert_eq!(service.read("a", Stream::Stderr, 0).unwrap(), b"");
         assert!(service.read("../a", Stream::Stdout, 0).is_err());
+    }
+    #[test]
+    fn an_agent_must_actually_supply_the_bytes_of_a_known_file() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir()?;
+        let service = service(dir.path());
+        let bytes = b"private";
+        let file = Content { hash: format!("{:x}", Sha256::digest(bytes)), size: bytes.len() as u64 };
+        let part = Part { content: file.clone(), length: file.size, from: 0 };
+        service.files.put(std::slice::from_ref(&part), bytes)?;
+        let agent = Member { id: "project".into(), role: Role::Agent, name: "agent".into() };
+        let get = || service.clone().answer(&agent, Request::Get(vec![part.clone()]), &[]);
+        assert!(get().is_err());
+        let Reply::Have(sizes) = service.clone().answer(&agent, Request::Have(vec![file.clone()]), &[])?.0 else {
+            bail!("unexpected answer")
+        };
+        assert_eq!(sizes, [0]);
+        let put = |p, b: &[u8]| service.clone().answer(&agent, Request::Put(vec![p]), b);
+        put(Part { from: 7, length: 0, ..part.clone() }, &[])?;
+        assert!(get().is_err());
+        assert!(put(part.clone(), b"guessed").is_err());
+        assert!(get().is_err());
+        put(Part { length: 3, ..part.clone() }, b"pri")?;
+        assert!(get().is_err());
+        put(Part { length: 4, from: 3, ..part.clone() }, b"vate")?;
+        assert_eq!(get()?.1, bytes);
+        Ok(())
     }
 }

@@ -17,6 +17,8 @@ pub enum Role {
     Machine,
     /// The user of the server's own machine, who can do everything else.
     Admin,
+    /// Local Unix socket. This role has no network credential.
+    Agent,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +49,9 @@ CREATE TABLE IF NOT EXISTS former (id TEXT PRIMARY KEY, name TEXT NOT NULL) STRI
 CREATE TABLE IF NOT EXISTS results (
     job TEXT PRIMARY KEY, list TEXT, files INTEGER NOT NULL, bytes INTEGER NOT NULL, problem TEXT NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS project_files (
+    project TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (project,hash)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS replacements (old TEXT PRIMARY KEY, new TEXT UNIQUE NOT NULL, place INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS invitations (secret TEXT PRIMARY KEY, until INTEGER NOT NULL) STRICT;

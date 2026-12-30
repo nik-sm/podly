@@ -135,7 +135,11 @@ impl Store {
 
     /// Some of the jobs that changed after `seen`, and what to ask for next time.
     pub fn changes(&self, seen: i64) -> Result<(Vec<Job>, i64)> {
-        let mut jobs = self.select("WHERE changed > ? ORDER BY changed LIMIT 500", [seen])?;
+        self.project_changes(seen, None)
+    }
+
+    pub(super) fn project_changes(&self, seen: i64, project: Option<&str>) -> Result<(Vec<Job>, i64)> {
+        let mut jobs=self.select("WHERE changed > ?1 AND (?2 IS NULL OR (spec<>'' AND json_extract(spec,'$.project')=?2)) ORDER BY changed LIMIT 500",params![seen,project])?;
         shorten(&mut jobs);
         let last = jobs
             .last()

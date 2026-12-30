@@ -202,7 +202,13 @@ impl Files {
     /// Add parts that directly follow what is here. Returns how much is here
     /// of each file then, so that the sender knows how to go on. A complete
     /// file has been checked, and is safe on the disk if it has to be.
-    pub fn put(&self, parts: &[Part], mut bytes: &[u8]) -> Result<Vec<u64>> {
+    pub fn put(&self, parts: &[Part], bytes: &[u8]) -> Result<Vec<u64>> {
+        self.receive(parts, bytes, None)
+    }
+
+    /// When the sender has no rights to a digest, require a full verified
+    /// upload. A guessed digest or a partial upload never proves ownership.
+    pub(super) fn receive(&self, parts: &[Part], mut bytes: &[u8], project: Option<&str>) -> Result<Vec<u64>> {
         let mut work = Vec::new();
         for part in parts {
             let (own, rest) = usize::try_from(part.length)
@@ -214,7 +220,7 @@ impl Files {
         }
         ensure!(bytes.is_empty(), "there are too many bytes");
         in_parallel(&work, |(part, bytes, have)| {
-            have.store(usize::try_from(self.put_one(part, bytes)?)?, Ordering::Relaxed);
+            have.store(usize::try_from(self.put_one(part, bytes, project)?)?, Ordering::Relaxed);
             Ok(())
         })?;
         if self.durable {
@@ -229,11 +235,14 @@ impl Files {
         Ok(work.into_iter().map(|(_, _, have)| have.into_inner() as u64).collect())
     }
 
-    fn put_one(&self, part: &Part, bytes: &[u8]) -> Result<u64> {
+    fn put_one(&self, part: &Part, bytes: &[u8], project: Option<&str>) -> Result<u64> {
         let Part { content, from, .. } = part;
-        let (place, new) = (self.place(content)?, self.folder.join("new").join(&content.hash));
+        let place = self.place(content)?;
+        let partial =
+            project.map_or_else(|| content.hash.clone(), |id| format!("{id}-{}-{}", content.hash, content.size));
+        let new = self.folder.join("new").join(partial);
         let mut file = loop {
-            if place.exists() {
+            if project.is_none() && place.exists() {
                 return Ok(content.size);
             }
             let file = File::options().create(true).append(true).read(true).open(&new)?;
@@ -246,9 +255,11 @@ impl Files {
             }
         };
         let have = file.metadata()?.len();
-        if have != *from {
+        // A complete partial file may have survived a crash before verification.
+        if have != *from && have != content.size {
             return Ok(have);
         }
+        let bytes = if have == content.size && have != *from { &[] } else { bytes };
         let now = have + bytes.len() as u64;
         ensure!(now <= content.size, "{} is longer than it should be", content.hash);
         file.write_all(bytes)?;
