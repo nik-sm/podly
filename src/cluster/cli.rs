@@ -164,8 +164,8 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     /// Replace a queued, unsuccessful or lost job. Waiting jobs follow the replacement.
     /// Specify the complete job as for submit. Podly uses the current files,
     /// image and defaults. Repeat every option the replacement needs.
-    /// A queued replacement keeps the original place. Check a lost worker
-    /// before resubmitting. The original job might still run.
+    /// A queued replacement keeps the original place. The server requests
+    /// cancellation of a lost job. Both jobs can run until the worker reconnects.
     #[command(
         override_usage = "podly cluster resubmit <ID> [OPTIONS] <SCRIPT|--cmd COMMAND|--entrypoint PATH|--image-entrypoint> [-- <ARG>...]"
     )]
@@ -207,7 +207,7 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         /// Maximum wait, for example 30s or 2h (exit 124 on timeout)
         #[arg(long,value_name="TIME",value_parser=seconds)]
         timeout: Option<u32>,
-        /// Print JSON
+        /// Print an array for --any or multiple IDs. Otherwise print one JSON object.
         #[arg(long)]
         json: bool,
     },
@@ -980,11 +980,14 @@ impl Client {
                 if let Some(id) = job {
                     let line = match self.lookup(&id) {
                         Ok(line) => line,
-                        Err(e) if json => {
-                            print_lines(&[Line::error(&id, format!("{e:#}"))], true, true)?;
+                        Err(e) => {
+                            if json {
+                                print_lines(&[Line::error(&id, format!("{e:#}"))], true, true)?;
+                            } else {
+                                eprintln!("podly: {e:#}");
+                            }
                             return Ok(3);
                         }
-                        Err(e) => return Err(e),
                     };
                     print_lines(&[line], true, json)?;
                 } else {

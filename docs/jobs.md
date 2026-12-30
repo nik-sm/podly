@@ -122,7 +122,7 @@ After the server accepts a job, the client uses the following output streams. A 
 
 `--quiet` changes the output only with `--wait`. The client’s `--timeout` limits waiting and collection, including downloads. On timeout the client exits 124 and leaves the job running. An incomplete download leaves the destination absent. The job’s `--time-limit` tells the worker when to end a job. Use `podly cluster cancel ID` to request cancellation.
 
-`wait --any` selects the earliest recorded finish time in Unix seconds. The lowest job ID breaks ties. JSON marks the selected job with `selected: true`. A batch lookup error returns exit code 3 and preserves the other job statuses. A blocked dependency returns exit code 5 when no other job can progress.
+`wait --any` selects the earliest recorded finish time in Unix seconds. The lowest job ID breaks ties. `wait --any --json` always prints an array, even with one job. The selected job has `selected: true`. Ordinary `wait --json` prints one object for one ID and an array for several IDs. The worker can still be uploading results when `wait` returns. Use `collect` to wait for the files. A batch lookup error returns exit code 3 and preserves the other job statuses. A blocked dependency returns exit code 5 when no other job can progress.
 
 ### Replace a job
 

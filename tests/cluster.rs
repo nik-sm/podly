@@ -2210,6 +2210,10 @@ fn wait_keeps_each_status_and_bounds_a_stalled_server_reply() {
     lab.serve("s1", "");
     let id = lab.run("s1", &["cluster", "submit", "--force", "--worker", "spruce", "--cmd", "true"]);
     assert!(lab.run("s1", &["cluster", "status", &id]).contains("requested worker spruce"));
+    for args in [&["--json"][..], &[]] {
+        let out = lab.command("s1", &["cluster", "status", "missing"]).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{out:?}");
+    }
     let out = lab.ask("s1", &["cluster", "wait", &id, "missing", "--json"]);
     assert_eq!(out.status.code(), Some(3));
     let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -2243,6 +2247,12 @@ fn wait_any_selects_the_earliest_end_and_never_treats_file_names_as_cancellation
     );
     assert_eq!(failed.status.code(), Some(1), "{failed:?}");
     lab.run("s1", &["cluster", "submit", "--id", &z, "--wait", "--cmd", "true"]);
+    let one = lab.run("s1", &["cluster", "wait", &z, "--any", "--json"]);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&one).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["selected"], true);
+    let one = lab.run("s1", &["cluster", "wait", &z, "--json"]);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&one).unwrap()["id"], z);
     for ids in [[&a, &z], [&z, &a]] {
         let out = lab.ask("s1", &["cluster", "wait", ids[0], ids[1], "--any", "--json"]);
         assert_eq!(out.status.code(), Some(1), "{out:?}");

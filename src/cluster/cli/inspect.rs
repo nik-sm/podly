@@ -212,7 +212,7 @@ impl Client {
             eprintln!("Wait timed out. The jobs are unchanged.");
         }
         if !quiet {
-            print_lines(&lines, jobs.len() == 1, json)?;
+            print_lines(&lines, !any && jobs.len() == 1, json)?;
         }
         Ok(code)
     }
