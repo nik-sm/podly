@@ -196,7 +196,7 @@ impl Server {
 
     pub fn check_cleanup(&self, id: &str) -> Result<()> {
         for job in self.store.open_jobs()? {
-            if job.server != self.id || job.spec.is_empty() {
+            if job.server != self.id || job.canceled || job.spec.is_empty() {
                 continue;
             }
             for dep in serde_json::from_str::<Spec>(&job.spec)?.after {
@@ -249,6 +249,10 @@ impl Server {
         self.store.together(|store| {
             if queued {
                 old.end = Some(super::End::not_started("replaced"));
+                store.put(&old)?;
+            } else if old.worker.is_some() && old.end.is_none() {
+                // A lost worker may still start or be running the original.
+                old.canceled = true;
                 store.put(&old)?;
             }
             store.put(&new)?;

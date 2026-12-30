@@ -584,6 +584,80 @@ fn a_job_is_lost_if_its_worker_is_gone_for_good() {
     assert_eq!((lab.status("s1", "job").unwrap().state.as_str(), lab.seen("starts", "job")), ("lost", 1));
 }
 
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn replacing_a_lost_job_stops_the_original_when_its_worker_rejoins() {
+    for running in [false, true] {
+        let mut lab = Lab::new();
+        lab.serve("s1", if running { "" } else { "granted" });
+        lab.join("s1", "oak");
+        lab.work("oak", 1, "");
+        assert!(lab.submit("s1", "old", 300).status.success());
+        if running {
+            lab.started("old");
+            lab.kill("oak");
+        } else {
+            lab.crashed("s1");
+            lab.kill("oak");
+            lab.serve("s1", "");
+        }
+        lab.run("s1", &["cluster", "remove", "oak"]);
+        lab.join("s1", "elm");
+        lab.work("elm", 1, "");
+        lab.run(
+            "s1",
+            &[
+                "cluster",
+                "resubmit",
+                &lab.id("old"),
+                "--force",
+                "--worker",
+                "elm",
+                "--cmd",
+                "true",
+                "--wait",
+                "--timeout",
+                "15s",
+            ],
+        );
+        // Cancellation must survive a server crash between replacement and rejoin.
+        lab.kill("s1");
+        lab.serve("s1", "");
+        lab.join("s1", "oak");
+        lab.work("oak", 1, "");
+        let status = lab.end("s1", "old", 300);
+        assert_eq!(status.state, if running { "failed" } else { "not started" });
+        assert_eq!(status.reason, "canceled");
+        assert_eq!(lab.seen("starts", "old"), usize::from(running));
+        assert_eq!(lab.seen("ends", "old"), 0);
+    }
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn replacing_a_lost_job_keeps_results_completed_offline() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let old = lab.id("old");
+    let script =
+        "echo old >>/witness/starts; while [ ! -e /witness/release ]; do sleep .1; done; echo original >output/value";
+    lab.run("s1", &["cluster", "submit", "--force", "--id", &old, "--cmd", script]);
+    lab.started("old");
+    lab.kill("oak");
+    lab.run("s1", &["cluster", "remove", "oak"]);
+    fs::write(lab.path("witness/release"), "").unwrap();
+    let result = lab.path("oak/cluster/worker/jobs").join(&old).join("result");
+    wait("the job helper records the original exit", || result.exists().then_some(()));
+    lab.run("s1", &["cluster", "resubmit", &old, "--force", "--cmd", "echo replacement >output/value"]);
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    assert!(lab.collect("s1", "old", "original").status.success());
+    assert_eq!(fs::read_to_string(lab.path("original/value")).unwrap(), "original\n");
+    assert_eq!(lab.seen("starts", "old"), 1);
+}
+
 /// As if an update of Podman had broken something.
 #[test]
 #[ignore = "requires rootless Podman and the podly base image"]

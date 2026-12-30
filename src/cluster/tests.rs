@@ -615,7 +615,7 @@ fn replacement_chain_keeps_place_and_never_redirects_a_started_job() -> anyhow::
         after: after.split_whitespace().map(|a| a.parse().unwrap()).collect(),
         ..Default::default()
     };
-    for (id, needs) in [("a", ""), ("b", "a/file"), ("c", "b"), ("d", "")] {
+    for (id, needs) in [("a", ""), ("b", "a/file"), ("c", "b"), ("d", "c/result")] {
         s.submit(me, id, &serde_json::to_string(&spec(needs))?)?;
     }
     let order = |s: &Server| s.queue().unwrap().into_iter().map(|j| j.id).collect::<Vec<_>>();
@@ -654,8 +654,11 @@ fn replacement_chain_keeps_place_and_never_redirects_a_started_job() -> anyhow::
     assert_eq!(s.pending(&spec("a/file").after, None)?, Some(Blocked("fixed".into())));
     s.grant("d", "node")?;
     s.remove("oak")?;
+    assert!(s.check_cleanup("c").is_err());
     s.replace(me, "explicit", "d", &spec(""))?;
+    s.check_cleanup("c")?;
     assert_eq!(s.latest("d")?.id, "explicit");
+    assert!(s.store.get("d")?.unwrap().canceled);
     Ok(())
 }
 
