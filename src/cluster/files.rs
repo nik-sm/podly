@@ -669,10 +669,11 @@ pub fn results(folder: &Path) -> Result<(Capture, Vec<String>)> {
                 _ => problems.push(format!("{name} is a link to something outside")),
             }
         } else if kind.is_file() {
-            if File::open(path).is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied) {
-                // Capture reads the executable bit after reopening the file.
-                let mode = entry.metadata()?.permissions().mode();
-                fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o400))?;
+            // The job runs as the worker. Keep executable files executable.
+            let mode = entry.metadata()?.mode();
+            let readable = mode | 0o400;
+            if readable != mode {
+                fs::set_permissions(path, fs::Permissions::from_mode(readable))?;
             }
             files.push((name, path.to_owned()));
         } else {
@@ -857,6 +858,20 @@ mod tests {
             ("a", "b/../c", false), // `b` could be a link to a folder further up.
         ] {
             assert_eq!(stays_inside(path, target), inside, "{path} -> {target}");
+        }
+    }
+
+    #[test]
+    fn packing_adds_only_missing_owner_read_permission() {
+        for (before, after, run) in [(0o755, 0o755, true), (0o111, 0o511, true), (0, 0o400, false)] {
+            let folder = tempfile::tempdir().unwrap();
+            let file = folder.path().join("app");
+            fs::write(&file, "code").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(before)).unwrap();
+            let (capture, problems) = results(folder.path()).unwrap();
+            assert!(problems.is_empty());
+            assert_eq!(file.metadata().unwrap().mode() & 0o777, after);
+            assert_eq!(capture.tree.0["app"], Entry::File { content: content(b"code"), run });
         }
     }
 
