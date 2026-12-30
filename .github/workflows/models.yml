@@ -8,24 +8,16 @@ on:
       - .github/workflows/models.yml
       - verification/check.sh
       - verification/cluster/*
-      - src/cluster/mod.rs
-      - src/cluster/store.rs
-      - src/cluster/server.rs
-      - src/cluster/journal.rs
-      - src/cluster/link.rs
-      - src/cluster/tests.rs
+      - src/cluster/**
+      - tests/cluster.rs
       - .cargo/mutants.toml
   pull_request:
     paths:
       - .github/workflows/models.yml
       - verification/check.sh
       - verification/cluster/*
-      - src/cluster/mod.rs
-      - src/cluster/store.rs
-      - src/cluster/server.rs
-      - src/cluster/journal.rs
-      - src/cluster/link.rs
-      - src/cluster/tests.rs
+      - src/cluster/**
+      - tests/cluster.rs
       - .cargo/mutants.toml
   workflow_call:
 

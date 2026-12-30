@@ -3,42 +3,53 @@
 \* After the worker withdraws capacity the server sends only existing grants.
 EXTENDS Naturals
 CONSTANT Fault
-VARIABLES mode, state, late, canceled
-vars == <<mode,state,late,canceled>>
+VARIABLES mode, state, late, canceled, pending, supervisor
+vars == <<mode,state,late,canceled,pending,supervisor>>
 Jobs == 1..3
 Init ==
     /\ mode = "run" /\ state = [j \in Jobs |-> "queued"]
+    /\ supervisor = TRUE /\ pending = FALSE
     /\ late = FALSE /\ canceled = FALSE
 Stop ==
     /\ mode = "run" /\ mode' \in {"cancel","drain"}
-    /\ UNCHANGED <<state,late,canceled>>
+    /\ UNCHANGED <<state,late,canceled,pending,supervisor>>
 Grant(j) ==
     /\ state[j] = "queued" /\ (mode = "run" \/ Fault = "late")
     /\ state' = [state EXCEPT ![j] = "granted"]
-    /\ late' = (mode # "run") /\ UNCHANGED <<mode,canceled>>
+    /\ late' = (mode # "run") /\ UNCHANGED <<mode,canceled,pending,supervisor>>
 Start(j) ==
     /\ state[j] = "granted" /\ (mode # "cancel" \/ Fault = "cancel")
     /\ state' = [state EXCEPT ![j] = "running"]
-    /\ canceled' = (mode = "cancel") /\ UNCHANGED <<mode,late>>
+    /\ canceled' = (mode = "cancel") /\ UNCHANGED <<mode,late,pending,supervisor>>
 End(j) ==
     /\ state[j] = "running" \/ (mode = "cancel" /\ state[j] = "granted")
     /\ state' = [state EXCEPT ![j] = "finished"]
-    /\ UNCHANGED <<mode,late,canceled>>
+    /\ UNCHANGED <<mode,late,canceled,pending,supervisor>>
 Done == \A j \in Jobs : state[j] \in {"queued","finished"}
 Quit ==
-    /\ mode \in {"cancel","drain"} /\ (Done \/ Fault = "early")
-    /\ mode' = "stopped" /\ UNCHANGED <<state,late,canceled>>
+    /\ mode \in {"cancel","drain"} /\ (Done \/ Fault = "early" \/ (~supervisor /\ Fault = "unlocked"))
+    /\ mode' = "stopped" /\ UNCHANGED <<state,late,canceled,pending,supervisor>>
 \* Automatic starts after a crash or reboot retain an operator stop. Only
 \* an explicit start clears a completed stop.
 Boot ==
     /\ mode # "run"
     /\ mode' = IF Fault = "restart" THEN "run" ELSE mode
     /\ late' = (mode' = "run")
-    /\ UNCHANGED <<state,canceled>>
+    /\ UNCHANGED <<state,canceled,pending,supervisor>>
 Resume ==
     /\ mode = "stopped" /\ mode' = "run"
-    /\ UNCHANGED <<state,late,canceled>>
-Next == Boot \/ Resume \/ Stop \/ Quit \/ \E j \in Jobs : Grant(j) \/ Start(j) \/ End(j)
+    /\ UNCHANGED <<state,late,canceled,pending,supervisor>>
+Crash ==
+    /\ supervisor' = ~supervisor
+    /\ UNCHANGED <<state,mode,late,canceled,pending>>
+Offer ==
+    /\ mode = "run" /\ pending' = TRUE
+    /\ UNCHANGED <<state,mode,late,canceled,supervisor>>
+Delayed ==
+    /\ pending /\ pending' = FALSE
+    /\ late' = (late \/ (mode # "run" /\ Fault = "stale"))
+    /\ UNCHANGED <<state,mode,canceled,supervisor>>
+Next == Crash \/ Offer \/ Delayed \/ Boot \/ Resume \/ Stop \/ Quit \/ \E j \in Jobs : Grant(j) \/ Start(j) \/ End(j)
 Spec == Init /\ [][Next]_vars
 Safe == ~late /\ ~canceled /\ (mode = "stopped" => Done)
 =============================================================================

@@ -35,6 +35,7 @@ If you change a rule, change the model first. TLC then reports the new number of
 
 | Rule | Without it | Shortest example |
 |---|---|---|
+| A retry names its original server | Second start | `retarget` |
 | Only the server that accepted a job can grant it | Second start | `adopt`, 15 steps |
 | A job is granted once, even if nobody answers | Second start | `regrant`, 13 |
 | The grant is on disk before the server sends it | Second start | `sendFirst`, 11 |
@@ -42,6 +43,7 @@ If you change a rule, change the model first. TLC then reports the new number of
 | The permission to launch is only in memory. A restarted worker does not get it back | Second start | `relaunch`, 10 |
 | A worker reports an end only when no launcher and no process is left | A job runs after its end | `concludeEarly`, 9 |
 | "Not started" needs proof. An empty process list is no proof | A false "not started" | `guess`, 11 |
+| A retry names its original server | Second start | `retarget` |
 | Only the server that accepted a job can cancel it for good | A false "not started" | `cancelFinal`, 10 |
 | A late report never replaces a result | A result disappears | `overwrite`, 10 |
 
@@ -78,6 +80,7 @@ The cluster check also runs the following models and verifies counterexamples wi
 | Model | Rules |
 |---|---|
 | [Depends](Depends.tla) | Dependencies, replacement, queue order and recovery |
+| [Recovery](Recovery.tla) | Former assignments, partial journal reports and lost results |
 | [Placement](Placement.tla) | Worker capacity, exclusive GPUs and reservations |
 | [Affinity](Affinity.tla) | Bounded preference for the previous build worker |
 | [Workspace](Workspace.tla) | Serial builds and reuse after success |

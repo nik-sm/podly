@@ -8,7 +8,7 @@
 EXTENDS Naturals, FiniteSets
 CONSTANTS Jobs, Servers, Workers, Keys, Copies, Fault
 VARIABLES
-    origin,     \* the server that accepted a job, part of the job ID
+    origin,     \* original server in the client retry token
     home,       \* the worker and server that a key was made for
     rows,       \* the job list of each server, on its disk
     copies,     \* old copies of the job list. Every worker keeps one
@@ -45,11 +45,11 @@ Init ==
     /\ permit = {} /\ flight = {} /\ starts = [j \in Jobs |-> 0]
     /\ proc = [x \in Workers |-> [j \in Jobs |-> "none"]]
 
-\* The server. The client picks a random job ID that names the server, and
+\* The server. The client picks a random ID and records its destination. It
 \* sends the same ID again if a reply is lost, also much later.
 Owns(s,j) == origin[j] = s
 Submit(s,j) ==
-    /\ origin[j] \in {0,s} /\ ~rows[s][j].known
+    /\ (origin[j] \in {0,s} \/ Fault = "retarget") /\ ~rows[s][j].known
     /\ origin' = [origin EXCEPT ![j] = s] /\ rows' = [rows EXCEPT ![s][j] = Row(0,"none")]
     /\ UNCHANGED <<home,copies,wire,disk,machine>>
 \* Only the server that accepted a job knows that nobody can start it. For any

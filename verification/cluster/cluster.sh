@@ -18,7 +18,7 @@ cluster none '{1,2}' '{1,2,3}' "$promises" 0
 count '2 workers, 3 keys'
 workers=1
 # Each rule is needed, and so are both assumptions about disks.
-for fault in adopt regrant sendFirst startFirst relaunch oldServer oldWorker; do
+for fault in retarget adopt regrant sendFirst startFirst relaunch oldServer oldWorker; do
     cluster "$fault" '{1,2}' '{1,2}' 'INVARIANT Once' 12
 done
 cluster concludeEarly '{1,2}' '{1,2}' 'INVARIANT Over' 12
@@ -62,7 +62,7 @@ run_tlc Placement Spec 'INVARIANT Capacity' 12 'CONSTANT Fault = "forget"'
 run_tlc Placement Spec 'INVARIANT Distinct' 12 'CONSTANT Fault = "gpu"'
 run_tlc Placement Spec 'INVARIANT Protected' 12 'CONSTANT Fault = "bypass"'
 run_tlc Drain Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
-for fault in late cancel early restart; do
+for fault in late cancel early restart stale unlocked; do
     run_tlc Drain Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Workspace Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
@@ -73,4 +73,8 @@ run_tlc Affinity Spec 'INVARIANT Safe
 PROPERTY Progress' 0 'CONSTANT Fault = "none"'
 for fault in skip age; do
     run_tlc Affinity Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
+done
+run_tlc Recovery Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
+for fault in copy partial wait; do
+    run_tlc Recovery Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
