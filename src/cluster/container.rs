@@ -220,11 +220,17 @@ impl Containers {
         let (out, err) = (read(Stream::Stdout), read(Stream::Stderr));
         fs::remove_dir_all(self.job(&id))?;
         let expected = "no network\nno capabilities\nno new privileges\nread-only base\nwritable folder\n";
+        // Podman can print diagnostics before the test starts, especially after
+        // a power failure. Require the test's own line and retain the warning.
+        let diagnostics = err.strip_suffix("error output\n");
         ensure!(
-            end == End::failed("exit code 7") && out == expected && err == "error output\n",
+            end == End::failed("exit code 7") && out == expected && diagnostics.is_some(),
             "Podman does not isolate jobs as expected on this machine, so this worker takes none.\n{}\n{out}{err}",
             end.reason
         );
+        if let Some(message) = diagnostics.filter(|s| !s.is_empty()) {
+            eprintln!("Podman reported during the startup check: {message:?}");
+        }
         Ok(())
     }
 

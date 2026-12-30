@@ -62,6 +62,7 @@ impl Lab {
 if [ \"$1\" = run ]; then
     shift
     for arg; do shift; [ \"$arg\" = \"$WITHOUT\" ] || set -- \"$@\" \"$arg\"; done
+    case \"$*\" in *--name=podlyjob-check-*) echo 'diagnostic before container startup' >&2;; esac
     exec {podman} run --volume={}:/witness \"$@\"
 fi
 exec {podman} \"$@\"
