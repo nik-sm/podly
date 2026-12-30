@@ -68,6 +68,9 @@ fn quoted(commands: &[String]) -> String {
     commands.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(" or ")
 }
 
+pub(crate) const SCRIPT_ARGS: &str =
+    "to pass arguments to a script, use `--input ./build.sh --entrypoint /job/input/build.sh -- --test`";
+
 /// A better message than Clap's, if there is one.
 pub fn explain(error: &Error, args: impl Iterator<Item = OsString>) -> Option<String> {
     let args: Vec<_> = args.map(|a| a.to_string_lossy().into_owned()).filter(|a| a != "help").collect();
@@ -104,7 +107,23 @@ pub fn explain(error: &Error, args: impl Iterator<Item = OsString>) -> Option<St
         });
     }
     let word = strings(error, ContextKind::InvalidArg).pop()?;
-    if error.kind() != ErrorKind::UnknownArgument || word.starts_with('-') {
+    if error.kind() != ErrorKind::UnknownArgument {
+        return None;
+    }
+    if word.starts_with('-') {
+        // Clap suggests `-- --flag` even after a positional script, which
+        // takes no arguments. Keep typo hints for Podly's own options.
+        if group == "cluster"
+            && matches!(args.get(1).map(String::as_str), Some("submit" | "resubmit"))
+            && error.get(ContextKind::SuggestedArg).is_none()
+        {
+            let prefix = args.iter().map(String::as_str).take_while(|a| a.split('=').next() != Some(&word));
+            let parsed = Cli::command().try_get_matches_from(std::iter::once("podly").chain(prefix)).ok()?;
+            let (_, job) = parsed.subcommand_matches("cluster")?.subcommand()?;
+            if job.contains_id("script") {
+                return Some(SCRIPT_ARGS.into());
+            }
+        }
         return None;
     }
     // Arguments may include secrets in -e or in the command itself.

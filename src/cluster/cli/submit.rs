@@ -82,8 +82,11 @@ impl Client {
         if direct {
             spec.runtime.direct =
                 Some(crate::cluster::runtime::Direct { program: options.entrypoint, args: options.arguments });
-        } else {
-            ensure!(options.arguments.is_empty(), "arguments after -- need --entrypoint or --image-entrypoint");
+        } else if !options.arguments.is_empty() {
+            if options.script.as_deref().is_some_and(|path| path != Path::new("-")) {
+                bail!("{}", crate::suggest::SCRIPT_ARGS);
+            }
+            bail!("arguments after -- need --entrypoint or --image-entrypoint");
         }
         spec.runtime.check()?;
         if spec.runtime.mounts.iter().any(|mount| mount.starts_with("worktree:")) {

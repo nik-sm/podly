@@ -2242,6 +2242,18 @@ fn direct_tools_receive_literal_arguments_and_only_podly_managed_mounts() {
     lab.join("s1", "oak");
     lab.work("oak", 1, "");
     let id = lab.id("entry");
+    let script = lab.path("build.sh");
+    program::write_program(&script, "#!/bin/sh\ntest \"$1\" = --test\n");
+    let run = |args: &[&str]| {
+        lab.command("s1", &["cluster", "submit"]).current_dir(lab.dir.path()).args(args).output().unwrap()
+    };
+    let example = "--input ./build.sh --entrypoint /job/input/build.sh -- --test";
+    for bad in [&["./build.sh", "--test"][..], &["./build.sh", "--", "--test"]] {
+        let out = run(bad);
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains(example), "{out:?}");
+    }
+    let out = run(&[&["--force", "--wait"][..], &example.split_whitespace().collect::<Vec<_>>()].concat());
+    assert!(out.status.success(), "{out:?}");
     for bad in ["/etc:/secrets", "input:/job", "tmp:/proc", "output:/data:ro"] {
         assert!(!lab.ask("s1", &["cluster", "submit", "--mount", bad, "--cmd", "true"]).status.success());
     }
@@ -3784,6 +3796,9 @@ fn a_forced_job_shows_all_matching_constraints_and_unknown_images_explain_the_de
     let bad = lab.ask("s1", &["cluster", "submit", "--force", "--cmd", "true", "--image", "missing"]);
     let why = String::from_utf8_lossy(&bad.stderr);
     assert!(why.contains("cluster sandbox") && why.contains("cluster default"), "{why}");
+    let tag = lab.ask("s1", &["cluster", "submit", "--cmd", "true", "--image", "debian:trixie-slim"]);
+    let why = String::from_utf8_lossy(&tag.stderr);
+    assert!(why.contains("published Podly image") && !why.contains("prefix"), "{why}");
 }
 
 /// Stop in the gap between the committed exit and the final log upload.
