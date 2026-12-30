@@ -80,6 +80,8 @@ pub enum Request {
     /// Delete the inputs and results of a job that is over.
     Clean {
         job: String,
+        dry_run: bool,
+        shared: bool,
     },
     /// Output of a job from this byte on.
     Read {
@@ -127,6 +129,10 @@ pub struct Moving {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
+    Cleaned {
+        server: bool,
+        shared: bool,
+    },
     Done,
     Refused(String),
     /// The secret of an invitation, and where the server is.
@@ -379,16 +385,21 @@ impl Service {
                 step("submitted");
                 Reply::Done
             }
-            Request::Clean { job } => {
-                let old = {
-                    let mut server = self.server.lock();
-                    let known = server.store().get(&job)?.with_context(|| format!("there is no job {job}"))?;
-                    let lists = server.lists(&known)?;
+            Request::Clean { job, dry_run, shared } => {
+                let known = self.server.lock().store().get(&job)?.with_context(|| format!("there is no job {job}"))?;
+                ensure!(known.end.is_some(), "job {job} is not over. Cancel it first");
+                // Never hold the server lock while accessing a network file system.
+                let shared = shared
+                    && self.volume.as_ref().context("this cluster has no shared volume")?.clean(&known, dry_run)?;
+                let mut server = self.server.lock();
+                let lists = server.lists(&known)?;
+                let present = !lists.is_empty() || server.results(&job)?.is_none();
+                if !dry_run && present {
                     server.clean(&job)?;
-                    lists
-                };
-                self.sweep(old.into_iter().collect());
-                Reply::Done
+                    drop(server);
+                    self.sweep(lists.into_iter().collect());
+                }
+                Reply::Cleaned { server: present, shared }
             }
             Request::Cancel { job } => {
                 ensure!(
@@ -621,7 +632,7 @@ mod tests {
             (3, &|| Request::Put(vec![])),
             (3, &|| Request::Get(vec![])),
             (1, &|| Request::Deliver { job: "job".into(), list: none(), problem: text() }),
-            (2, &|| Request::Clean { job: "job".into() }),
+            (2, &|| Request::Clean { dry_run: false, shared: false, job: "job".into() }),
         ];
         for (bit, role) in [(1, Role::Machine), (2, Role::Admin)] {
             let member = member(&service, &format!("{role:?}"), role);
@@ -762,10 +773,18 @@ mod tests {
         let is_there = |list: &Content| service.files.complete(list).unwrap().is_some();
         let sweep =
             |lists: &[&Content]| service.sweep_now(&lists.iter().map(|list| (*list).clone()).collect()).unwrap();
-        assert!(ask(&admin, Request::Clean { job: "b".into() }).unwrap_err().to_string().contains("not over"));
+        assert!(
+            ask(&admin, Request::Clean { dry_run: false, shared: false, job: "b".into() })
+                .unwrap_err()
+                .to_string()
+                .contains("not over")
+        );
         sweep(&[&first, &second, &made]);
         assert!(is_there(&first) && is_there(&second) && is_there(&made));
-        assert!(matches!(ask(&admin, Request::Clean { job: "a".into() }).unwrap(), Reply::Done));
+        assert!(matches!(
+            ask(&admin, Request::Clean { dry_run: false, shared: false, job: "a".into() }).unwrap(),
+            Reply::Cleaned { server: true, shared: false }
+        ));
         let start = Instant::now();
         while service.using.try_write().is_none() || service.files.have(&made).unwrap() > 0 {
             assert!(start.elapsed() < Duration::from_secs(10), "the files are still there");

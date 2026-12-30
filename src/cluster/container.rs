@@ -105,7 +105,7 @@ impl Containers {
         if let Some((files, tree)) = input {
             files.unpack(tree, &folder.join("files"))?;
         }
-        let guard = self.volume.as_ref().map(|v| v.prepare(&job.id)).transpose()?.unwrap_or_default();
+        let guard = self.volume.as_ref().map(|v| v.prepare(&job.id, &job.server)).transpose()?.unwrap_or_default();
         fs::write(folder.join("files/script"), guard + &spec.script)?;
         fs::create_dir(folder.join("files/output"))?;
         let mut lock = File::options().create_new(true).read(true).write(true).open(folder.join("lock"))?;

@@ -932,3 +932,37 @@ fn shared_output_limits_apply_to_new_jobs_even_after_a_server_restart() {
     assert_eq!(lab.status("s1", "large").unwrap().reason, "shared output exceeded its limit");
     assert!(lab.collect("s1", "larger", "two").status.success());
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn preview_and_remove_server_and_shared_results_separately() {
+    let mut lab = Lab::new();
+    let share = lab.shared();
+    lab.work("oak", 1, "");
+    let id = lab.id("cleanup");
+    lab.run(
+        "s1",
+        &[
+            "cluster",
+            "submit",
+            "--id",
+            &id,
+            "--cmd",
+            "echo private >output/private; echo public >/shared-output/public; ln -s /shared/data /shared-output/link",
+        ],
+    );
+    assert!(lab.collect("s1", "cleanup", "got").status.success());
+    let path = share.join(format!("output/{id}"));
+    let clean = |flags: &[&str]| lab.run("s1", &[&["cluster", "cleanup", &id][..], flags].concat());
+    let preview = clean(&["--dry-run", "--clean-shared-output"]);
+    assert!(preview.contains("would remove server") && preview.contains("would remove /shared/output/"));
+    assert!(lab.collect("s1", "cleanup", "again").status.success());
+    assert!(!clean(&["--dry-run"]).contains("/shared/output/"));
+    clean(&[]);
+    assert!(!lab.collect("s1", "cleanup", "gone").status.success());
+    assert_eq!(fs::read_to_string(path.join("public")).unwrap(), "public\n");
+    clean(&["--clean-shared-output"]);
+    assert!(!path.exists());
+    assert!(share.join("data").is_dir());
+    assert!(clean(&["--clean-shared-output"]).contains("nothing to remove"));
+}

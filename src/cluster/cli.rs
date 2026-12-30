@@ -129,6 +129,12 @@ The script needs a shebang and execute permission. Use --cmd or - for shell text
     ///
     /// The list of jobs and their output on the terminal stay.
     Cleanup {
+        /// Preview changes without removing files
+        #[arg(long)]
+        dry_run: bool,
+        /// Also delete /shared/output/ID. Other jobs may still read these files.
+        #[arg(long)]
+        clean_shared_output: bool,
         /// IDs of the jobs
         #[arg(required = true, value_name = "ID")]
         jobs: Vec<String>,
@@ -397,9 +403,20 @@ impl Client {
                 is_new(&folder)?;
                 return self.collect(&job, &folder, &only);
             }
-            ClusterCommand::Cleanup { jobs } => {
+            ClusterCommand::Cleanup { jobs, dry_run, clean_shared_output } => {
                 for job in jobs {
-                    self.ask(&Request::Clean { job })?;
+                    let request = Request::Clean { job: job.clone(), dry_run, shared: clean_shared_output };
+                    let Reply::Cleaned { server, shared } = self.ask(&request)?.0 else { bail!("unexpected answer") };
+                    let action = if dry_run { "would remove" } else { "removed" };
+                    if server {
+                        println!("{job}: {action} server inputs and results");
+                    }
+                    if shared {
+                        println!("{job}: {action} /shared/output/{job}");
+                    }
+                    if !server && !shared {
+                        println!("{job}: nothing to remove");
+                    }
                 }
             }
             ClusterCommand::Cancel { job } => drop(self.ask(&Request::Cancel { job })?),

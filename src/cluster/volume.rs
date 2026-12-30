@@ -102,13 +102,19 @@ impl Volume {
 
     // Use the same open directory for the marker and the write. A detached
     // mount must never leave a new output directory on the underlying disk.
-    pub fn prepare(&self, job: &str) -> Result<String> {
+    pub fn prepare(&self, job: &str, server: &str) -> Result<String> {
         check_id(job)?;
         let dir = File::open(&self.path)?;
         let root = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
         self.check_at(&root)?;
         let output = root.join("output").join(job);
         fs::create_dir(&output).with_context(|| format!("cannot create shared output for {job}"))?;
+        // The output directory is writable by the job. Keep the identity of
+        // the server that created it outside both mounts.
+        let owners = root.join(".podly-owners");
+        fs::create_dir_all(&owners)?;
+        ensure!(owners.symlink_metadata()?.is_dir(), "invalid owners folder");
+        fs::write(owners.join(job), server)?;
         // Check the actual mounts inside the container before executing any job code.
         Ok(format!(
             "for marker in /shared/data/{MARKER} /shared/output/{MARKER}; do
@@ -119,6 +125,28 @@ unset marker volume
 ",
             self.id
         ))
+    }
+
+    pub fn clean(&self, job: &super::Job, dry_run: bool) -> Result<bool> {
+        check_id(&job.id)?;
+        let dir = File::open(&self.path)?;
+        let root = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        self.check_at(&root)?;
+        let output = root.join("output").join(&job.id);
+        if !output.try_exists()? {
+            return Ok(false);
+        }
+        ensure!(output.symlink_metadata()?.is_dir(), "expected a shared output folder");
+        let owner = root.join(".podly-owners").join(&job.id);
+        ensure!(
+            fs::read_to_string(&owner).context("unknown owner of shared output")? == job.server,
+            "the shared output belongs to another server"
+        );
+        if !dry_run {
+            super::files::remove_all(&output)?;
+            fs::remove_file(owner)?;
+        }
+        Ok(true)
     }
 
     pub fn mounts(&self, job: &str) -> [String; 3] {
