@@ -1313,7 +1313,11 @@ impl Client {
             thread::sleep(deadline.map_or(pause, |end| end.saturating_duration_since(Instant::now()).min(pause)));
             ensure!(deadline.is_none_or(|end| Instant::now() < end), "collection timed out");
         };
-        ensure!(results.problem != super::server::LOST_RESULTS, "job {id}: {}", results.problem);
+        ensure!(
+            results.problem != super::server::LOST_RESULTS,
+            "the results of job {id} are not on this server. {}",
+            results.problem
+        );
         let list = results.list.with_context(|| format!("the files of job {id} are deleted"))?;
         self.fetch(&list, folder, only, deadline)?;
         if json {
