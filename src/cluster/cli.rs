@@ -38,9 +38,10 @@ pub enum ClusterCommand {
     },
     /// Build an image inside podly run --cluster. Workers fetch missing layers on demand.
     ///
-    /// Podly prints the immutable ID after a successful upload. A failed build
-    /// leaves the previous name unchanged. Only the build can use the sandbox
-    /// network allowlist. Jobs run offline.
+    /// Podly prints the immutable ID after the server confirms publication.
+    /// A local build failure leaves the name unchanged. If the server reply
+    /// is lost, publication is uncertain. Builds use the sandbox network
+    /// allowlist. Jobs run offline.
     #[command(after_help = "Examples inside the sandbox:
   image_id=$(podly cluster build --image game game-image)
   podly cluster submit --image \"$image_id\" --image-entrypoint --wait

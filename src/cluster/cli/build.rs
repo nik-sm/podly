@@ -56,11 +56,51 @@ impl Client {
         let id = local(reference.trim().trim_start_matches("sha256:"))?;
         let (image, capture) = Image::export(&id, &tmp.path().join("oci"))?;
         self.send(&mut Upload::new(capture))?;
-        let Reply::ImageId(published) = self.ask(&Request::Publish { name: label, image })?.0 else {
-            bail!("unexpected answer")
-        };
-        ensure!(published == id, "the published image has a different ID");
+        self.publish(label, image, &id)?;
         println!("{id}");
         Ok(())
     }
+
+    fn publish(&mut self, name: String, image: Image, id: &str) -> Result<()> {
+        let request = Request::Publish { name, image };
+        match ask(&mut self.0, &request, &[]) {
+            Err(e) if e.is::<crate::cluster::link::Unanswered>() => {
+                bail!("{e:#}. The server may have published image {id}. Check the image ID before submitting by name.");
+            }
+            Err(e) => Err(e),
+            Ok((Reply::Refused(why), _)) => bail!("{why}"),
+            Ok((Reply::ImageId(published), _)) => {
+                ensure!(published == id, "the published image has a different ID");
+                Ok(())
+            }
+            _ => bail!("unexpected answer"),
+        }
+    }
+}
+
+#[test]
+fn a_lost_publication_reply_names_the_image_and_reports_uncertainty() -> Result<()> {
+    use crate::cluster::link::Caller;
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("socket");
+    let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+    let mut client = Client(Membership {
+        addresses: format!("unix:{}", socket.display()),
+        server: String::new(),
+        token: String::new(),
+    });
+    let server = thread::spawn(move || -> Result<()> {
+        let mut caller = Caller::local(listener.accept()?.0)?;
+        assert!(matches!(caller.request::<Request>(true)?.0, Request::Publish { .. }));
+        Ok(())
+    });
+    let id = format!("sha256:{}", "1".repeat(64));
+    let image = serde_json::from_value(serde_json::json!({
+        "schemaVersion":2, "mediaType":"application/vnd.oci.image.manifest.v1+json",
+        "config":{"mediaType":"application/vnd.oci.image.config.v1+json","size":4,"digest":id}, "layers":[]
+    }))?;
+    let error = client.publish("game".into(), image, &id).unwrap_err().to_string();
+    server.join().unwrap()?;
+    assert!(error.contains(&id) && error.contains("may have published"), "{error}");
+    Ok(())
 }
