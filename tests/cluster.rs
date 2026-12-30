@@ -1108,6 +1108,36 @@ fn an_unavailable_service_manager_cannot_enable_shared_storage() {
 }
 
 #[test]
+fn worker_doctor_accepts_a_requested_stop_but_not_an_inactive_service() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "");
+    // The service never becomes active, as if the worker had ended.
+    program::write_program(
+        &lab.path("bin/systemctl"),
+        "#!/bin/sh\n[ \"$2\" != is-active ] || { echo inactive >&2; exit 3; }\n",
+    );
+    program::write_program(&lab.path("bin/loginctl"), "#!/bin/sh\necho yes\n");
+    let out = lab.register("s1", "oak", "oak", &["--install-services"]);
+    assert!(out.status.success(), "{out:?}");
+    let oak = |args: &[&str]| lab.command("oak", args).env("XDG_CONFIG_HOME", lab.path("oak/xdg")).output().unwrap();
+    let service = || {
+        let result = oak(&["worker", "doctor", "--json"]);
+        let checks: Vec<serde_json::Value> = serde_json::from_slice(&result.stdout).unwrap();
+        let service = checks.iter().find(|check| check["name"] == "worker service").unwrap();
+        (service["ok"] == true, service["detail"].as_str().unwrap().to_owned())
+    };
+    for _ in 0..2 {
+        let (ok, detail) = service();
+        assert!(!ok && detail.contains("is-active"), "nobody asked for a stop: {detail}");
+        assert!(oak(&["worker", "stop", "--drain", "--wait"]).status.success());
+        let (ok, detail) = service();
+        assert!(ok && detail.contains("stopped on request") && detail.contains("podly worker start"), "{detail}");
+        assert!(oak(&["worker", "start"]).status.success());
+    }
+}
+
+#[test]
 #[ignore = "waits for the server startup timeout"]
 fn a_remote_worker_registration_cannot_confirm_a_local_server_installation() {
     let mut lab = Lab::new();

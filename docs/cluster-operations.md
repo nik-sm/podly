@@ -158,10 +158,8 @@ To enable shared storage on an existing cluster, keep each machine’s original 
 1. Run `podly worker stop --drain --wait` on each worker while the server is still running. A worker with a different volume setting cannot confirm a drain.
 2. Stop the foreground server with Ctrl-C or run `systemctl --user stop podly-server.service`. Repeat `podly cluster init` with the original `--listen` and `--image` settings and add `--shared-data DIR`. For a service, include `--install-services` again. Podly checks the image before saving the folder. Service installation also checks the unit settings and user service manager. The saved setting remains in effect if the service fails to start.
 3. Run `podly cluster invite` on the server. On each stopped worker, run `podly cluster join --no-start --shared-data DIR` with the local path to the same volume and paste the invitation. Keep the existing registration.
-4. Run `podly worker doctor` on each worker. The `shared volume` check compares the saved volume ID with the server’s and verifies the local mount. It must report the expected path as available.
-   - For a foreground worker, all checks must pass.
-   - For an installed worker, expect exit code 1 while the service is inactive after draining. Only the `worker service` check may fail, and only at `is-active`.
-5. Run `podly worker start` on each worker. For an installed worker, run `podly worker doctor` again and require all checks to pass. On the server, use `podly cluster workers` to confirm online capacity.
+4. Run `podly worker doctor` on each worker. All checks must pass. The `shared volume` check compares the saved volume ID with the server’s and must report the expected path as available. The `worker service` check reports an installed worker as stopped on request.
+5. Run `podly worker start` on each worker. On the server, use `podly cluster workers` to confirm online capacity.
 
 If the server already changed and a drain cannot complete, [stop the old supervisor](#rejoin-a-removed-worker), then follow steps 3 through 5. The worker handles the pending stop before offering capacity.
 

@@ -431,11 +431,8 @@ def services(podly):
             oak.do("systemctl --user stop podly-server.service")
             oak.do(install + " --shared-data /export")
             elm.do("podly cluster join --no-start --shared-data /mnt/jobs", text=oak.do("podly cluster invite") + "\n")
-            code, text = elm.machine.ask("podly worker doctor --json 2>/dev/null", user="dev")
-            checks = {item["name"]: item for item in json.loads(text)}
-            assert code == 1 and [name for name, item in checks.items() if not item["ok"]] == ["worker service"], text
-            assert "is-active" in checks["worker service"]["detail"], text
-            assert "/mnt/jobs" in checks["shared volume"]["detail"], text
+            text = elm.do("podly worker doctor")
+            assert "stopped on request" in text and "/mnt/jobs" in text, text
             elm.do("podly worker start")
             assert "/mnt/jobs" in elm.do("podly worker doctor")
             wait("service offers capacity", ready)

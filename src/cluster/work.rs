@@ -42,7 +42,7 @@ const PIECE: u64 = 1 << 20;
 
 mod control;
 use control::Mode;
-pub(super) use control::{activate, running, stop};
+pub(super) use control::{activate, running, stop, stopped};
 
 pub struct Worker {
     mode: Mode,

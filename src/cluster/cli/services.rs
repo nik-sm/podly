@@ -174,9 +174,17 @@ pub(super) fn status(state: &Path, unit: &str) -> Result<String> {
         return Ok(format!("{unit} is not installed"));
     }
     ctl(&["is-enabled", unit])?;
-    ctl(&["is-active", unit])?;
-    ensure!(linger()?, "{unit} active but linger is off. Ask an administrator to enable linger for this user");
-    Ok(format!("{unit} enabled and active, linger on"))
+    // An operator can take the worker out of service without an error.
+    let stopped = unit == WORKER && super::super::work::stopped(&state.join("cluster/worker"))?;
+    if !stopped {
+        ctl(&["is-active", unit])?;
+    }
+    ensure!(linger()?, "linger is off for {unit}. Ask an administrator to enable linger for this user");
+    Ok(if stopped {
+        format!("{unit} enabled and stopped on request. Run podly worker start to resume")
+    } else {
+        format!("{unit} enabled and active, linger on")
+    })
 }
 
 pub(super) fn uninstall(state: &Path, disable_linger: bool) -> Result<()> {

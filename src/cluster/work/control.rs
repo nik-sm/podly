@@ -34,6 +34,11 @@ pub(super) fn mode(dir: &Path) -> Result<Mode> {
     Ok(read(dir)?.mode)
 }
 
+/// Whether the last stop is complete and nobody has started the worker since.
+pub(crate) fn stopped(dir: &Path) -> Result<bool> {
+    Ok(mode(dir)? == Mode::Stopped)
+}
+
 // Serialize changes separately from the long-lived supervisor lock. A second
 // stop during recovery must revoke an earlier request to resume.
 fn update(dir: &Path, change: impl FnOnce(&mut Control) -> Result<()>) -> Result<Mode> {
