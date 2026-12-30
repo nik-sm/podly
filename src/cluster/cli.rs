@@ -198,7 +198,7 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         #[arg(long)]
         json: bool,
     },
-    /// Wait for all named jobs. A client timeout leaves the jobs alone.
+    /// Wait for all named jobs. Give each ID only once. A timeout leaves jobs alone.
     ///
     /// Exit codes are 0 for success, 1 for failure, 2 for canceled, lost or
     /// unstarted jobs, 3 for lookup errors, 4 for no matching worker for 60
@@ -232,7 +232,7 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         #[arg(long)]
         json: bool,
     },
-    /// Cancel queued or running jobs
+    /// Cancel queued or running jobs. Give each job ID only once.
     Cancel {
         /// Job IDs
         #[arg(required = true, value_name = "ID")]
@@ -268,9 +268,10 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     ///
     /// On the server, --older-than selects jobs from all projects. A sandbox
     /// can clean up only the current project. The server keeps job records.
-    /// Use --logs to delete logs and
-    /// --clean-shared-output to delete shared output. Preview either operation
-    /// with --dry-run. Unfinished consumers protect required server files.
+    /// Use --logs to delete logs and --clean-shared-output for shared output.
+    /// Preview either operation with --dry-run. Unfinished consumers protect
+    /// required server files. Cleanup skips jobs still sending logs or results,
+    /// reports an error and continues. Give each job ID only once.
     Cleanup {
         /// Select jobs that finished at least this long ago, such as 7d or 24h
         #[arg(long,value_name="AGE",value_parser=seconds,conflicts_with="jobs")]
@@ -301,7 +302,7 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         /// ID of the job
         #[arg(value_name = "ID")]
         job: String,
-        /// Continue until the job has sent the last bytes
+        /// Follow output until delivery ends. Exit 5 for a blocked dependency.
         #[arg(short = 'f', long)]
         follow: bool,
         /// Start with the last N lines
@@ -521,6 +522,13 @@ pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
 }
 
 fn run_cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Result<i32> {
+    if let ClusterCommand::Wait { jobs, .. }
+    | ClusterCommand::Cancel { jobs, .. }
+    | ClusterCommand::Cleanup { jobs, .. } = &command
+    {
+        let mut unique = std::collections::HashSet::new();
+        ensure!(jobs.iter().all(|job| unique.insert(job)), "specify each job only once");
+    }
     if let Some(directory) = std::env::var_os("PODLY_CLUSTER_DIR") {
         let dir = PathBuf::from(directory);
         let server = fs::read_to_string(dir.join("server"))?;
@@ -1011,7 +1019,7 @@ impl Client {
                     .context("cannot write the invitation")?;
             }
             ClusterCommand::Logs { job, stderr, follow, tail } => {
-                self.logs(&job, if stderr { Stream::Stderr } else { Stream::Stdout }, follow, tail)?;
+                return self.logs(&job, if stderr { Stream::Stderr } else { Stream::Stdout }, follow, tail);
             }
             ClusterCommand::Wait { jobs, any, timeout, json } => return self.wait(jobs, any, timeout, json, false),
             ClusterCommand::Dashboard { interval } => dashboard::run(self, interval)?,

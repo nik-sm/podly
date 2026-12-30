@@ -3057,3 +3057,30 @@ fn cleanup_skips_unfinished_delivery_and_a_lost_ack_never_recreates_cleaned_resu
         wait("no result bytes remain", || (lab.stored("s1", "server") == 0).then_some(()));
     }
 }
+
+#[test]
+fn repeated_job_ids_reject_the_whole_batch_and_blocked_follow_reports_the_producer() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "");
+    let submit = || lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true"]);
+    let a = submit();
+    let b = submit();
+    for action in ["wait", "cancel", "cleanup"] {
+        if action == "cleanup" {
+            assert_eq!(lab.ask("s1", &["cluster", "wait", &a, "--timeout", "0s"]).status.code(), Some(124));
+            lab.run("s1", &["cluster", "cancel", &a, &b]);
+        }
+        let out = lab.ask("s1", &["cluster", action, &a, &b, &b]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("only once"), "{out:?}");
+    }
+    let report = lab.run("s1", &["cluster", "cleanup", &a, &b, "--json", "--dry-run"]);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&report).unwrap();
+    assert!(rows.iter().all(|r| r["server"] == true));
+    let c = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true", "--after", &a]);
+    let logs = lab.ask("s1", &["cluster", "logs", &c, "--follow"]);
+    assert_eq!(logs.status.code(), Some(5));
+    assert!(logs.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&logs.stderr).contains(&a));
+}

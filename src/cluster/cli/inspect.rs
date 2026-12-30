@@ -147,8 +147,6 @@ impl Client {
         json: bool,
         quiet: bool,
     ) -> Result<i32> {
-        let mut unique = std::collections::HashSet::new();
-        ensure!(jobs.iter().all(|job| unique.insert(job)), "specify each job only once");
         let deadline = timeout.map(|s| Instant::now() + Duration::from_secs(s.into()));
         let expired = || deadline.is_some_and(|end| Instant::now() >= end);
         let mut no_worker = HashMap::new();
@@ -245,7 +243,7 @@ impl Client {
         Ok(code)
     }
 
-    pub(super) fn logs(&mut self, id: &str, stream: Stream, follow: bool, tail: Option<usize>) -> Result<()> {
+    pub(super) fn logs(&mut self, id: &str, stream: Stream, follow: bool, tail: Option<usize>) -> Result<i32> {
         let mut from = 0;
         let mut tail = tail;
         let mut out = stdout().lock();
@@ -272,15 +270,19 @@ impl Client {
             }
             out.flush()?;
             ensure!(from > 0 || state != Some("lost"), "the output of job {id} is not on this server");
+            if follow && line.state == "blocked" {
+                eprintln!("podly: job {id} {}", line.reason);
+                return Ok(5);
+            }
             if !follow
                 || (line.state == "failed" && line.results.is_none())
-                || matches!(line.state, "blocked" | "not started" | "lost")
+                || matches!(line.state, "not started" | "lost")
                 || matches!(state, Some("ready" | "deleted" | "lost"))
             {
                 if line.reason.contains("omitted") {
                     eprintln!("{}", line.reason);
                 }
-                return Ok(());
+                return Ok(0);
             }
             thread::sleep(Duration::from_millis(250));
         }
