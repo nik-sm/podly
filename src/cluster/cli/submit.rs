@@ -40,6 +40,11 @@ impl Client {
         }
         for path in &spec.required {
             ensure!(crate::cluster::after::relative(path), "expected a file name relative to output/");
+            if let Some(relative) = path.strip_prefix("output/") {
+                notice(format_args!(
+                    "--require-output {path} checks output/{path}. For {path}, use --require-output {relative}"
+                ));
+            }
         }
         for variable in options.env {
             let (key, value) = variable.split_once('=').context("use --env NAME=VALUE")?;

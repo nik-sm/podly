@@ -2183,7 +2183,16 @@ fn a_missing_or_empty_command_cannot_submit_a_job() {
         let out = lab.ask("s1", &[&["cluster", "submit", "--force"][..], args].concat());
         assert!(!out.status.success(), "{args:?} {out:?}");
     }
-    lab.run("s1", &["cluster", "submit", "--force", "--dry-run", "--cmd=-tool"]);
+    let preview = lab
+        .ask("s1", &["cluster", "submit", "--force", "--dry-run", "--cmd=-tool", "--require-output", "output/bin/app"]);
+    let warning = String::from_utf8_lossy(&preview.stderr);
+    assert!(
+        preview.status.success()
+            && warning.contains("checks output/output/bin/app")
+            && warning.contains("use --require-output bin/app"),
+        "{preview:?}"
+    );
+    assert!(!warning.contains("Use --force"), "{warning}");
     assert_eq!(lab.run("s1", &["cluster", "status", "--all", "--json"]), "[]");
 }
 
