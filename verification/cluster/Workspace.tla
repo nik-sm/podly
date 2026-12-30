@@ -36,6 +36,9 @@ Recover(j) ==
     /\ phase' = [phase EXCEPT ![j] = "partial"]
     \* A replacement server has no trusted build history for reuse.
     /\ latest' = 0 /\ UNCHANGED <<host,saved,stale,overlap>>
+\* The sandbox mounts the host checkout under /workspaces. Job 2 uses
+\* that mount, while jobs 1 and 3 use the same checkout on the host.
+Key(j) == IF j = 2 /\ Fault = "mount" THEN "/workspaces/repo" ELSE "/repo"
 Ignored(j) ==
     \/ Fault = "overlap"
     \/ Fault = "partial" /\ phase[j] = "partial"
@@ -49,7 +52,7 @@ Grant(j,h) ==
         use == ok \/ (prev # 0 /\ Fault = "reuse")
     IN /\ phase[j] = "waiting"
        /\ \A k \in Jobs : host[k] = h => phase[k] \notin {"missing","missingGrant","missingPartial"}
-       /\ \A k \in Active : Ignored(k)
+       /\ \A k \in Active : Key(j) # Key(k) \/ Ignored(k)
        \* Rejoin can reveal overlapping builds. Never grant a third one.
        /\ overlap' = (Active # {})
        /\ phase' = [phase EXCEPT ![j] = "granted"]
