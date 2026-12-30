@@ -85,7 +85,7 @@ The cluster check also runs the following models and verifies counterexamples wi
 | [Placement](Placement.tla) | Worker capacity, exclusive GPUs and reservations |
 | [Affinity](Affinity.tla) | Bounded preference for the previous build worker |
 | [Workspace](Workspace.tla) | Serial builds across recovery and reuse after success |
-| [Drain](Drain.tla) | Assignments in transit, refusal without a supervisor, acknowledgement and explicit restart |
+| [Drain](Drain.tla) | Assignments in transit, late reports, refusal without a supervisor, separate termination, result delivery, confirmation and explicit restart |
 | [Volume](Volume.tla) | Shared volume identity, interrupted preparation and mount changes before launch |
 
 The volume model assumes the mount stays stable while Podman creates the container. The models use small clusters and abstract file contents. The [virtual machines](../machines/test.py) exercise real transfers, network storage, services, reboots, power loss and disconnection. A virtual power failure cannot reproduce every physical disk failure.
