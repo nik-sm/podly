@@ -1508,9 +1508,12 @@ fn inspect_worker_and_follow_a_real_job_after_the_client_times_out() {
     let other = lab.id("bad");
     let out = lab.ask("s1", &["cluster", "submit", "--wait", "--id", &other, "--json", "--cmd", "exit 9"]);
     assert_eq!(out.status.code(), Some(1));
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["exit_code"], 9);
+    let failed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(failed["exit_code"], 9);
+    // Finish times have one-second resolution. "bad" precedes "live" on a tie.
+    let tied = line["finished_at"] == failed["finished_at"];
     assert_eq!(lab.ask("s1", &["cluster", "wait", &id, &other]).status.code(), Some(1));
-    assert_eq!(lab.ask("s1", &["cluster", "wait", &id, &other, "--any"]).status.code(), Some(0));
+    assert_eq!(lab.ask("s1", &["cluster", "wait", &id, &other, "--any"]).status.code(), Some(i32::from(tied)));
     let line: serde_json::Value =
         serde_json::from_str(&lab.run("s1", &["cluster", "status", &other, "--json"])).unwrap();
     assert_eq!(line["details"]["script"], "exit 9");
@@ -2242,7 +2245,9 @@ fn stop_reconciles_an_assignment_that_never_reached_the_journal() {
             assert!(!out.status.success(), "{out:?}");
             assert_eq!(lab.status("s1", "unseen").unwrap().state, "starting");
         }
-        let out = lab.ask("oak", &["worker", "stop", "--wait"]);
+        let mut stop = lab.command("oak", &["worker", "stop", "--wait"]).stderr(Stdio::piped()).spawn().unwrap();
+        assert!(wait_or_kill(&mut stop), "stop made no progress");
+        let out = stop.wait_with_output().unwrap();
         assert_eq!(out.status.success(), !offline, "{out:?}");
         assert_eq!(lab.seen("starts", "unseen"), 0);
         if offline {
@@ -2258,4 +2263,17 @@ fn stop_reconciles_an_assignment_that_never_reached_the_journal() {
         assert_eq!(lab.end("s1", "unseen", 1).reason, "canceled");
         assert_eq!(lab.seen("starts", "unseen"), 0);
     }
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn stop_reconciles_a_worker_with_a_shared_volume() {
+    let mut lab = Lab::new();
+    lab.shared();
+    lab.work("oak", 1, "");
+    wait("worker offers capacity", || lab.log("oak").contains("ready for jobs").then_some(()));
+    lab.kill("oak");
+    lab.run("oak", &["worker", "stop", "--drain", "--wait"]);
+    lab.run("oak", &["worker", "service"]);
+    assert_eq!(lab.log("oak").matches("ready for jobs").count(), 1);
 }
