@@ -1197,10 +1197,8 @@ impl Service {
             for (index, requested) in spec.after.iter().enumerate() {
                 let mut dep = requested.clone();
                 // A replacement server can have an incomplete copy of the history.
-                if let Some(id) = job.producers.get(index) {
-                    dep.job.clone_from(id);
-                } else if let Ok(upstream) = server.latest(&dep.job) {
-                    dep.job = upstream.id;
+                if let Ok(id) = server.producer(job, index, &dep.job) {
+                    dep.job = id;
                 }
                 info.resolved_after.push(dep);
             }

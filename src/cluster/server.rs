@@ -137,7 +137,7 @@ impl Server {
         check_id(id)?;
         ensure!(server == self.id, "job {id} was submitted to another server and may have run there");
         let job = Job {
-            project: serde_json::from_str::<super::container::Spec>(spec).map(|s| s.project).unwrap_or_default(),
+            project: serde_json::from_str::<Spec>(spec).map(|s| s.project).unwrap_or_default(),
             producers: vec![],
             devices: vec![],
             id: id.into(),
@@ -193,7 +193,7 @@ impl Server {
         let Some(mut job) = self.store.get(id)?.filter(|job| self.waits(job)) else { return Ok(None) };
         job.worker = Some(worker.into());
         job.devices = devices;
-        if let Ok(spec) = serde_json::from_str::<super::container::Spec>(&job.spec) {
+        if let Ok(spec) = serde_json::from_str::<Spec>(&job.spec) {
             for dep in spec.after {
                 job.producers.push(self.latest(&dep.job)?.id);
             }

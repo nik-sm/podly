@@ -188,19 +188,29 @@ impl Server {
         Ok(blocked.map(Pending::Blocked).or_else(|| waiting.map(Pending::Waiting)))
     }
 
+    /// Queued jobs follow replacements. A grant fixes the producer even
+    /// when a successor server lacks the full replacement history.
+    pub(super) fn producer(&self, job: &Job, index: usize, requested: &str) -> Result<String> {
+        if let Some(id) = job.producers.get(index) {
+            return Ok(id.clone());
+        }
+        Ok(self.latest(requested)?.id)
+    }
+
     pub fn sources(&self, id: &str) -> Result<Vec<(String, Content)>> {
         let job = self.store.get(id)?.context("unknown job")?;
         let spec: Spec = serde_json::from_str(&job.spec)?;
         spec.after
             .iter()
-            .filter(|dep| dep.target().is_some())
-            .map(|dep| {
-                let upstream = self.latest(&dep.job)?;
+            .enumerate()
+            .filter(|(_, dep)| dep.target().is_some())
+            .map(|(index, dep)| {
+                let upstream = self.producer(&job, index, &dep.job)?;
                 let list = self
-                    .results(&upstream.id)?
+                    .results(&upstream)?
                     .and_then(|r| r.list)
-                    .with_context(|| format!("missing results of {}", upstream.id))?;
-                Ok((upstream.id, list))
+                    .with_context(|| format!("missing results of {upstream}"))?;
+                Ok((upstream, list))
             })
             .collect()
     }
@@ -210,8 +220,8 @@ impl Server {
             if job.server != self.id || job.canceled || job.spec.is_empty() {
                 continue;
             }
-            for dep in serde_json::from_str::<Spec>(&job.spec)?.after {
-                if dep.target().is_some() && self.latest(&dep.job)?.id == id {
+            for (index, dep) in serde_json::from_str::<Spec>(&job.spec)?.after.iter().enumerate() {
+                if dep.target().is_some() && self.producer(&job, index, &dep.job)? == id {
                     anyhow::bail!("job {} still needs files of {id}", job.id)
                 }
             }
