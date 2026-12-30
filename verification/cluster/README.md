@@ -82,7 +82,7 @@ The cluster check also runs the following models and verifies counterexamples wi
 | [Membership](Membership.tla) | Recovery after worker removal, renaming and name reuse |
 | [Batch](Batch.tla) | Cancellation before launch in both orders of a mixed reply, including an error while processing a grant |
 | [Producers](Producers.tla) | Resolved producers, project identity and lost dependencies after server replacement |
-| [Delivery](Delivery.tla) | Final log bytes, unreadable results, cleanup, submission retries and lost delivery acknowledgements |
+| [Delivery](Delivery.tla) | Final log bytes, unreadable results, durable files, cleanup, submission retries and lost delivery acknowledgements |
 | [Rejoin](Rejoin.tla) | Offline removal, lost job replacement, cancellation across a server restart, refusal of an unseen assignment and eventual termination after reconnection |
 | [Recovery](Recovery.tla) | Former assignments, partial journal reports, temporary packing failures and lost results |
 | [Replay](Replay.tla) | Alternating live updates and history when both queues have records and replies arrive |
@@ -121,6 +121,7 @@ The server can assign replacement B while worker Oak is offline. Original job A 
 | A rejoined worker reuses an invalidated build | Workspace `removed` | `private_workspaces_serialize_and_keep_only_successful_builds` |
 | A log prefix looks complete or grows after cleanup | Delivery `prefix`, `deleted`, `append` | `cleanup_after_worker_removal_is_final_even_if_the_worker_returns` |
 | A power cut loses the only copy of finished output or logs | Delivery `unsynced` | [The virtual machine delivery test](../machines/test.py) |
+| A server acknowledges a file whose name disappears on power loss | Delivery `dedup` | [The directory sync test](../../src/cluster/serve/tests.rs) |
 | Recovery accepts missing files or streams after success | Delivery `required`, `log` | `recovery_reports_missing_results_and_logs_after_success` |
 | A job replaces the output directory with a file or link | Delivery `root` | `collect_reports_an_invalid_output_directory` |
 | A worker silently drops unreadable results | Delivery `empty` | `files_travel_with_a_job_and_back` |
