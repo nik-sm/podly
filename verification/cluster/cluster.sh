@@ -65,3 +65,7 @@ run_tlc Drain Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
 for fault in late cancel early; do
     run_tlc Drain Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
+run_tlc Workspace Spec 'INVARIANT Private Fresh' 0 'CONSTANT Fault = "none"'
+for fault in overlap reuse failed; do
+    run_tlc Workspace Spec 'INVARIANT Private Fresh' 12 "CONSTANT Fault = \"$fault\""
+done
