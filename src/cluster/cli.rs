@@ -254,7 +254,8 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     /// Wait for results and copy output/ into a new directory
     ///
     /// The client never overwrites a directory. The client copies available
-    /// files even after job failure and exits 1 for an unsuccessful job.
+    /// files and exits 1 for an unsuccessful job or incomplete delivery.
+    /// Check results.problem in the JSON for missing files or logs.
     /// A blocked dependency returns 5 and leaves the destination absent.
     Collect {
         /// ID of the job

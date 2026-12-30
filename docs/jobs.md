@@ -19,6 +19,8 @@ cat first-result/message
 
 The client prints a job ID on standard output. The job starts in `/job`. The worker streams stdout and stderr and returns `output/` after the job ends, including after failure. The `collect` command waits for the files and creates a new directory on the client machine. To submit and download in one command, use `submit --collect DIR`. Use `collect ID DIR --only bin/app` to copy `output/bin/app` to `DIR/bin/app`. The client preserves relative symbolic links. With `--only`, select each link target separately to download the target. The worker skips absolute links and links that can leave `output/`. A target may start with `../` if the target stays inside `output/`. The worker skips targets such as `dir/../file` because `dir` could be another link. Check `results.problem` in `cluster status ID --json` for skipped files. Both download forms accept `--timeout` and `--json`. The client refuses to overwrite a directory and exits 1 for an unsuccessful job.
 
+A successful job can still have an incomplete delivery. The worker reports a missing required file or log stream when preparing a successful job’s results. Replacing the `output/` directory with a file or symbolic link also makes delivery incomplete. Podly never follows a link in place of the directory. Both `collect` and `submit --collect` copy available files and exit 1 for incomplete delivery. The same exit code applies when `collect --only` selects an intact file. Check `results.problem` in the JSON. The recorded job outcome stays unchanged.
+
 **The default request is 1 CPU, 4 GB RAM, 1 GB scratch space and no GPU.** A job has no default time limit. CPU limits can slow a parallel build. The kernel can terminate a job that exceeds the memory limit. Workers marked **accounting only** reserve capacity without enforcing CPU and RAM limits.
 
 ```sh
@@ -141,6 +143,8 @@ After the server accepts a job, the client uses the following output streams.
 `wait --any` selects the earliest recorded finish time in Unix seconds. The lowest job ID breaks ties. `wait --any --json` always prints an array, even with one job. The selected job has `selected: true`. Ordinary `wait --json` prints one object for one ID and an array for several IDs. The worker can still be uploading results when `wait` returns. Use `collect` to wait for the files. A lookup error, including a missing cluster registration, returns exit code 3. A batch preserves the other job statuses. When no other job can progress, a blocked dependency returns exit code 5. If a queued job or a required producer has no matching worker for 60 seconds, `wait` returns exit code 4 once no other job can progress. The server keeps the jobs in the queue.
 
 Give each ID only once to `wait`, `cancel` and `cleanup`. Podly rejects a duplicate before acting on any job in the batch. With `--json`, the client reports the error for each ID in argument order, including when the client cannot open the local registration. When a dependency blocks a job, `logs --follow` exits 5 and names the producer on stderr. Standard output contains only log bytes.
+
+For a missing log stream, `logs` prints any available bytes and warns on stderr. The `--follow` option exits 1 for the missing stream. Use `--stderr` to select the job’s standard error stream.
 
 If the operator removes a worker before delivery finishes, `logs` prints the available bytes and warns on stderr. The `--follow` option exits 1 until delivery finishes. A registered but offline worker can still deliver after reconnecting, so `--follow` keeps waiting.
 
