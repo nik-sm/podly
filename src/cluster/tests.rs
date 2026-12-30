@@ -669,12 +669,12 @@ fn only_surviving_assignments_keep_their_reservations() -> Result<()> {
     let ids = vec![member.id, "former".into()];
     assert!(s.held(&ids, &[])?.is_empty());
     assert!(s.lost(&old)?);
-    assert_eq!(s.held(&ids, &[ID.into()])?, [old.clone()]);
+    assert_eq!(s.held(&ids, &[ID.into()])?, std::slice::from_ref(&old));
     assert!(!s.lost(&old)?);
     s.submit(SERVERS[1], "new", "")?;
     s.grant("new", "current")?;
     let new = s.latest("new")?;
-    assert_eq!(s.held(&ids, &[])?, [new.clone()]);
+    assert_eq!(s.held(&ids, &[])?, std::slice::from_ref(&new));
     assert!(!s.lost(&new)?);
     s.remove("oak")?;
     assert!(s.lost(&old)?);
