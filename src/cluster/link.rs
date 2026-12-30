@@ -356,7 +356,13 @@ mod tests {
             caller.answer(&request, &body)?;
             Ok((caller.token, request))
         });
-        (client(&address, &id), server.join().unwrap())
+        let answer = client(&address, &id);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !server.is_finished() {
+            assert!(Instant::now() < deadline, "the test server never finished the request");
+            thread::sleep(Duration::from_millis(5));
+        }
+        (answer, server.join().unwrap())
     }
 
     #[test]
@@ -444,12 +450,15 @@ mod tests {
         let mut timed = Timed::new(listener.accept().unwrap().0).unwrap();
         timed.until = Instant::now() + Duration::from_millis(300);
         let talk = thread::spawn(move || {
-            while slow.write_all(b"x").is_ok() {
+            for _ in 0..100 {
+                if slow.write_all(b"x").is_err() {
+                    break;
+                }
                 thread::sleep(Duration::from_millis(20))
             }
         });
         let start = Instant::now();
-        let error = io::copy(&mut timed, &mut io::sink()).unwrap_err();
+        let error = io::copy(&mut (&mut timed).take(100), &mut io::sink()).unwrap_err();
         assert!(matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock), "{error}");
         assert!(start.elapsed() < Duration::from_secs(2));
         drop(timed);

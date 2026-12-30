@@ -1336,9 +1336,8 @@ mod tests {
         }
         let list = capture.save(&dir.path().join("list")).unwrap();
         let mut upload = Upload::new(capture);
-        while !upload.is_done() {
-            upload.step(|parts, bytes| service.files.put(&parts, bytes)).unwrap();
-        }
+        upload.step(|parts, bytes| service.files.put(&parts, bytes)).unwrap();
+        assert!(upload.is_done(), "the small fixture should fit in one request");
         list
     }
 

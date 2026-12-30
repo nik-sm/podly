@@ -771,7 +771,14 @@ mod tests {
                     while have < whole.size {
                         let end = (have + 1000 * (sender + 1)).min(whole.size);
                         let some = &bytes[usize::try_from(have).unwrap()..usize::try_from(end).unwrap()];
-                        have = files.put(&[part(bytes, have, some.len() as u64)], some).unwrap()[0];
+                        let next = files.put(&[part(bytes, have, some.len() as u64)], some).unwrap()[0];
+                        if next <= have {
+                            // A concurrent sender may have renamed the partial file.
+                            assert_eq!(files.have(whole).unwrap(), whole.size);
+                            break;
+                        }
+                        assert!(next <= whole.size);
+                        have = next;
                     }
                 });
             }
@@ -845,14 +852,12 @@ mod tests {
         assert!(files.complete(&list).unwrap().is_none());
         let mut upload = Upload::new(capture);
         let total = upload.bytes;
-        let mut requests = 0;
         upload.compare(|wanted| wanted.iter().map(|content| files.have(content)).collect()).unwrap();
         assert_eq!(upload.missing(), total);
-        while !upload.is_done() {
-            upload.step(|parts, bytes| files.put(&parts, bytes)).unwrap();
-            requests += 1;
-        }
-        assert_eq!((requests, upload.missing()), (1, 0));
+        assert!(!upload.is_done());
+        upload.step(|parts, bytes| files.put(&parts, bytes)).unwrap();
+        assert!(upload.is_done());
+        assert_eq!(upload.missing(), 0);
         assert_eq!(files.complete(&list).unwrap(), Some(sent.clone()));
         let copy = dir.path().join("copy");
         fs::create_dir(&copy).unwrap();
@@ -935,14 +940,19 @@ mod tests {
         compare(&mut upload).unwrap();
         assert!(upload.left.len() == 1 && (1..20_000_000).contains(&upload.missing()), "{}", upload.missing());
         while !upload.is_done() {
+            let before = upload.missing();
             upload.step(|parts, bytes| files.put(&parts, bytes)).unwrap();
+            assert!(upload.missing() < before, "the resumed upload made no progress");
         }
         let tree = sources().tree;
         let mut got = HashMap::<Content, Vec<u8>>::new();
         let wanted = tree.contents().into_iter().map(|content| (content.clone(), 0));
         download(
             wanted,
-            |parts| files.get(&parts),
+            |parts| {
+                assert!(!parts.is_empty(), "the download made no progress");
+                files.get(&parts)
+            },
             |part, bytes| {
                 let file = got.entry(part.content.clone()).or_default();
                 assert_eq!(file.len() as u64, part.from);
