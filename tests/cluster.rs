@@ -2288,6 +2288,32 @@ fn unmatched_submissions_fail_unless_forced_and_busy_workers_still_match() {
 }
 
 #[test]
+fn script_argument_hints_send_the_script_and_keep_values_private() {
+    let lab = Lab::new();
+    for job in [&["cluster", "submit"][..], &["cluster", "resubmit", "old"]] {
+        let hint = |args: &[&str]| {
+            let out = lab.command("s1", job).current_dir(lab.dir.path()).args(args).output().unwrap();
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            let message = String::from_utf8(out.stderr).unwrap();
+            assert!(out.stdout.is_empty() && !message.contains("private"), "{message}");
+            message
+        };
+        for arg in ["private", "--arg", "--arg=private", "--cpuz"] {
+            let message = hint(&["--env", "KEY=private", "./run.py", arg]);
+            assert!(message.contains("--input ./build.sh --entrypoint /job/input/build.sh -- --test"), "{message}");
+            assert!(!message.contains("-- --arg"), "{message}");
+            if arg == "--cpuz" {
+                assert!(message.contains("--cpus"), "{message}");
+            }
+        }
+        let command = hint(&["--name", "help", "echo", "private"]);
+        assert!(command.contains("--cmd 'COMMAND [ARGS...]'"), "{command}");
+        let typo = hint(&["--input", "./run.py", "--cpuz", "2"]);
+        assert!(typo.contains("--cpus") && !typo.contains("/job/input/"), "{typo}");
+    }
+}
+
+#[test]
 #[ignore = "requires rootless Podman and the podly base image"]
 fn direct_tools_receive_literal_arguments_and_only_podly_managed_mounts() {
     let mut lab = Lab::new();

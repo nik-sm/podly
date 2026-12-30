@@ -73,16 +73,15 @@ pub(crate) const SCRIPT_ARGS: &str =
 
 /// A better message than Clap's, if there is one.
 pub fn explain(error: &Error, args: impl Iterator<Item = OsString>) -> Option<String> {
-    let args: Vec<_> = args.map(|a| a.to_string_lossy().into_owned()).filter(|a| a != "help").collect();
-    let group = args.iter().find(|a| !a.starts_with('-')).map(String::as_str).unwrap_or_default();
     if !error.use_stderr() || error.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
         return None;
     }
+    let args: Vec<_> = args.map(|a| a.to_string_lossy().into_owned()).collect();
     if error.kind() == ErrorKind::InvalidSubcommand {
         let word = strings(error, ContextKind::InvalidSubcommand).pop()?;
         let mut parent = &Cli::command();
         let mut path = Vec::new();
-        for arg in args.iter().filter(|a| !a.starts_with('-')).take_while(|a| a.as_str() != word) {
+        for arg in args.iter().filter(|a| *a != "help" && !a.starts_with('-')).take_while(|a| a.as_str() != word) {
             let Some(command) = parent.find_subcommand(arg) else { break };
             path.push(command.get_name());
             parent = command;
@@ -106,34 +105,33 @@ pub fn explain(error: &Error, args: impl Iterator<Item = OsString>) -> Option<St
             better => format!("{problem}. Did you mean {}?", quoted(better)),
         });
     }
-    let word = strings(error, ContextKind::InvalidArg).pop()?;
     if error.kind() != ErrorKind::UnknownArgument {
         return None;
     }
-    if word.starts_with('-') {
-        // Clap suggests `-- --flag` even after a positional script, which
-        // takes no arguments. Keep typo hints for Podly's own options.
-        if group == "cluster"
-            && matches!(args.get(1).map(String::as_str), Some("submit" | "resubmit"))
-            && error.get(ContextKind::SuggestedArg).is_none()
-        {
-            let prefix = args.iter().map(String::as_str).take_while(|a| a.split('=').next() != Some(&word));
-            let parsed = Cli::command().try_get_matches_from(std::iter::once("podly").chain(prefix)).ok()?;
-            let (_, job) = parsed.subcommand_matches("cluster")?.subcommand()?;
-            if job.contains_id("script") {
-                return Some(SCRIPT_ARGS.into());
-            }
+    // Arguments may include secrets in -e or in the command itself.
+    let group = args.first()?.as_str();
+    if group == "cluster" && matches!(args.get(1)?.as_str(), "submit" | "resubmit") {
+        // Ask Clap which positional arguments preceded the error. An option
+        // such as --input can also take a script path.
+        let parsed = Cli::command().no_binary_name(true).ignore_errors(true).try_get_matches_from(&args).ok()?;
+        let (command, job) = parsed.subcommand_matches("cluster")?.subcommand()?;
+        if !job.contains_id("script") {
+            return None;
         }
+        let usage = if command == "submit" { "submit" } else { "resubmit ID" };
+        let hint = format!("{SCRIPT_ARGS}. For a shell command, use `podly cluster {usage} --cmd 'COMMAND [ARGS...]'`");
+        return Some(match error.get(ContextKind::SuggestedArg) {
+            Some(ContextValue::String(option)) => format!("{hint}. Did you mean the Podly option `{option}`?"),
+            _ => hint,
+        });
+    }
+    if strings(error, ContextKind::InvalidArg).pop()?.starts_with('-') {
         return None;
     }
-    // Arguments may include secrets in -e or in the command itself.
     let usage = match group {
         "run" => "podly run [OPTIONS]",
         "tmp" => "podly tmp [OPTIONS]",
         "attach" => "podly attach NAME",
-        "cluster" if args.get(1).is_some_and(|arg| arg == "submit") => {
-            return Some("put the command into --cmd: `podly cluster submit --cmd 'COMMAND [ARGS...]'`".into());
-        }
         _ => return None,
     };
     Some(format!("put -- before the command to run: `{usage} -- COMMAND [ARGS...]`"))
