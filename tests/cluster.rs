@@ -911,6 +911,24 @@ fn files_travel_with_a_job_and_back() {
     let out = lab.collect("s1", "first", "gone");
     assert!(String::from_utf8(out.stderr).unwrap().contains("are deleted"));
     assert!(lab.collect("s1", "second", "still").status.success());
+
+    // A partial collection preserves a relative link. The caller chooses
+    // whether to download its target, which might be a large directory.
+    submit(&lab, "links", "mkdir output/bin; echo app >output/bin/app; ln -s bin/app output/latest");
+    let links = lab.id("links");
+    for include_target in [false, true] {
+        let dir = lab.path(if include_target { "both" } else { "link-only" });
+        let mut args = vec!["cluster", "collect", &links, dir.to_str().unwrap(), "--only", "latest"];
+        if include_target {
+            args.extend(["--only", "bin/app"]);
+        }
+        lab.run("s1", &args);
+        assert_eq!(fs::read_link(dir.join("latest")).unwrap(), std::path::Path::new("bin/app"));
+        assert_eq!(dir.join("bin/app").exists(), include_target);
+        if include_target {
+            assert_eq!(fs::read(dir.join("latest")).unwrap(), b"app\n");
+        }
+    }
 }
 
 /// Every step after which a crash could lose files, or delete the only copy.
@@ -2278,6 +2296,10 @@ fn a_missing_or_empty_command_cannot_submit_a_job() {
         let out = lab.ask("s1", &[&["cluster", "submit", "--force"][..], args].concat());
         assert!(!out.status.success(), "{args:?} {out:?}");
     }
+    let conflict = lab.ask("s1", &["cluster", "submit", "--cmd", "true", "--dry-run", "--timeout", "1s"]);
+    let message = String::from_utf8_lossy(&conflict.stderr);
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(message.contains("--dry-run") && message.contains("cannot be used with '--timeout"), "{message}");
     for (source, hint) in [
         ("worktree", "--worktree"),
         ("shared/data", "--shared-data"),
