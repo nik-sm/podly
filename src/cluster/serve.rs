@@ -1095,6 +1095,37 @@ mod tests {
     }
 
     #[test]
+    fn log_cleanup_discards_late_uploads_even_after_a_server_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let oak = {
+            let s = service(dir.path());
+            let admin = member(&s, "operator", Role::Admin);
+            let oak = member(&s, "oak", Role::Machine);
+            submit(&s, "test");
+            let job = work(&s, &oak, sync(1)).0.remove(0);
+            let news = vec![Job { end: Some(End::failed("")), ..job }];
+            work(&s, &oak, Sync { news, ..sync(1) });
+            let clean = |dry_run| {
+                let request = Request::Clean { job: "test".into(), dry_run, shared: false, logs: true };
+                Ok::<_, anyhow::Error>(s.clone().answer(&admin, request, &[])?.0)
+            };
+            s.save(&oak, "test", Stream::Stdout, 0, b"start")?;
+            assert!(matches!(clean(true)?, Reply::Cleaned { logs: true, .. }));
+            assert_eq!(s.read("test", Stream::Stdout, 0)?, b"start");
+            assert!(matches!(clean(false)?, Reply::Cleaned { logs: true, .. }));
+            assert!(matches!(clean(true)?, Reply::Cleaned { logs: false, .. }));
+            oak
+        };
+        let s = service(dir.path());
+        for stream in [Stream::Stdout, Stream::Stderr] {
+            assert_eq!(s.save(&oak, "test", stream, 0, b"late")?, LONGEST_OUTPUT as u64);
+            assert!(!s.output("test", stream)?.exists());
+            assert!(s.read("test", stream, 0).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_role_allows_some_requests_and_no_others() {
         let dir = tempfile::tempdir().unwrap();
         let service = service(dir.path());
