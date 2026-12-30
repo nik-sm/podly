@@ -386,11 +386,12 @@ mod tests {
             assert_eq!(member.addresses, format!("{address},127.0.0.1:1"));
         });
         seen.unwrap();
-        let mut nowhere = member("127.0.0.1:1,podly.invalid:1", "", "");
+        let addresses = "127.0.0.1:1,127.0.0.1:1,podly.invalid:1";
+        let mut nowhere = member(addresses, "", "");
         let error = ask::<_, String>(&mut nowhere, &"", &[]).unwrap_err();
         assert!(format!("{error:#}").contains("cannot find the address of the server, podly.invalid:1"), "{error:#}");
-        assert!(format!("{error:#}").contains("127.0.0.1:1"), "{error:#}");
-        assert_eq!(nowhere.addresses, "127.0.0.1:1,podly.invalid:1");
+        assert_eq!(format!("{error:#}").matches("127.0.0.1:1").count(), 1, "{error:#}");
+        assert_eq!(nowhere.addresses, addresses);
     }
 
     #[test]
