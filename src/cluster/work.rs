@@ -125,6 +125,7 @@ impl Worker {
         let mut news: VecDeque<_> = own.iter().map(|job| (true, job.id.clone())).collect();
         news.extend(copies.jobs()?.into_iter().map(|job| (false, job.id)));
         fs::create_dir_all(folder.join("jobs"))?;
+        File::open(folder)?.sync_all()?;
         let volume = Volume::load(&folder.join(format!("volume-{}.json", server.id())))?;
         let mut sizes = super::volume::Sizes::default();
         if let Some(volume) = &volume {

@@ -508,7 +508,7 @@ pub fn help(folder: &Path, args: &[String], stop: &AtomicBool, limit: Option<u32
     super::step(&format!("helping {id}"));
     // The helper survives a worker restart and never waits for the server.
     // Keep the worker's own check as a fallback if the helper dies.
-    let end = thread::scope(|scope| {
+    let mut end = thread::scope(|scope| {
         let (done, finished) = std::sync::mpsc::channel::<()>();
         if let Some(seconds) = limit {
             let started: f64 = fs::read_to_string(folder.join("lock"))?.parse()?;
@@ -527,6 +527,12 @@ pub fn help(folder: &Path, args: &[String], stop: &AtomicBool, limit: Option<u32
         end
     })
     .unwrap_or_else(|error| End::failed(format!("{error:#}")));
+    // Keep the potentially long flush off the worker's supervision loop.
+    if end.outcome == Outcome::Succeeded
+        && let Err(error) = super::files::sync_results(folder)
+    {
+        end = end.failed_after(format!("cannot save job results: {error:#}"));
+    }
     super::step(&format!("ended {id}"));
     let mut file = File::create(folder.join("result.new"))?;
     file.write_all(&serde_json::to_vec(&end)?)?;
@@ -560,8 +566,13 @@ fn run(folder: &Path, args: &[String], stop: &AtomicBool) -> Result<End> {
         None => End::failed("Podman was killed"),
     };
     for (stream, result) in saved {
-        if let Err(error) = result {
-            end.reason.push_str(&format!(", {stream}: {error:#}"));
+        match result {
+            Ok(0) => {}
+            Ok(n) => end.reason.push_str(&format!(", {stream}: omitted {n} bytes in the middle")),
+            Err(error) => {
+                end.outcome = Outcome::Failed;
+                end.reason.push_str(&format!(", {stream}: {error:#}"));
+            }
         }
     }
     Ok(end)
@@ -570,7 +581,7 @@ fn run(folder: &Path, args: &[String], stop: &AtomicBool) -> Result<End> {
 /// The worker sends the prefix as the job runs. Append the tail only at EOF,
 /// so the worker never has to withdraw bytes the server has already published.
 /// Always drain the pipe, even when the disk fills up.
-fn save(mut from: impl Read, path: &Path, limit: usize) -> Result<()> {
+fn save(mut from: impl Read, path: &Path, limit: usize) -> Result<u64> {
     let mut file = File::create(path);
     let mut head = limit / 2;
     let keep = limit - head;
@@ -599,8 +610,8 @@ fn save(mut from: impl Read, path: &Path, limit: usize) -> Result<()> {
     let (a, b) = tail.as_slices();
     file.write_all(a)?;
     file.write_all(b)?;
-    ensure!(dropped == 0, "omitted {dropped} bytes in the middle");
-    Ok(())
+    file.sync_all()?;
+    Ok(dropped)
 }
 
 #[cfg(test)]
@@ -680,16 +691,12 @@ mod tests {
             let result = save(&mut from, &path, limit);
             assert!(from.is_empty(), "the job would wait forever");
             let saved = fs::read(&path)?;
+            assert_eq!(result?, text.len().saturating_sub(limit) as u64);
             if limit >= text.len() {
-                result?;
                 assert_eq!(saved, text);
             } else {
                 assert_eq!(saved.len(), limit);
                 assert_eq!(saved.split_at(limit / 2), (&text[..limit / 2], &text[text.len() - limit.div_ceil(2)..]));
-                assert_eq!(
-                    result.unwrap_err().to_string(),
-                    format!("omitted {} bytes in the middle", text.len() - limit)
-                );
             }
         }
         let nowhere = save(text.as_slice(), &dir.path().join("missing/stdout"), 200_000);

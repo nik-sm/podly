@@ -625,19 +625,59 @@ pub fn remove_all(folder: &Path) -> Result<()> {
     if fs::remove_dir_all(folder).is_ok() || !folder.symlink_metadata().is_ok_and(|found| found.is_dir()) {
         return Ok(());
     }
-    open_folders(folder)?;
+    open_folders(folder, false)?;
     fs::remove_dir_all(folder).with_context(|| format!("cannot delete {}", folder.display()))
 }
 
-/// Make all folders in here accessible for this user again.
-fn open_folders(folder: &Path) -> Result<()> {
+/// The job runs as the worker. Keep executable files executable.
+fn make_readable(path: &Path, mode: u32) -> Result<()> {
+    let readable = mode | 0o400;
+    if readable != mode {
+        fs::set_permissions(path, fs::Permissions::from_mode(readable))?;
+    }
+    Ok(())
+}
+
+/// Restore access without following links. When saving results, sync each
+/// directory after its children, including the entries for any links.
+fn open_folders(folder: &Path, sync: bool) -> Result<()> {
     fs::set_permissions(folder, fs::Permissions::from_mode(0o700))?;
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            open_folders(&entry.path())?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            open_folders(&entry.path(), sync)?;
+        } else if sync && kind.is_file() {
+            make_readable(&entry.path(), entry.metadata()?.mode())?;
+            File::open(entry.path())?.sync_all()?;
         }
     }
+    if sync {
+        File::open(folder)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn output_type(path: &Path) -> Result<Option<fs::FileType>> {
+    match path.symlink_metadata() {
+        Ok(found) => Ok(Some(found.file_type())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The helper calls this before recording success. A job can chmod /job
+/// itself, but cannot replace the root of that mount.
+pub(super) fn sync_results(job: &Path) -> Result<()> {
+    let files = job.join("files");
+    fs::set_permissions(&files, fs::Permissions::from_mode(0o700))?;
+    let output = files.join("output");
+    if output_type(&output)?.is_some_and(|kind| kind.is_dir()) {
+        open_folders(&output, true)?;
+    }
+    File::open(files)?.sync_all()?;
+    File::open(job)?.sync_all()?;
+    File::open(job.parent().context("missing jobs directory")?)?.sync_all()?;
     Ok(())
 }
 
@@ -645,13 +685,10 @@ fn open_folders(folder: &Path) -> Result<()> {
 /// cannot be sent. Nothing may be running there any more.
 pub fn results(folder: &Path) -> Result<(Capture, Vec<String>)> {
     let (mut capture, mut problems, mut files) = (Capture::default(), Vec::new(), Vec::new());
-    match folder.symlink_metadata() {
-        Ok(found) if found.is_dir() => {}
-        Ok(_) => return Ok((capture, problems)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((capture, problems)),
-        Err(error) => return Err(error.into()),
+    if !output_type(folder)?.is_some_and(|kind| kind.is_dir()) {
+        return Ok((capture, problems));
     }
-    open_folders(folder)?;
+    open_folders(folder, false)?;
     for entry in walkdir::WalkDir::new(folder).min_depth(1).sort_by_file_name() {
         let entry = entry?;
         let path = entry.path();
@@ -668,12 +705,7 @@ pub fn results(folder: &Path) -> Result<(Capture, Vec<String>)> {
                 _ => problems.push(format!("{name} is a link to something outside")),
             }
         } else if kind.is_file() {
-            // The job runs as the worker. Keep executable files executable.
-            let mode = entry.metadata()?.mode();
-            let readable = mode | 0o400;
-            if readable != mode {
-                fs::set_permissions(path, fs::Permissions::from_mode(readable))?;
-            }
+            make_readable(path, entry.metadata()?.mode())?;
             files.push((name, path.to_owned()));
         } else {
             problems.push(format!("{name} is not a file"));
@@ -858,6 +890,33 @@ mod tests {
         ] {
             assert_eq!(stays_inside(path, target), inside, "{path} -> {target}");
         }
+    }
+
+    #[test]
+    fn syncing_results_reopens_only_the_job_and_its_output() -> Result<()> {
+        let job = tempfile::tempdir()?;
+        let files = job.path().join("files");
+        let output = files.join("output");
+        let nested = output.join("pkg");
+        fs::create_dir_all(&nested)?;
+        let app = nested.join("app");
+        fs::write(&app, b"code")?;
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o111))?;
+        symlink("missing", nested.join("link"))?;
+        open_folders(&output, false)?;
+        assert_eq!(app.metadata()?.mode() & 0o777, 0o111);
+        for dir in [&nested, &output, &files] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0))?;
+        }
+        sync_results(job.path())?;
+        assert_eq!(app.metadata()?.mode() & 0o777, 0o511);
+        assert_eq!(fs::read(&app)?, b"code");
+        fs::rename(&output, files.join("input"))?;
+        symlink("input", &output)?;
+        fs::set_permissions(&app, fs::Permissions::from_mode(0))?;
+        sync_results(job.path())?;
+        assert_eq!(app.metadata()?.mode() & 0o777, 0);
+        Ok(())
     }
 
     #[test]

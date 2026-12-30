@@ -179,6 +179,38 @@ def cables(podly):
         assert sorted(elm.seen("starts") + fir.seen("starts")) == ["a", "b", "c", "d", "e"]
 
 
+def delivery(podly):
+    """Lose power after committing success but before delivering the job. The job never calls sync."""
+    with Lab(podly) as lab:
+        oak, elm = map(Podly, lab.machines("oak", "elm"))
+        for host in (oak, elm):
+            host.set_up()
+        oak.serve()
+        elm.join(oak)
+        oak.do(f"""podly cluster submit --force --id {oak.token("result")} --require-output pkg/file --cmd '
+            touch /witness/started
+            while [ ! -e /witness/release ]; do sleep .05; done
+            mkdir output/pkg
+            echo contents >output/pkg/file
+            echo message
+            echo diagnostic >&2'""")
+        # The debug hook aborts immediately after the journal commit.
+        elm.start(f"sh -c 'ulimit -c 0; PODLY_CRASH=finished podly worker start --cpus 1 --ram-gb 8 --image {IMAGE}; "
+                  "echo $? >status'", "worker.log")
+        elm.do("until test -e witness/started; do sleep .05; done")
+        elm.machine.cut_cable()  # Even the first log bytes must come from disk after reboot.
+        elm.do("touch witness/release; until test -s status; do sleep .05; done; grep -qx 134 status")
+        elm.machine.cut_power()
+        assert oak.state("result") in ("starting", "running")
+        elm.machine.mend_cable()
+        elm.machine.switch_on().wait()
+        elm.work()
+        oak.do("podly cluster collect result got --timeout 30s")
+        oak.do("echo contents | cmp - got/pkg/file")
+        oak.do("set -o pipefail; podly cluster logs result --follow | cmp - <(echo message)")
+        oak.do("set -o pipefail; podly cluster logs result --stderr --follow | cmp - <(echo diagnostic)")
+
+
 def power(podly):
     """Cut the power of the server and of a worker at random moments."""
     seed = random.randrange(10**6)
@@ -394,7 +426,7 @@ def services(podly):
             raise
 
 
-TESTS = {test.__name__: test for test in (network_file_systems, shared_volume, cables, power, full_disk, image_transfer, services)}
+TESTS = {test.__name__: test for test in (network_file_systems, shared_volume, cables, delivery, power, full_disk, image_transfer, services)}
 
 if __name__ == "__main__":
     podly, names = sys.argv[1], sys.argv[2:]
