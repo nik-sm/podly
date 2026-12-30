@@ -138,8 +138,10 @@ pub enum ClusterCommand {
     /// For retirement, run podly worker stop --drain --wait on the worker.
     /// The server refuses removal for 10 seconds after the last worker report.
     /// A restart protects existing registrations for another 10 seconds.
-    /// Removal marks unfinished jobs lost. A disconnected machine can still
-    /// run jobs and write shared output. Removal leaves shared files in place.
+    /// Removal marks unfinished assignments lost. A disconnected machine can
+    /// still run jobs and write shared output. Removal keeps logs and results.
+    /// Waiting and new jobs cannot use any previous assignment with --after,
+    /// even after rejoin. Resubmit the producer to unblock waiting jobs.
     Remove {
         /// Name in the cluster
         name: String,
@@ -170,7 +172,8 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     Submit(Box<Submission>),
     /// Replace a job in the same project. Supply a complete new job with submit defaults.
     ///
-    /// Replace a queued, unsuccessful or lost job. Waiting jobs follow the replacement.
+    /// Replace a queued, unsuccessful or lost job, or a successful job whose
+    /// worker was removed. Waiting jobs follow the replacement.
     /// Specify the complete job as for submit. Podly uses the current files,
     /// image and defaults. Repeat every option the replacement needs.
     /// A queued replacement keeps the original place. The server requests
@@ -274,8 +277,9 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     /// can clean up only the current project. The server keeps job records.
     /// Use --logs to delete logs and --clean-shared-output for shared output.
     /// Preview either operation with --dry-run. Unfinished consumers protect
-    /// required server files. Cleanup skips jobs still sending logs or results,
-    /// reports an error and continues. Give each job ID only once.
+    /// required server files. Cleanup skips deliveries from registered workers.
+    /// After worker removal, cleanup permanently stops unfinished deliveries
+    /// and keeps partial logs unless you pass --logs. Give each job ID only once.
     #[command(group(clap::ArgGroup::new("selection").required(true).args(["jobs", "older_than"])))]
     Cleanup {
         /// Select jobs that finished at least this long ago, such as 7d or 24h
@@ -307,7 +311,7 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         /// ID of the job
         #[arg(value_name = "ID")]
         job: String,
-        /// Follow output until delivery ends. Exit 5 for a blocked dependency.
+        /// Follow output until delivery ends. Exit 1 for incomplete delivery or 5 for a blocked dependency.
         #[arg(short = 'f', long)]
         follow: bool,
         /// Start with the last N lines

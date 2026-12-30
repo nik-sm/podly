@@ -115,6 +115,10 @@ The server can assign replacement B while worker Oak is offline. Original job A 
 | An earlier grant starts a canceled job | Batch `early` | `a_mixed_reply_cancels_preparation_before_launch_in_either_order` |
 | A successor reports a false dependency failure or follows the wrong edges during replacement | Producers `traverse`, `cycle`, `canceled` | `a_successor_uses_the_recorded_producer_and_waits_for_the_surviving_job` |
 | A copied job loses the project identity | Producers `project` | `an_indirect_copy_allows_replacement_only_in_the_original_project` |
+| A removed worker’s success still allows new grants | Membership `bare`, `wait`, `rejoin`, `name` | `removal_blocks_both_kinds_of_dependencies_even_after_rejoin_until_explicit_replacement` |
+| A replacement redirects an assigned consumer, or a delayed report bypasses removal | Membership `retarget`, `late` | [The removal test](../../src/cluster/tests.rs) |
+| A rejoined worker reuses an invalidated build | Workspace `removed` | `private_workspaces_serialize_and_keep_only_successful_builds` |
+| A log prefix looks complete or grows after cleanup | Delivery `prefix`, `deleted`, `append` | `cleanup_after_worker_removal_is_final_even_if_the_worker_returns` |
 | A worker silently drops unreadable results | Delivery `empty` | `files_travel_with_a_job_and_back` |
 | Cleanup races the last upload | Delivery `early`, `redeliver` | `cleanup_skips_unfinished_delivery_and_a_lost_ack_never_recreates_cleaned_results` |
 | A submission retry restores cleaned inputs | Delivery `retry` | `retry_advice_is_only_for_a_lost_reply_and_names_the_original_server` |

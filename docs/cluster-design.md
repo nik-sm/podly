@@ -35,7 +35,7 @@ The client captures the submitted files. A long shell script travels as a file. 
 
 Each job gets new `input/` and `output/` directories. A named workspace can reuse generated files under `worktree/`. Only the last successful build for the project, worktree path and name qualifies. The worker checks the previous job ID, server, boot, image, external inputs and saved sources. A failed check gives the build a clean tree. For example, a prior job that changed permissions on a saved source file can invalidate the workspace. Changing the executable bit in the submitted sources is a normal edit. The worker updates the file and keeps the generated files. The build tool decides which generated files need rebuilding.
 
-The worker streams logs and sends ordinary results after the job ends. Each stream retains up to 64 MiB across the beginning and end. The client reports truncation separately. Ordinary results have no fixed size cap. The worker restores access to the job directory and each real parent directory before checking required files. The worker rejects symlinks anywhere in a required path. When packing unreadable regular files, the worker adds owner read permission and preserves the executable bit. A read error delays delivery. The worker sends the final log bytes before the result manifest. Cleanup skips jobs awaiting delivery. After the server confirms delivery, the worker renames the local job directory and syncs the parent directory before deleting any files. A restarted worker discards renamed directories without sending their contents. If the worker misses the confirmation, the server acknowledges the previous delivery even after cleanup.
+The worker streams logs and sends ordinary results after the job ends. Each stream retains up to 64 MiB across the beginning and end. The client reports truncation separately. Ordinary results have no fixed size cap. The worker restores access to the job directory and each real parent directory before checking required files. The worker rejects symlinks anywhere in a required path. When packing unreadable regular files, the worker adds owner read permission and preserves the executable bit. A read error delays delivery. The worker sends the final log bytes before the result manifest. Cleanup skips jobs awaiting delivery from registered workers, even offline. After the server confirms delivery, the worker renames the local job directory and syncs the parent directory before deleting any files. A restarted worker discards renamed directories without sending their contents. If the worker misses the confirmation, the server acknowledges the previous delivery even after cleanup.
 
 The low-space threshold on each machine is the smaller of 5% of disk capacity and 20 GB. Below the threshold the server pauses uploads. A worker reclaims idle workspaces, oldest first, and refuses new jobs while space remains low. Explicit cleanup removes selected files and preserves job records.
 
@@ -53,13 +53,21 @@ The worker can resume shared folder preparation after a crash before journal acc
 
 The job helper enforces explicit time limits locally while the worker waits for server replies. A disconnected worker can finish accepted work and deliver results later. A cancellation can take time to reach the worker. The worker waits for the launcher and container to disappear before reporting an end. An unreadable launcher lock delays that report. A crash can leave the outcome uncertain. A failure report can mean that the worker lost proof of success.
 
+### Worker removal
+
+Removing a worker invalidates the existing assignments in the same transaction that revokes the registration. The server remembers the job IDs and clears the corresponding workspace history. An earlier credential can identify jobs from a previous server. The server records proven earlier credentials too, so removal covers assignments that arrive on later pages of the worker’s journal. Before the first report, a successor cannot identify the worker’s earlier credentials.
+
+A waiting job follows replacements and cannot start with an invalidated producer. The rule applies to both forms of `--after`, even after the worker delivers the results. Removal leaves earlier grants and their fixed inputs intact. A worker can rejoin with the same credential. The server evaluates new assignments normally.
+
+Cleanup can close an incomplete delivery after the worker is removed and the server knows the exit. The server records the deletion and keeps the available log bytes unless the operator requests log deletion too. The server acknowledges late retries without accepting more log bytes or restoring the files.
+
 ### Lost submission reply
 
 The client includes the original server identity in the retry option. The original server checks the job ID and settings before asking for input files. Repeating a confirmed submission leaves cleaned files deleted. A replacement server rejects the retry. The client never resubmits a job automatically.
 
 ### Lost server disk
 
-A replacement server learns job records from workers. Copies of completed jobs keep the project and the producer IDs recorded at assignment. Copies omit the command and environment. A replacement server can check the project for resubmission even when the original worker is missing. The server waits for a running producer without reevaluating the dependencies that allowed the producer to start.
+A replacement server learns job records from workers. Loss of the server database also loses that server’s removal and cleanup decisions. A successor cannot infer those decisions from a job record. Copies of completed jobs keep the project and the producer IDs recorded at assignment. Copies omit the command and environment. A replacement server can check the project for resubmission even when the original worker is missing. The server waits for a running producer without reevaluating the dependencies that allowed the producer to start.
 
 A copied assignment alone reserves no capacity. An open journal entry reserves resources and the named incremental workspace until the worker reports an outcome. The worker proves ownership with a credential. A different machine that reuses the worker name cannot claim the original job.
 

@@ -64,6 +64,8 @@ Each `--after` requires success. A bare ID transfers no files. A path selects a 
 
 A failed or lost producer blocks downstream jobs. A missing requested file fails a waiting consumer. Use `--require-output app` to fail the producer unless `output/app` is a regular file. The options `--after ID/PATH`, `--only PATH` and `--require-output PATH` interpret `PATH` relative to `output/`. For example, `output/foo` selects `output/output/foo`.
 
+If the operator removes a worker, waiting and new jobs cannot use that worker’s previous assignments with either form of `--after`. A successful job keeps its exit status and available files. The status JSON includes `"invalidated": true`. Rejoining can recover missing output for inspection. Only an explicit [replacement](#replace-a-job) can unblock waiting consumers. Jobs that already received assignments keep their inputs.
+
 ## Reuse a build directory
 
 Run this example in a Git worktree with a Makefile.
@@ -75,7 +77,7 @@ podly cluster submit --worktree . --incremental game --cpus 2 --wait \
 
 A normal build starts clean. A named workspace keeps generated files under `worktree/` for the same project, worktree and name. Host and sandbox submissions share a workspace when both select the same mounted directory. Each subdirectory selected with `--worktree` gets a separate workspace. A sandbox path outside `/workspaces` stays separate from the same path on the host. Podly applies source edits, additions, renames and deletions. The build tool must track dependencies and remove obsolete products, just as in a local build. Keep build products inside the worktree. For example, Cargo can use its default `target/` directory. Keep dependencies available offline in the image or inputs.
 
-Jobs using the same workspace run in sequence. Different worktrees can build concurrently. Removing a worker can allow another build to start while the disconnected worker still runs the first build. A returning build blocks further starts until the build ends. Podly waits up to 30 seconds for a suitable previous worker. A worker change, reboot, new image ID, changed external inputs, failed build or lost cache forces a fresh workspace. The job sees `PODLY_INCREMENTAL=fresh` or `reused`. Omit the flag for a clean reference build.
+Jobs using the same workspace run in sequence. Different worktrees can build concurrently. Removing a worker can allow another build to start while the disconnected worker still runs the first build. A returning build blocks further starts until the build ends. Podly waits up to 30 seconds for a suitable previous worker. Removal of the previous worker forces a fresh workspace, even after rejoining. A worker change, reboot, new image ID, changed external inputs, failed build or lost cache also forces a fresh workspace. The job sees `PODLY_INCREMENTAL=fresh` or `reused`. Omit the flag for a clean reference build.
 
 ## Build a job image
 
@@ -136,16 +138,20 @@ After the server accepts a job, the client uses the following output streams.
 
 Give each ID only once to `wait`, `cancel` and `cleanup`. Podly rejects a duplicate before acting on any job in the batch. With `--json`, the client reports the error for each ID in argument order. When a dependency blocks a job, `logs --follow` exits 5 and names the producer on stderr. Standard output contains only log bytes.
 
+If the operator removes a worker before delivery finishes, `logs` prints the available bytes and warns on stderr. The `--follow` option exits 1 until delivery finishes. A registered but offline worker can still deliver after reconnecting, so `--follow` keeps waiting.
+
 ### Replace a job
 
 **Run `resubmit ID` in the original project and supply the complete new job.** Repeat the command, inputs, dependencies, image and resource options that the new job needs. Podly applies the same defaults as `submit`. For example, omitting `--worker` removes the worker restriction. Omitting `--image` selects the current cluster default. A queued replacement keeps the original queue position.
 
-The replacement gets a new ID. Waiting consumers of the original job follow the replacement. Consumer status and submission previews show the original and current producer IDs. JSON includes `resolved_after`, `replaced_by` and the finish time `finished_at` in Unix seconds. For a running job, wait or cancel first. To repeat a successful job, submit a new job. Replacing a lost job requests cancellation of the original. The original worker can keep running the job until the worker reconnects. Both jobs can run at the same time during a disconnection. Check the original worker first if overlap would cause problems.
+The replacement gets a new ID. Waiting consumers of the original job follow the replacement. Consumer status and submission previews show the original and current producer IDs. JSON includes `resolved_after`, `replaced_by` and the finish time `finished_at` in Unix seconds. For a running job, wait or cancel first. A successful job can be replaced only after worker removal. To repeat any other successful job, submit a new job. Replacing a lost job requests cancellation of the original. The original worker can keep running the job until the worker reconnects. Both jobs can run at the same time during a disconnection. Check the original worker first if overlap would cause problems.
 
 If a submission loses the reply, check the job ID with `podly cluster status JOB_ID`. To repeat the same submission, copy the entire `--id JOB_ID@SERVER_ID` option from the error. Use the original files and settings. Podly rejects a retry on a different server. A fresh submission creates a separate job.
 
 **On the server host, bulk cleanup covers every project.** A sandbox can clean up only the project associated with the sandbox. Preview the selection before adding `--yes` to an age-based cleanup.
 
-Plan periodic cleanup. The server keeps inputs, results and logs until a cleanup command removes the selected data. Ordinary cleanup protects unfinished consumers and keeps logs and shared output. The server retains the first and last parts of long logs, up to 64 MiB each for stdout and stderr. Add `--logs` or `--clean-shared-output` explicitly. Check for active readers before deleting shared output. Cleanup preserves job records and published images. If a worker still has logs or results to deliver, cleanup skips the job, reports an error and continues with the other jobs. Retry cleanup after delivery.
+Plan periodic cleanup. The server keeps inputs, results and logs until a cleanup command removes the selected data. Ordinary cleanup protects unfinished consumers and keeps logs and shared output. The server retains the first and last parts of long logs, up to 64 MiB each for stdout and stderr. Add `--logs` or `--clean-shared-output` explicitly. Check for active readers before deleting shared output. Cleanup preserves job records and published images. If a registered worker still has logs or results to deliver, cleanup skips the job, reports an error and continues with the other jobs. Retry cleanup after delivery.
+
+**After worker removal, cleanup of a finished job permanently ends any incomplete delivery.** The rule applies to cleanup by ID and by age. The server keeps partial logs unless you request `--logs`. If you need the remaining bytes, rejoin the original worker before cleanup.
 
 With `cleanup --json`, the server reports each job separately. The fields `server`, `shared` and `logs` describe each group of files. A value of `true` means cleanup removed the files or a dry run selected the files. A value of `false` means cleanup skipped the group. A value of `null` means the client could not confirm the result. Read `error` before retrying.
