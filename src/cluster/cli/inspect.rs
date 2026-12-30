@@ -475,6 +475,7 @@ impl<'a> Preview<'a> {
         for worker in workers {
             let name = &worker.name;
             let reason = match &worker.capacity {
+                _ if worker.last_seen_secs.is_none() => "registered, no report since server startup".into(),
                 _ if !worker.online => "offline".to_owned(),
                 None => "not accepting jobs".into(),
                 Some(c) if c.free().allocate(name, resources).is_none() => {
@@ -522,7 +523,7 @@ impl<'a> Preview<'a> {
         } else {
             println!(
                 "Local inputs: {}, {}. {}, {} GB RAM, {} GB scratch, {}.",
-                counted(self.files, "file"),
+                counted(self.files, "regular file"),
                 size(self.bytes),
                 counted(self.resources.cpus, "CPU"),
                 self.resources.ram_gb,

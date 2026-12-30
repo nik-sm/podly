@@ -1000,6 +1000,8 @@ fn a_listed_but_unusable_gpu_blocks_start_and_fails_doctor() {
         assert!(!out.status.success() && text.contains("GPU 113") && text.contains("--gpus none"), "{text}");
     }
     assert!(lab.run("s1", &["cluster", "workers"]).contains("registered"));
+    let preview = lab.run("s1", &["cluster", "submit", "--dry-run", "--force", "--cmd", "true"]);
+    assert!(preview.contains("oak: registered"), "{preview}");
 }
 
 /// Whether a process ends by itself within a few seconds.
@@ -1827,7 +1829,9 @@ fn build_once_pass_selected_results_to_multiple_workers_and_block_on_failure() {
         ],
     );
     assert!(
-        preview.contains("Local inputs: 0 files") && preview.contains("input/runner") && preview.contains("input/a"),
+        preview.contains("Local inputs: 0 regular files")
+            && preview.contains("input/runner")
+            && preview.contains("input/a"),
         "{preview}"
     );
     for name in ["one", "two"] {

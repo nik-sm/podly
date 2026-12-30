@@ -29,7 +29,7 @@ podly cluster submit --cpus 2 --ram-gb 6 --time-limit 30m --wait \
 
 Use `--gpus` for whole GPUs, `--gpu-model` for a model such as L4 and `--gpu-memory-gb` for minimum memory per GPU. Use `--worker` or repeated `--tag` options to select workers. Use `--exclusive` to run alone on a worker. Use `--scratch-gb` to reserve local space on workers with a scratch budget. A scratch reservation affects scheduling. A job can exceed the reservation.
 
-A busy worker counts as a match. When no online worker can run the job, submission and resubmission fail. Use `--dry-run` to check permissions, dependencies, local inputs and worker offers without uploading files. The preview counts local files and bytes separately from dependencies. The preview lists matching workers and shows the current producer for each dependency. If a dependency blocks an accepted job, Podly names the blocker on stderr. A preview reserves no capacity. Use `--force` to queue despite the warning. Forced jobs can wait indefinitely.
+A busy worker counts as a match. When no online worker can run the job, submission and resubmission fail. Use `--dry-run` to check permissions, dependencies, local inputs and worker offers without uploading files. The preview counts local regular files and bytes separately from dependencies. File counts exclude directories and symbolic links. The preview lists matching workers and shows the current producer for each dependency. If a dependency blocks an accepted job, Podly names the blocker on stderr. A preview reserves no capacity. Use `--force` to queue despite the warning. Forced jobs can wait indefinitely.
 
 ## Scripts and files
 
@@ -115,6 +115,8 @@ podly cluster wait "$fixed"
 podly cluster cleanup --older-than 7d --dry-run
 podly cluster cleanup "$bad"
 ```
+
+The dashboard’s **Local inputs** tab lists files sent at submission. The **Job** tab shows `--after` dependencies. Worker names in status and the dashboard reflect current registrations. A name disappears when the operator removes the worker. If the worker rejoins with the same identity under a new name, earlier jobs show the new name.
 
 Check the exit code before reading a job ID. A rejected submission or replacement returns a nonzero code and prints the reason on stderr. With `--json`, the client also writes an object with `"id": null` and an `error` message on stdout. A lost reply leaves acceptance uncertain. Read the retry instructions in the message. Command syntax errors occur before Podly runs the command and use stderr only.
 

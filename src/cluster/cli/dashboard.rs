@@ -79,7 +79,7 @@ fn short(id: &str) -> String {
     id.trim_start_matches("sha256:").chars().take(12).collect()
 }
 
-const TABS: [&str; 5] = ["Job", "stdout", "stderr", "Inputs", "Results"];
+const TABS: [&str; 5] = ["Job", "stdout", "stderr", "Local inputs", "Results"];
 fn job_view(client: &mut Client, id: &str, view: &View) -> Result<Vec<String>> {
     let mut rows = vec![];
     match view.tab {
@@ -104,9 +104,6 @@ fn job_view(client: &mut Client, id: &str, view: &View) -> Result<Vec<String>> {
             };
             rows = names;
         }
-    }
-    if rows.is_empty() {
-        rows.push("No data yet".into());
     }
     Ok(rows)
 }
@@ -200,6 +197,12 @@ fn worker_detail(w: &Worker, history: &History, now: Instant, width: usize) -> V
     rows.push(format!("Last contact {age}s ago. Charts cover ten minutes."));
     rows.extend(charts(w, history, now, width));
     if let Some(cap) = &w.capacity {
+        let scratch = match (cap.scratch_gb, w.free.as_ref().and_then(|f| f.left.scratch_gb)) {
+            (Some(total), Some(left)) => format!("{left} GB free of {total} GB"),
+            (Some(total), None) => format!("{total} GB"),
+            _ => "none".into(),
+        };
+        rows.push(format!("Scratch budget   {scratch}"));
         rows.push(format!("Tags   {}", cap.display_tags()));
         for (index, device) in &cap.devices {
             rows.push(format!("GPU {index}   {}   {} MiB", device.model, device.memory_mib));
@@ -370,6 +373,14 @@ impl Ui {
                 ));
                 if self.view == self.data.view {
                     body = self.data.details.clone();
+                    if body.is_empty() {
+                        let message = match self.view.tab {
+                            3 | 4 if self.view.files > 0 => "No more files",
+                            3 => "No local inputs",
+                            _ => "No data yet",
+                        };
+                        body.push(message.into());
+                    }
                 }
                 "Tab next view    ↑↓ scroll    PgUp/PgDn page    Esc list"
             }
@@ -387,7 +398,7 @@ impl Ui {
                         body.extend(charts(w, &self.history, now, width));
                     }
                 }
-                body.push(format!("  {:<22} {:<12} {:<12} DETAILS", "JOB", "STATE", "WORKER"));
+                body.push(format!("  {:<22} {:<12} {:<12} DETAILS", "JOB", "STATE", "REGISTRATION"));
                 for job in &self.data.jobs {
                     let marker = if self.selected == Some(Item::Job(job.id.clone())) {
                         focus = Some(body.len());
@@ -542,4 +553,38 @@ fn worker_details_scroll_through_every_running_job_and_back() {
     assert!(ui.draw(80, 7).iter().any(|s| s.contains("job-9")));
     ui.key(Key::Up, 7);
     assert!(!ui.draw(80, 7).iter().any(|s| s.contains("job-9")));
+}
+
+#[test]
+fn worker_details_distinguish_scratch_reservations_from_disk_space() {
+    for (budget, remaining, expected) in
+        [(None, None, "none"), (Some(0), Some(0), "0 GB free of 0 GB"), (Some(9), Some(2), "2 GB free of 9 GB")]
+    {
+        let capacity = crate::cluster::placement::Capacity { scratch_gb: budget, ..Default::default() };
+        let mut free = capacity.free();
+        free.left.scratch_gb = remaining;
+        let mut worker = Worker {
+            name: "oak".into(),
+            online: true,
+            last_seen_secs: Some(0),
+            free: Some(free),
+            capacity: Some(capacity),
+            ..Default::default()
+        };
+        worker.stats.load.disk = Some((3_000_000_000, 10_000_000_000));
+        let rows = worker_detail(&worker, &History::new(), Instant::now(), 80);
+        assert!(rows.iter().any(|r| r.starts_with("Scratch budget") && r.ends_with(expected)), "{rows:?}");
+        assert!(rows.iter().any(|r| r.starts_with("Local disk")), "{rows:?}");
+    }
+}
+
+#[test]
+fn the_inputs_tab_only_covers_submitted_files() {
+    let mut ui = Ui::default();
+    ui.view.opened = Some(Item::Job("sample".into()));
+    ui.view.tab = 3;
+    ui.data.view = ui.view.clone();
+    let lines = ui.draw(80, 10);
+    assert!(lines.iter().any(|line| line.contains("[Local inputs]")));
+    assert!(lines.iter().any(|line| line == "No local inputs"));
 }

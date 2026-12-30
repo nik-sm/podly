@@ -222,7 +222,8 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     },
     /// Show one job or list running jobs, the first 20 queued and the last 10 finished
     ///
-    /// The details show requested and resolved dependencies. JSON includes the
+    /// Worker names reflect current registrations. The details show
+    /// requested and resolved dependencies. JSON includes the
     /// finish time in Unix seconds, the replacement ID and resolved_after.
     Status {
         /// Show the details of one job
@@ -913,7 +914,7 @@ impl ResultsLine {
         let size = size(self.bytes.unwrap_or_default());
         let text = match self.state {
             "ready" if self.files == Some(0) => String::new(),
-            "ready" => format!("{}, {size}", counted(self.files.unwrap_or_default(), "file")),
+            "ready" => format!("{}, {size}", counted(self.files.unwrap_or_default(), "regular file")),
             "moving" if self.bytes.is_none() => "results are on their way".into(),
             "moving" => {
                 let part = self.sent.unwrap_or_default() as f64 / self.bytes.unwrap_or_default().max(1) as f64;
