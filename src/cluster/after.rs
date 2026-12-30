@@ -133,6 +133,19 @@ pub enum Pending {
     Preferred(String),
     Waiting(String),
     Blocked(String),
+    Removed(String),
+}
+
+impl Pending {
+    pub fn blocker(&self) -> Option<String> {
+        match self {
+            Self::Blocked(id) => Some(format!("blocked by {id}")),
+            Self::Removed(id) => {
+                Some(format!("blocked by {id} because its worker was removed. Resubmit {id} to continue"))
+            }
+            Self::Preferred(_) | Self::Waiting(_) => None,
+        }
+    }
 }
 
 impl Server {

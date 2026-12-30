@@ -118,9 +118,9 @@ impl Line {
                 self.reason = format!("waiting for {by}");
                 self.waiting_for = Some(by);
             }
-            Some(Pending::Blocked(by)) => {
+            Some(pending) => {
                 self.state = "blocked";
-                self.reason = format!("blocked by {by}");
+                self.reason = pending.blocker().expect("remaining dependencies are blockers");
             }
             None => {
                 let Some(spec) = &self.details else { return };
@@ -524,6 +524,9 @@ impl<'a> Preview<'a> {
             match &self.pending {
                 Some(Pending::Blocked(id)) => {
                     println!("Blocked by job {id}. Resubmit the failed dependency before the job can run.")
+                }
+                Some(Pending::Removed(id)) => {
+                    println!("Blocked by job {id} because its worker was removed. Resubmit {id} to continue.")
                 }
                 Some(Pending::Waiting(id)) => println!("Waiting for job {id}."),
                 _ => {}
