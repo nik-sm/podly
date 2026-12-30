@@ -65,6 +65,6 @@ Loss of the server disk can destroy inputs and finished results. A worker that a
 
 `resubmit ID` creates a new job with a complete new specification. A queued replacement takes the original job’s queue position. A waiting consumer that named the original job now waits for the replacement. A running consumer keeps the original inputs.
 
-For a lost assignment, the server records cancellation of the original job in the transaction that creates the replacement. The worker refuses an unstarted job and stops a running job when the worker receives the cancellation. A completed job keeps the recorded outcome. The server handles results and cleanup as for any other cancellation.
+For a lost assignment, the server records cancellation of the original job in the transaction that creates the replacement. A replacement server records cancellation even when the only surviving copy shows a queued job with no worker. The worker refuses an unstarted job and stops a running job when the worker receives the cancellation. A completed job keeps the recorded outcome. The server handles results and cleanup as for any other cancellation.
 
 The [protocol models and tests](../verification/cluster/README.md) describe the failure assumptions. Restoring old state or running two copies of a state directory breaks the guarantee.

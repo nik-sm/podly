@@ -61,7 +61,7 @@ Each job runs in a private offline container. **The default request is 1 CPU, 4 
 
 The worker streams logs and sends results when the job ends. The server keeps files until explicit cleanup. Preview bulk cleanup carefully because host commands cover all projects. Each job starts at most once. Podly never retries automatically.
 
-Use `podly ls` on the server to find a running sandbox. From any directory, `podly attach NAME -- podly cluster status` shows the project’s jobs. The [sandbox guide](docs/sandbox.md#2-leave-and-return) shows how to resume a tmux session over SSH.
+Use `podly ls` on the server to find a sandbox started with `podly run --cluster`. From any directory, `podly attach NAME -- podly cluster status` shows a summary of the project’s jobs. The [sandbox guide](docs/sandbox.md#2-leave-and-return) shows how to resume a tmux session over SSH.
 
 - [Run jobs](docs/jobs.md) covers scripts, files, build images, dependencies, incremental builds and cleanup.
 - [Operate a cluster](docs/cluster-operations.md) covers worker settings, limits, monitoring, shared storage and recovery.
