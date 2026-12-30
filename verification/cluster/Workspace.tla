@@ -33,4 +33,5 @@ Next == \E j \in Jobs : (\E h \in Hosts : Grant(j,h)) \/ End(j)
 Spec == Init /\ [][Next]_vars
 Private == Cardinality(Active) <= 1
 Fresh == ~stale /\ (\A h \in Hosts : saved[h] # 0 => phase[saved[h]] = "ok")
+Safe == Private /\ Fresh
 =============================================================================
