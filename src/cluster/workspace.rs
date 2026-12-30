@@ -36,6 +36,21 @@ impl Spec {
 }
 
 impl Server {
+    // The open IDs and workspace keys travel in every report. Full job
+    // descriptions may arrive on a later page. Protect the gap across reboots.
+    pub(super) fn recovering(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .store
+            .0
+            .query_row(
+                r#"SELECT r.job FROM recovering r JOIN members m ON m.id=r.member
+               LEFT JOIN jobs j ON j.id=r.job WHERE r.workspace=? AND j."end" IS NULL LIMIT 1"#,
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn previous_build(&self, key: &str) -> Result<Option<Job>> {
         // A replacement server has no local grant for a surviving build.
         // Only a journal report can reserve the old workspace.
@@ -76,7 +91,7 @@ impl Server {
             return Ok(false);
         }
         let prior = self.previous_build(key)?;
-        if self.busy(prior.as_ref())? {
+        if self.recovering(key)?.is_some() || self.busy(prior.as_ref())? {
             return Ok(false);
         }
         let reuse = prior

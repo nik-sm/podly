@@ -2197,6 +2197,9 @@ fn a_surviving_build_keeps_its_workspace_and_identity_after_a_server_change_and_
     lab.work("oak", 2, "");
     wait("the new server sees the survivor", || lab.status("s2", "first").filter(|j| j.state == "running"));
     lab.kill("oak");
+    lab.kill("s2");
+    lab.serve("s2", "");
+    assert_eq!(lab.status("s2", "first").unwrap().state, "running");
     lab.run("s2", &["cluster", "remove", "oak"]);
     lab.join_as("s2", "elm", "oak");
     lab.work("elm", 2, "");

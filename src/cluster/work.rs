@@ -116,9 +116,9 @@ impl Worker {
             memberships.next().context("this machine is not part of a cluster. Join one with `podly cluster join`")?;
         let former = memberships.map(|old| old.token).collect();
         // The server may be a new one, or may have missed something.
-        let mut news: VecDeque<_> = copies.jobs()?.into_iter().map(|job| (false, job.id)).collect();
         let own = journal.store().jobs()?;
-        news.extend(own.iter().map(|job| (true, job.id.clone())));
+        let mut news: VecDeque<_> = own.iter().map(|job| (true, job.id.clone())).collect();
+        news.extend(copies.jobs()?.into_iter().map(|job| (false, job.id)));
         fs::create_dir_all(folder.join("jobs"))?;
         let volume = Volume::load(&folder.join(format!("volume-{}.json", server.id())))?;
         let capacity = offer.capacity()?;
@@ -351,7 +351,16 @@ impl Worker {
             }
         }
         let count = news.len();
-        let open = self.journal.store().open_jobs()?.into_iter().map(|job| job.id).collect();
+        let mut open = Vec::new();
+        let mut workspaces = Vec::new();
+        for job in self.journal.store().open_jobs()? {
+            if job.server != self.server.server
+                && let Some(key) = serde_json::from_str::<super::container::Spec>(&job.spec)?.workspace()?
+            {
+                workspaces.push((job.id.clone(), key));
+            }
+            open.push(job.id);
+        }
         let available = self.containers.volume.as_ref().is_none_or(|volume| self.probe.ready(volume));
         let capacity = (self.mode == Mode::Run && available && !self.is_full()?).then(|| self.capacity.clone());
         let volume = self.containers.volume.as_ref().map(|v| v.id.clone());
@@ -379,6 +388,7 @@ impl Worker {
             former,
             news,
             returned,
+            workspaces,
             open,
             capacity,
             seen: self.seen,

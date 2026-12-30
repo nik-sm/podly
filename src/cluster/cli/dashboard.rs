@@ -44,7 +44,7 @@ fn server_data(client: &mut Client, view: View) -> Result<Data> {
     let Reply::Storage { free, total, image, shared_output_gb } = client.ask(&Request::Storage)?.0 else {
         bail!("unexpected answer")
     };
-    let Reply::List { jobs, results, workers, names, mut pending, seen, .. } =
+    let Reply::List { jobs, results, workers, names, mut pending, mut history, seen, .. } =
         client.ask(&Request::Page { skip: view.page })?.0
     else {
         bail!("unexpected answer")
@@ -64,6 +64,7 @@ fn server_data(client: &mut Client, view: View) -> Result<Data> {
     for job in jobs {
         let found = results.iter().find(|r| r.job == job.id).cloned();
         let mut line = client.describe(job, found, &workers, &names);
+        line.history(&mut history);
         line.explain(pending.remove(&line.id), &workers);
         lines.push(line);
     }

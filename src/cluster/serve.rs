@@ -159,6 +159,7 @@ pub struct Sync {
     pub returned: Vec<String>,
     /// The worker's open jobs, and how many it takes at once.
     pub open: Vec<String>,
+    pub workspaces: Vec<(String, String)>,
     pub capacity: Option<super::placement::Capacity>,
     pub volume: Option<String>,
     /// How much of the list the worker has copied.
@@ -243,6 +244,7 @@ pub struct History {
     pub replaced_by: Option<String>,
     pub resolved_after: Vec<super::after::After>,
     pub position: i64,
+    pub recovered: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -830,6 +832,10 @@ impl Service {
             ids.push(digest(token.as_bytes()));
             server.was(member, &digest(token.as_bytes()))?;
         }
+        for (job, key) in &sync.workspaces {
+            ensure!(sync.open.contains(job), "unreported build");
+            server.store().0.execute("INSERT OR IGNORE INTO recovering VALUES (?,?,?)", [job, &member.id, key])?;
+        }
         server.learn(&sync.news, &ids)?;
         for job in sync.returned {
             ensure!(
@@ -919,7 +925,9 @@ impl Service {
             }
             let key = spec.workspace()?;
             let prior = key.as_deref().map(|key| server.previous_build(key)).transpose()?.flatten();
-            if server.busy(prior.as_ref())? {
+            if key.as_deref().map(|k| server.recovering(k)).transpose()?.flatten().is_some()
+                || server.busy(prior.as_ref())?
+            {
                 waiting.remove(&job.id);
                 continue;
             }
@@ -1018,9 +1026,9 @@ impl Service {
         let Some(tree) = self.files.complete(&list)? else { return Ok(Reply::Missing) };
         let (files, bytes) = (tree.files().count() as u64, tree.bytes());
         let known = self.server.lock().store().get(&job)?.context("unknown job")?;
-        if let Ok(spec) = serde_json::from_str::<Spec>(&known.spec)
-            && !spec.project.is_empty()
-        {
+        let spec: Spec =
+            serde_json::from_str(&known.spec).context("waiting for the worker to report the job settings")?;
+        if !spec.project.is_empty() {
             self.remember(&spec.project, tree.contents().into_iter().chain([&list]))?;
         }
         self.server.lock().deliver(&Results { job, list: Some(list), files, bytes, problem })?;
@@ -1135,9 +1143,11 @@ impl Service {
                     finished_at: r.get(0)?,
                     replaced_by: r.get(1)?,
                     position: r.get(2)?,
+                    recovered: false,
                     resolved_after: vec![],
                 })
             })?;
+            info.recovered = job.end.is_none() && job.server != server.id() && !server.lost(job)?;
             let spec = if job.spec.is_empty() { Spec::default() } else { serde_json::from_str(&job.spec)? };
             for requested in &spec.after {
                 let mut dep = requested.clone();
@@ -1153,7 +1163,9 @@ impl Service {
                     pending.insert(job.id.clone(), reason);
                 } else if let Some(key) = spec.workspace()? {
                     let prior = server.previous_build(&key)?;
-                    if let Some(active) = &prior
+                    if let Some(active) = server.recovering(&key)? {
+                        pending.insert(job.id.clone(), super::after::Pending::Waiting(active));
+                    } else if let Some(active) = &prior
                         && server.busy(prior.as_ref())?
                     {
                         pending.insert(job.id.clone(), super::after::Pending::Waiting(active.id.clone()));

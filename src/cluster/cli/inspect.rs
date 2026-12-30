@@ -22,6 +22,10 @@ impl Line {
 
     pub(super) fn history(&mut self, histories: &mut HashMap<String, crate::cluster::serve::History>) {
         if let Some(info) = histories.remove(&self.id) {
+            if info.recovered && self.state == "lost" {
+                self.state = "running";
+                self.reason = "waiting for the original worker to reconnect".into();
+            }
             self.finished_at = info.finished_at;
             self.replaced_by = info.replaced_by;
             self.resolved_after = info.resolved_after;

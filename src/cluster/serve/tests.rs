@@ -48,6 +48,7 @@ fn sync(cpus: u32) -> Sync {
         returned: vec![],
         news: vec![],
         open: vec![],
+        workspaces: vec![],
         capacity: Some(super::super::placement::Capacity { cpus, ram_gb: 4 * cpus, ..Default::default() }),
         seen: 0,
         moving: vec![],
@@ -556,5 +557,54 @@ fn first_completion_uses_one_snapshot_then_breaks_ties_by_id() -> Result<()> {
     assert_eq!(first()?.as_deref(), Some("a"));
     service.server.lock().store().0.execute("UPDATE finished SET at=2 WHERE job='a'", [])?;
     assert_eq!(first()?.as_deref(), Some("z"));
+    Ok(())
+}
+
+#[test]
+fn a_partial_recovery_reserves_the_workspace_before_the_full_job_arrives() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let first = service(root.path());
+    let oak = member(&first, "oak", Role::Machine);
+    let elm = member(&first, "elm", Role::Machine);
+    let spec = Spec {
+        project: "alpha".into(),
+        incremental: Some(crate::cluster::workspace::Workspace { name: "game".into(), worktree: "tree".into() }),
+        input: Some(Content { hash: "a".repeat(64), size: 1 }),
+        ..Default::default()
+    };
+    let id = first.server.lock().id().to_owned();
+    first.server.lock().submit(&id, "next", &serde_json::to_string(&spec)?)?;
+    let mut recovered = Job {
+        id: "old".into(),
+        worker: Some(digest(b"previous")),
+        server: "former".into(),
+        spec: String::new(),
+        devices: vec![],
+        canceled: false,
+        end: None,
+    };
+    let report = |news| Sync {
+        former: vec!["previous".into()],
+        open: vec!["old".into()],
+        workspaces: vec![("old".into(), spec.workspace().unwrap().unwrap())],
+        news,
+        ..sync(1)
+    };
+    work(&first, &oak, report(vec![]));
+    assert!(work(&first, &elm, sync(2)).0.is_empty());
+    drop(first);
+    let again = service(root.path());
+    assert!(work(&again, &elm, sync(2)).0.is_empty());
+    work(&again, &oak, report(vec![recovered.clone()]));
+    assert!(work(&again, &elm, sync(2)).0.is_empty());
+    recovered.end = Some(End::failed("failed"));
+    work(&again, &oak, Sync { former: vec!["previous".into()], news: vec![recovered.clone()], ..sync(0) });
+    let list = store(&again, &[("app", "data")]);
+    assert!(again.deliver(&oak, "old".into(), list.clone(), String::new()).is_err());
+    recovered.spec = serde_json::to_string(&spec)?;
+    work(&again, &oak, Sync { former: vec!["previous".into()], news: vec![recovered], ..sync(0) });
+    again.deliver(&oak, "old".into(), list.clone(), String::new())?;
+    assert_eq!(again.access(Some("alpha"), &[list])?, [true]);
+    assert_eq!(ids(&work(&again, &elm, sync(2)).0), ["next"]);
     Ok(())
 }
