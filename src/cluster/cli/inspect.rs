@@ -119,8 +119,10 @@ impl Line {
                 self.waiting_for = Some(by);
             }
             Some(pending) => {
-                self.state = "blocked";
-                self.reason = pending.blocker().expect("remaining dependencies are blockers");
+                if let Some(reason) = pending.blocker() {
+                    self.state = "blocked";
+                    self.reason = reason;
+                }
             }
             None => {
                 let Some(spec) = &self.details else { return };
