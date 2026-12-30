@@ -8,6 +8,9 @@ impl Line {
             return;
         }
         match pending {
+            Some(Pending::Preferred(worker)) => {
+                self.reason = format!("waiting up to 30 seconds for the previous build on {worker}");
+            }
             Some(Pending::Waiting(by)) => {
                 self.state = "waiting";
                 self.reason = format!("waiting for {by}");

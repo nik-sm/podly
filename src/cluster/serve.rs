@@ -257,6 +257,7 @@ struct Seen {
 struct Waiting {
     since: Option<Instant>,
     reserved: Option<String>,
+    preferred: Option<String>,
 }
 
 struct Service {
@@ -719,15 +720,31 @@ impl Service {
                 continue;
             }
             let key = spec.workspace()?;
-            if let Some(key) = &key
-                && server.busy(server.previous_build(key)?.as_ref())?
-            {
+            let prior = key.as_deref().map(|key| server.previous_build(key)).transpose()?.flatten();
+            if server.busy(prior.as_ref())? {
                 waiting.remove(&job.id);
                 continue;
             }
-            let request = spec.resources;
             let wait = waiting.entry(job.id.clone()).or_default();
             let since = *wait.since.get_or_insert(now);
+            // Both timers start when dependencies and the workspace are ready.
+            wait.preferred = None;
+            if now.duration_since(since) < super::placement::GRACE
+                && let Some(prior) = prior
+                && prior.end.is_some_and(|e| e.outcome == super::Outcome::Succeeded)
+                && let Some(id) = prior.worker
+                && let Some(owner) = server.member(&id)?
+                && serde_json::from_str::<Spec>(&prior.spec)?.image == spec.image
+                && let Some(seen) = workers.get(&owner.name)
+                && seen.last.elapsed() < ONLINE
+                && seen.capacity.as_ref().is_some_and(|c| c.free().allocate(&owner.name, &spec.resources).is_some())
+            {
+                wait.preferred = Some(owner.name);
+                if id != member.id {
+                    continue;
+                }
+            }
+            let request = spec.resources;
             if let Some(devices) = free.allocate(&member.name, &request) {
                 let assigned = if let Some(key) = &key {
                     server.assign_build(job, &member.id, devices.clone(), key)?
@@ -874,11 +891,20 @@ impl Service {
         let mut results = Vec::new();
         let mut pending = HashMap::new();
         for job in &jobs {
-            if server.waits(job)
-                && !job.spec.is_empty()
-                && let Some(reason) = server.pending(&serde_json::from_str::<Spec>(&job.spec)?.after, None)?
-            {
-                pending.insert(job.id.clone(), reason);
+            if server.waits(job) && !job.spec.is_empty() {
+                let spec: Spec = serde_json::from_str(&job.spec)?;
+                if let Some(reason) = server.pending(&spec.after, None)? {
+                    pending.insert(job.id.clone(), reason);
+                } else if let Some(key) = spec.workspace()? {
+                    let prior = server.previous_build(&key)?;
+                    if let Some(active) = &prior
+                        && server.busy(prior.as_ref())?
+                    {
+                        pending.insert(job.id.clone(), super::after::Pending::Waiting(active.id.clone()));
+                    } else if let Some(name) = self.waiting.lock().get(&job.id).and_then(|w| w.preferred.clone()) {
+                        pending.insert(job.id.clone(), super::after::Pending::Preferred(name));
+                    }
+                }
             }
             results.extend(server.results(&job.id)?);
         }
@@ -1016,6 +1042,65 @@ mod tests {
         // A job that has ended makes room.
         let over = Job { end: Some(End::failed("")), ..jobs[0].clone() };
         assert_eq!(ids(&work(&service, &oak, Sync { news: vec![over], ..sync(2) }).0), ["b", "d"]);
+    }
+
+    #[test]
+    fn prefer_the_recent_worker_only_while_eligible_and_within_grace() -> Result<()> {
+        for scenario in ["elapsed", "offline", "ineligible", "failed", "image", "available"] {
+            let dir = tempfile::tempdir()?;
+            let service = service(dir.path());
+            let oak = member(&service, "oak", Role::Machine);
+            let pine = member(&service, "pine", Role::Machine);
+            let mut build = Spec {
+                incremental: Some(crate::cluster::workspace::Workspace {
+                    name: "game".into(),
+                    worktree: "tree".into(),
+                }),
+                input: Some(Content { hash: "a".repeat(64), size: 1 }),
+                ..Default::default()
+            };
+            let enqueue = |job: &str, build: &Spec| -> Result<()> {
+                let mut server = service.server.lock();
+                let id = server.id().to_string();
+                server.submit(&id, job, &serde_json::to_string(build)?)
+            };
+            enqueue("first", &build)?;
+            let mut first = work(&service, &oak, sync(1)).0.remove(0);
+            if scenario == "ineligible" {
+                build.resources.cpus = 2;
+            }
+            if scenario == "image" {
+                build.image = Some("new".into());
+            }
+            enqueue("second", &build)?;
+            assert!(work(&service, &pine, sync(2)).0.is_empty());
+            assert!(service.waiting.lock().is_empty());
+            first.end = Some(End {
+                outcome: if scenario == "failed" {
+                    crate::cluster::Outcome::Failed
+                } else {
+                    crate::cluster::Outcome::Succeeded
+                },
+                reason: String::new(),
+            });
+            service.server.lock().learn(&[first], std::slice::from_ref(&oak.id))?;
+            if scenario == "offline" {
+                service.workers.lock().get_mut("oak").unwrap().last -= ONLINE;
+            }
+            if matches!(scenario, "elapsed" | "available") {
+                assert!(work(&service, &pine, sync(2)).0.is_empty());
+                assert_eq!(service.waiting.lock()["second"].preferred.as_deref(), Some("oak"));
+                if scenario == "available" {
+                    assert_eq!(ids(&work(&service, &oak, sync(1)).0), ["second"]);
+                    continue;
+                }
+                service.waiting.lock().get_mut("second").unwrap().since =
+                    Instant::now().checked_sub(super::super::placement::GRACE);
+            }
+            assert_eq!(ids(&work(&service, &pine, sync(2)).0), ["second"], "{scenario}");
+            assert!(service.server.lock().reuse("second")?.is_none());
+        }
+        Ok(())
     }
 
     #[test]

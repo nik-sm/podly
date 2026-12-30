@@ -124,6 +124,7 @@ use super::{Job, Outcome, Server, container::Spec, files::Content};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Pending {
+    Preferred(String),
     Waiting(String),
     Blocked(String),
 }
