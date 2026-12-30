@@ -27,6 +27,16 @@ Delete ==
     /\ phase = "deleting" /\ files > 0
     /\ files' = files - 1
     /\ UNCHANGED <<phase, active, durable>>
+\* A disk error after confirmation can leave cleanup for the next start.
+\* No other delivery remains to clear an error from this one.
+RemovalFails ==
+    /\ phase \in {"confirmed", "renamed", "deleting"}
+    /\ phase' = "failed"
+    /\ UNCHANGED <<active, durable, files>>
+Drain ==
+    /\ phase = "failed" /\ Fault # "hold"
+    /\ phase' = "stopped"
+    /\ UNCHANGED <<active, durable, files>>
 Crash ==
     /\ phase' = "restart"
     /\ active' \in {active, durable}
@@ -35,7 +45,8 @@ Redeliver ==
     /\ phase = "restart" /\ active
     /\ phase' = "confirmed"
     /\ UNCHANGED <<active, durable, files>>
-Next == Rename \/ Sync \/ Delete \/ Crash \/ Redeliver
+Next == Rename \/ Sync \/ Delete \/ RemovalFails \/ Drain \/ Crash \/ Redeliver
 Spec == Init /\ [][Next]_vars
+CanDrain == phase = "failed" => ENABLED Drain
 Safe == (phase = "restart" /\ active) => files = 2
 =========================================================================
