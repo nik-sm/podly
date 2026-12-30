@@ -625,7 +625,7 @@ fn a_job_ends_when_it_is_canceled_or_takes_too_long() {
             &["cluster", "submit", "--force", "--id", &lab.id(name), "--time-limit", timeout, "--cmd", &script],
         );
     };
-    // Both can still save something.
+    // Only a canceled job can still save something. A time limit is exact.
     submit("slow", "2", "trap 'sleep 1; echo slow >>/witness/saved; exit 0' TERM; sleep 30 & wait");
     submit("unwanted", "60", "trap 'sleep 1; echo unwanted >>/witness/saved; exit 0' TERM; sleep 30 & wait");
     submit("never", "60", "");
@@ -643,7 +643,7 @@ fn a_job_ends_when_it_is_canceled_or_takes_too_long() {
         end("never"),
         Status { state: "not started".into(), reason: "canceled".into(), cause: "canceled".into() }
     );
-    assert_eq!((lab.seen("saved", "slow"), lab.seen("saved", "unwanted")), (1, 1));
+    assert_eq!((lab.seen("saved", "slow"), lab.seen("saved", "unwanted")), (0, 1));
     assert!(!lab.ask("s1", &["cluster", "cancel", &lab.id("never")]).status.success());
     // Nothing is left of the processes that the worker started.
     let worker = lab.running.iter().find(|(name, _)| name == "oak").unwrap().1.id();

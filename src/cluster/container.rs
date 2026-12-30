@@ -285,7 +285,9 @@ impl Containers {
     pub(super) fn stop_in(folder: &Path, id: &str, why: &End) -> Result<Child> {
         note_stop(folder, why)?;
         let mut remove = Command::new("podman");
-        remove.args(["rm", "--force", GRACE, &name(id)]);
+        // A canceled job can still save something. A time limit is exact.
+        let grace = if why.cause == Cause::TimedOut { "--time=0" } else { "--time=10" };
+        remove.args(["rm", "--force", grace, &name(id)]);
         remove.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         remove.spawn().context("cannot run Podman")
     }
@@ -428,8 +430,6 @@ fn recorded_end(folder: &Path) -> Result<End> {
 }
 
 pub(super) const LATE: &str = "stopped at its time limit";
-/// A job can save something after SIGTERM, whoever stops it.
-const GRACE: &str = "--time=10";
 
 /// The first reason counts, and none if the job ended just in time.
 pub(super) fn note_stop(folder: &Path, why: &End) -> Result<()> {
@@ -522,7 +522,7 @@ pub fn help(folder: &Path, args: &[String], stop: &AtomicBool, limit: Option<u32
                 let late = End::failed(Cause::TimedOut, LATE);
                 while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(delay) {
                     let _ = note_stop(folder, &late);
-                    let _ = podman(&["rm", "--force", GRACE, &name(id)]);
+                    let _ = podman(&["rm", "--force", "--time=0", &name(id)]);
                     delay = Duration::from_millis(100);
                 }
             });

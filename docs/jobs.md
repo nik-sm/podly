@@ -38,7 +38,7 @@ These options select a worker.
 
 When no online worker can run the job, submission fails. A busy worker counts as a match. Use `--dry-run` to check permissions, dependencies, local inputs and worker offers without uploading files. A preview reserves no capacity. Use `--force` to queue in any case. Forced jobs can wait indefinitely.
 
-At the time limit, and after a cancellation, the job receives SIGTERM and has ten seconds to save something. Then the worker kills the job.
+At the time limit the worker kills the job at once. A canceled job receives SIGTERM and has ten seconds to save something.
 
 ## Scripts and files
 

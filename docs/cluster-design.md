@@ -65,7 +65,7 @@ The worker can resume shared folder preparation after a crash before journal acc
 
 Every record of an ended job has a cause, such as an exit code or a cancellation, and a separate message for people. Every delivery has a state and a list of missing logs. No part of Podly reads the messages.
 
-The job helper enforces explicit time limits locally while the worker waits for server replies. At the limit the job receives SIGTERM and has ten seconds to finish, as after a cancellation. A disconnected worker can finish accepted work and deliver results later. A cancellation can take time to reach the worker. The worker waits for the launcher and container to disappear before reporting an end. An unreadable launcher lock delays that report. A crash can leave the outcome uncertain. A failure report can mean that the worker lost proof of success.
+The job helper enforces explicit time limits locally while the worker waits for server replies. At the limit the helper kills the job at once. A canceled job receives SIGTERM and has ten seconds to finish. A disconnected worker can finish accepted work and deliver results later. A cancellation can take time to reach the worker. The worker waits for the launcher and container to disappear before reporting an end. An unreadable launcher lock delays that report. A crash can leave the outcome uncertain. A failure report can mean that the worker lost proof of success.
 
 ### Worker removal
 
