@@ -1227,7 +1227,11 @@ fn files_travel_with_a_job_and_back() {
 
     // A partial collection preserves a relative link. The caller chooses
     // whether to download its target, which might be a large directory.
-    submit(&lab, "links", "mkdir output/bin; echo app >output/bin/app; ln -s bin/app output/latest");
+    submit(
+        &lab,
+        "links",
+        "mkdir output/bin output/pkg; echo app >output/bin/app; ln -s bin/app output/latest; ln -s missing output/pkg/link; ln -s ../latest output/bin/other",
+    );
     let links = lab.id("links");
     for include_target in [false, true] {
         let dir = lab.path(if include_target { "both" } else { "link-only" });
@@ -1242,6 +1246,27 @@ fn files_travel_with_a_job_and_back() {
             assert_eq!(fs::read(dir.join("latest")).unwrap(), b"app\n");
         }
     }
+    let absent = lab.path("absent");
+    let only = lab.ask("s1", &["cluster", "collect", &links, absent.to_str().unwrap(), "--only", "output/bin/app"]);
+    let after =
+        |path: &str| lab.ask("s1", &["cluster", "submit", "--after", &format!("{links}/{path}"), "--cmd", "true"]);
+    for out in [only, after("output/bin/app")] {
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("select bin/app"), "{out:?}");
+    }
+    let out = after("bin");
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("directory"), "{out:?}");
+    lab.run(
+        "s1",
+        &[
+            "cluster",
+            "submit",
+            "--wait",
+            "--after",
+            &format!("{links}/pkg"),
+            "--cmd",
+            "test -L input/pkg/link && ! test -e input/pkg/link",
+        ],
+    );
 }
 
 #[test]

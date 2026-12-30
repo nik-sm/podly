@@ -139,7 +139,11 @@ impl Client {
             let on_the_way: Vec<_> =
                 only.iter().map(|name| name.trim_start_matches("./").trim_end_matches('/')).collect();
             for &name in &on_the_way {
-                ensure!(tree.0.contains_key(name), "the job left no `{name}`");
+                ensure!(
+                    tree.0.contains_key(name),
+                    "the job left no `{name}`{}",
+                    crate::cluster::after::output_hint(name)
+                );
             }
             tree.0.retain(|path, _| on_the_way.iter().any(|name| wanted(path, name) || wanted(name, path)));
         }

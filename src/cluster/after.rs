@@ -21,6 +21,12 @@ pub fn relative(path: &str) -> bool {
     path.split('/').all(|part| !matches!(part, "" | "." | "..") && !part.contains([':', '\0']))
 }
 
+pub(super) fn output_hint(path: &str) -> String {
+    path.strip_prefix("output/")
+        .map(|relative| format!(". Paths start inside output/. For {path}, select {relative}"))
+        .unwrap_or_default()
+}
+
 impl FromStr for After {
     type Err = anyhow::Error;
     fn from_str(text: &str) -> Result<Self> {
@@ -74,10 +80,11 @@ impl After {
     pub fn select(&self, producer: &str, source: &Tree, inputs: &mut Tree) -> Result<()> {
         let (Some(path), Some(name)) = (&self.file, self.target()) else { return Ok(()) };
         if !source.0.contains_key(path) {
+            let hint = output_hint(path);
             if producer != self.job {
-                anyhow::bail!("job {producer} replaced {} and has no output {path}", self.job);
+                anyhow::bail!("job {producer} replaced {} and has no output {path}{hint}", self.job);
             }
-            anyhow::bail!("job {producer} has no output {path}");
+            anyhow::bail!("job {producer} has no output {path}{hint}");
         }
         inputs.0.insert("input".into(), Entry::Folder);
         for (from, entry) in &source.0 {
@@ -88,7 +95,7 @@ impl After {
             if let Entry::Link(to) = entry {
                 ensure!(
                     !rest.is_empty() && stays_inside(rest.trim_start_matches('/'), to),
-                    "link {from} points outside the selected files"
+                    "link {from} points outside the selected files. Select a directory containing the link and its target"
                 );
             }
             let dest = format!("input/{name}{rest}");

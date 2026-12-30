@@ -363,7 +363,8 @@ pub struct Submission {
     quiet: bool,
     /// Wait for success. ID/bin/app copies output/bin/app to input/app.
     /// ID/bin/app:runner changes the destination to input/runner. A colon separates
-    /// the path and name. Each selection must contain all link targets. Repeat for more inputs.
+    /// the path and name. Links must point inside the selected directory.
+    /// Targets may be missing. Repeat for more inputs.
     #[arg(long, value_name = "ID[/PATH[:NAME]]")]
     after: Vec<super::after::After>,
     #[command(flatten)]
