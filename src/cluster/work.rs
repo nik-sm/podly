@@ -326,10 +326,22 @@ impl Worker {
             self.sizes.check(volume, &running);
         }
         for job in running {
-            match self.containers.look(&job.id) {
+            let checking = self.sizes.checking(&job.id);
+            let observed = if checking {
+                let Some(gone) = self.sizes.checked(&job.id) else { continue };
+                Ok(Some(gone))
+            } else {
+                self.containers.look(&job.id)
+            };
+            match observed {
                 Ok(Some(mut gone)) => {
                     if gone.end.outcome == super::Outcome::Succeeded {
                         let spec: super::container::Spec = serde_json::from_str(&job.spec)?;
+                        if !checking && let (Some(volume), Some(gb)) = (&self.containers.volume, spec.shared_output_gb)
+                        {
+                            self.sizes.finish(volume, gone, gb);
+                            continue;
+                        }
                         let root = self.containers.job(&job.id).join("files/output");
                         for name in &spec.required {
                             if !super::after::relative(name) || !regular_output(&root, name) {

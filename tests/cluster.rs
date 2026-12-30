@@ -1001,6 +1001,16 @@ fn shared_output_limits_apply_to_new_jobs_even_after_a_server_restart() {
     assert_eq!(lab.collect("s1", "large", "one").status.code(), Some(1));
     assert_eq!(lab.status("s1", "large").unwrap().reason, "shared output exceeded its limit");
     assert!(lab.collect("s1", "larger", "two").status.success());
+    set(&lab, "1");
+    let id = lab.id("short");
+    lab.run("s1", &["cluster", "submit", "--id", &id, "--cmd", "truncate -s 1100000000 /shared-output/large"]);
+    assert_eq!(lab.collect("s1", "short", "three").status.code(), Some(1));
+    assert_eq!(lab.status("s1", "short").unwrap().reason, "shared output exceeded its limit");
+    let file = lab.path("shared/output").join(&id).join("large");
+    lab.run("s1", &["cluster", "cleanup", &id]);
+    assert_eq!(file.metadata().unwrap().len(), 1_100_000_000);
+    lab.run("s1", &["cluster", "cleanup", "--clean-shared-output", &id]);
+    assert!(!file.exists());
 }
 
 #[test]

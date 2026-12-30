@@ -195,11 +195,38 @@ impl Probe {
 #[derive(Default)]
 pub struct Sizes {
     scan: Option<thread::JoinHandle<Vec<String>>>,
+    finishing: std::collections::HashMap<String, (super::Gone, thread::JoinHandle<Result<bool>>)>,
     next: Option<Instant>,
     pub exceeded: Vec<String>,
 }
 
 impl Sizes {
+    /// A periodic observation cannot cover writes between that observation
+    /// and exit. Start exactly one last scan after the container is gone.
+    pub fn finish(&mut self, volume: &Volume, gone: super::Gone, gb: u32) {
+        let volume = volume.clone();
+        let id = gone.job.clone();
+        let task = thread::spawn(move || volume.over_limit(&id, u64::from(gb) * 1_000_000_000));
+        self.finishing.insert(gone.job.clone(), (gone, task));
+    }
+
+    pub fn checking(&self, id: &str) -> bool {
+        self.finishing.contains_key(id)
+    }
+
+    pub fn checked(&mut self, id: &str) -> Option<super::Gone> {
+        if !self.finishing.get(id)?.1.is_finished() {
+            return None;
+        }
+        let (mut gone, task) = self.finishing.remove(id)?;
+        match task.join().unwrap_or_else(|_| Err(anyhow::anyhow!("size check failed"))) {
+            Ok(false) => {}
+            Ok(true) => gone.end = super::End::failed("shared output exceeded its limit"),
+            Err(error) => gone.end = super::End::failed(format!("cannot check shared output: {error:#}")),
+        }
+        Some(gone)
+    }
+
     pub fn check(&mut self, volume: &Volume, running: &[super::Job]) {
         if self.scan.as_ref().is_some_and(|t| t.is_finished()) {
             self.exceeded = self.scan.take().and_then(|t| t.join().ok()).unwrap_or_default();
@@ -211,6 +238,9 @@ impl Sizes {
         let limits: Vec<_> = running
             .iter()
             .filter_map(|job| {
+                if self.checking(&job.id) {
+                    return None;
+                }
                 let spec = serde_json::from_str::<super::container::Spec>(&job.spec).ok()?;
                 Some((job.id.clone(), u64::from(spec.shared_output_gb?) * 1_000_000_000))
             })
@@ -232,9 +262,13 @@ impl Sizes {
 
 impl Volume {
     fn over_limit(&self, job: &str, limit: u64) -> Result<bool> {
-        self.check()?;
+        let dir = File::open(&self.path)?;
+        let root = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        self.check_at(&root)?;
+        let path = root.join("output").join(job);
+        ensure!(path.symlink_metadata()?.is_dir(), "missing shared output directory");
         let mut bytes = 0u64;
-        for item in walkdir::WalkDir::new(self.path.join("output").join(job)).follow_root_links(false) {
+        for item in walkdir::WalkDir::new(path).follow_root_links(false) {
             let item = match item {
                 Err(error) if error.io_error().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => continue,
                 other => other?,
