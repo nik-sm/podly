@@ -482,12 +482,26 @@ fn folder(state: &Path, name: &str) -> Result<PathBuf> {
 pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Result<i32> {
     let json =
         matches!(&command, ClusterCommand::Submit(options) | ClusterCommand::Resubmit { options, .. } if options.json);
-    let result = run_cluster(command, state, env);
-    if json && let Err(error) = &result {
+    // Keep the usual JSON shape even if the client cannot open the local registration.
+    let lookups = match &command {
+        ClusterCommand::Wait { jobs, any, json: true, .. } => Some((jobs.clone(), !any && jobs.len() == 1)),
+        ClusterCommand::Collect { job, json: true, .. } | ClusterCommand::Status { job: Some(job), json: true, .. } => {
+            Some((vec![job.clone()], true))
+        }
+        _ => None,
+    };
+    let error = match run_cluster(command, state, env) {
+        Ok(code) => return Ok(code),
+        Err(error) => error,
+    };
+    if json {
         let report = Response { id: None, error: Some(format!("{error:#}")) };
         writeln!(stdout().lock(), "{}", serde_json::to_string(&report)?)?;
+    } else if let Some((jobs, single)) = lookups {
+        let lines: Vec<_> = jobs.iter().map(|id| Line::error(id, format!("{error:#}"))).collect();
+        print_lines(&lines, single, true)?;
     }
-    result
+    Err(error)
 }
 
 fn run_cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Result<i32> {

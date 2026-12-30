@@ -2533,6 +2533,34 @@ fn closing_the_cleanup_pipe_cannot_interrupt_the_batch() {
 }
 
 #[test]
+fn json_lookup_errors_keep_the_command_shape_before_contacting_the_server() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    let check = |out: Output, count: usize| {
+        assert!(!out.status.success(), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let lines = if count == 0 {
+            std::slice::from_ref(&report)
+        } else {
+            let lines = report.as_array().unwrap();
+            assert_eq!(lines.len(), count);
+            lines.as_slice()
+        };
+        for line in lines {
+            assert_eq!(line["id"], "example");
+            assert_eq!(line["state"], "error");
+            assert!(String::from_utf8_lossy(&out.stderr).contains(line["error"].as_str().unwrap()));
+        }
+    };
+    for command in ["collect", "status", "wait"] {
+        check(lab.ask("s1", &["cluster", command, "--json", "example"]), 0);
+    }
+    check(lab.ask("s1", &["cluster", "wait", "--json", "--any", "example"]), 1);
+    lab.serve("s1", "");
+    check(lab.ask("s1", &["cluster", "wait", "--json", "example", "example"]), 2);
+}
+
+#[test]
 fn rejected_json_submissions_report_the_reason_on_both_streams_without_creating_a_job() {
     let mut lab = Lab::new();
     lab.fake_default_image();
