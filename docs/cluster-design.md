@@ -33,6 +33,8 @@ An incremental build prefers the worker that completed the previous build with t
 
 The client captures the submitted files. A long shell script travels as a file. The server limits the size of each batch of assignments and job updates. A manifest lists paths, file metadata and content hashes. The server and workers request missing content and check the bytes before use. The server accepts a submission only after the server has the inputs. Dependencies reference the producer's stored results.
 
+The server syncs each file before renaming it into place. Before recording inputs, results or an image, it syncs the directories of all referenced files and manifests. Even a reused file may have just appeared in an unfinished upload. If a sync fails, the server cannot confirm delivery and the worker keeps its copy.
+
 Each job gets new `input/` and `output/` directories. A named workspace can reuse generated files under `worktree/`. Only the last successful build for the project, worktree path and name qualifies. The worker checks the previous job ID, server, boot, image, external inputs and saved sources. A failed check gives the build a clean tree. For example, a prior job that changed permissions on a saved source file can invalidate the workspace. Changing the executable bit in the submitted sources is a normal edit. The worker updates the file and keeps the generated files. The build tool decides which generated files need rebuilding.
 
 The worker streams logs and sends ordinary results after the job ends. Each stream retains up to 64 MiB across the beginning and end. The client reports truncation separately. Ordinary results have no fixed size cap.

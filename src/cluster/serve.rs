@@ -379,6 +379,7 @@ pub fn serve(
     let outputs = folder.join("outputs");
     fs::create_dir_all(&outputs)?;
     let files = Files::open(&folder.join("files"), true)?;
+    File::open(folder)?.sync_all()?;
     let initial_workers = server.machines()?;
     let (server, workers, strangers) = (Mutex::new(server), Mutex::default(), Mutex::default());
     let using = RwLock::default();
@@ -560,8 +561,7 @@ impl Service {
                 let _using = self.using.read();
                 let contents = image.contents()?;
                 ensure!(
-                    self.access(project, &contents)?.into_iter().all(|ok| ok)
-                        && self.files.missing(&contents)?.is_empty(),
+                    self.access(project, &contents)?.into_iter().all(|ok| ok) && self.files.ready(&contents)?,
                     "image files are missing"
                 );
                 self.server.lock().register_image(
@@ -871,6 +871,7 @@ impl Service {
             ensure!(!almost_full(&self.outputs)?, "server disk almost full");
             upload.step(|parts, bytes| self.files.put(&parts, bytes))?;
         }
+        ensure!(self.files.ready(&image.contents()?)?, "image files are missing");
         self.server.lock().register_image("", None, &image)?;
         Ok(image)
     }

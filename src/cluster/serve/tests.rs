@@ -494,6 +494,52 @@ fn wait_for_deletion(service: &Service, list: &Content) {
     }
 }
 
+// Keep the named file readable but prevent opening its directory for sync.
+// Privileged processes may bypass the directory permissions.
+fn deny_directory_sync(root: &Path, file: &Content, check: impl FnOnce() -> Result<()>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (first, rest) = file.hash.split_at(2);
+    let folder = root.join("files").join(first);
+    let previous = folder.metadata()?.permissions();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o100))?;
+    File::open(folder.join(rest))?;
+    if File::open(&folder).is_err() {
+        check()?;
+    }
+    Ok(fs::set_permissions(&folder, previous)?)
+}
+
+#[test]
+fn reused_files_need_a_directory_sync_before_submission_or_delivery() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let s = service(dir.path());
+    let oak = member(&s, "oak", Role::Machine);
+    submit(&s, "producer");
+    let job = work(&s, &oak, sync(1)).0.remove(0);
+    let news = vec![Job { end: Some(End::failed("")), ..job }];
+    work(&s, &oak, Sync { news, ..sync(0) });
+
+    let list = store(&s, &[("x", "shared")]);
+    let tree = s.files.tree(&list)?;
+    let file = tree.files().next().unwrap().1;
+    let accept = || s.submit(None, false, s.key.id.clone(), "next".into(), spec(Some(list.clone())));
+    let deliver = || s.deliver(&oak, "producer".into(), list.clone(), String::new());
+    for content in [file, &list] {
+        deny_directory_sync(dir.path(), content, || {
+            assert_eq!(s.files.have(content)?, content.size);
+            assert!(deliver().is_err());
+            assert!(s.server.lock().results("producer")?.is_none());
+            assert!(accept().is_err());
+            assert!(s.server.lock().store().get("next")?.is_none());
+            Ok(())
+        })?;
+    }
+    assert!(matches!(deliver()?, Reply::Done));
+    assert!(matches!(accept()?, Reply::Submitted(None)));
+    Ok(())
+}
+
 #[test]
 fn files_stay_as_long_as_a_job_needs_them() {
     let dir = tempfile::tempdir().unwrap();
@@ -609,7 +655,7 @@ fn startup_reclaims_interrupted_uploads_but_keeps_published_images() -> Result<(
     let list = store(&s, &[("config", "cfg"), ("layer", "layer"), ("unique", "unshared")]);
     let tree = s.files.tree(&list)?;
     let hash = |name: &str| &tree.files().find(|(path, _, _)| *path == name).unwrap().1.hash;
-    let image = serde_json::from_str(&format!(
+    let image: crate::cluster::images::Image = serde_json::from_str(&format!(
         r#"{{
         "schemaVersion":2, "mediaType":"application/vnd.oci.image.manifest.v1+json",
         "config":{{"mediaType":"application/vnd.oci.image.config.v1+json","size":3,"digest":"sha256:{}"}},
@@ -618,7 +664,18 @@ fn startup_reclaims_interrupted_uploads_but_keeps_published_images() -> Result<(
         hash("config"),
         hash("layer")
     ))?;
-    s.server.lock().register_image("project", Some("tools"), &image)?;
+    let agent = Member { id: "project".into(), role: Role::Agent, name: "agent".into() };
+    let contents = image.contents()?;
+    s.remember(&agent.id, contents.iter())?;
+    let publish = || s.clone().answer(&agent, Request::Publish { name: "tools".into(), image: image.clone() }, &[]);
+    for content in &contents {
+        deny_directory_sync(dir.path(), content, || {
+            assert!(publish().is_err());
+            assert!(s.server.lock().image(image.id())?.is_none());
+            Ok(())
+        })?;
+    }
+    assert!(matches!(publish()?.0, Reply::ImageId(_)));
 
     // Only the former manifest disappeared before the server crashed.
     let (first, rest) = list.hash.split_at(2);

@@ -156,8 +156,8 @@ fn copy(mut from: impl Read, mut to: impl Write) -> io::Result<Content> {
 /// Files by their content, in a folder that one process uses.
 pub struct Files {
     folder: PathBuf,
-    /// Whether a file must survive a power failure once it is here. What is
-    /// only a copy can be checked and fetched again.
+    /// Committed files must survive a power failure. A cached copy can be
+    /// checked and fetched again.
     durable: bool,
 }
 
@@ -205,7 +205,7 @@ impl Files {
 
     /// Add parts that directly follow what is here. Returns how much is here
     /// of each file then, so that the sender knows how to go on. A complete
-    /// file has been checked, and is safe on the disk if it has to be.
+    /// file has been checked. Its name may still need a directory sync.
     pub fn put(&self, parts: &[Part], bytes: &[u8]) -> Result<Vec<u64>> {
         self.receive(parts, bytes, None)
     }
@@ -227,15 +227,6 @@ impl Files {
             have.store(usize::try_from(self.put_one(part, bytes, project)?)?, Ordering::Relaxed);
             Ok(())
         })?;
-        if self.durable {
-            let mut folders = Vec::new();
-            for part in parts {
-                folders.extend(self.place(&part.content)?.parent().map(Path::to_owned));
-            }
-            folders.sort();
-            folders.dedup();
-            in_parallel(&folders, |folder| Ok(File::open(folder)?.sync_all()?))?;
-        }
         Ok(work.into_iter().map(|(_, _, have)| have.into_inner() as u64).collect())
     }
 
@@ -328,25 +319,47 @@ impl Files {
         Ok(tree)
     }
 
+    fn missing_one(&self, content: &Content) -> Result<Option<u64>> {
+        let have = self.have(content)?;
+        Ok((!self.place(content)?.exists()).then_some(have))
+    }
+
     /// Which of these are not complete here, and how much is.
     pub fn missing<'a>(&self, files: impl IntoIterator<Item = &'a Content>) -> Result<Vec<(Content, u64)>> {
         let mut missing = Vec::new();
         for content in files {
-            let have = self.have(content)?;
-            if !self.place(content)?.exists() {
+            if let Some(have) = self.missing_one(content)? {
                 missing.push((content.clone(), have));
             }
         }
         Ok(missing)
     }
 
-    /// The tree, if it and all its files are here.
+    /// Before committing references, sync every directory once. Another
+    /// upload can have renamed a file and then stalled or failed. Its data
+    /// was synced before the rename, but the name can still be lost.
+    pub(super) fn ready<'a>(&self, files: impl IntoIterator<Item = &'a Content>) -> Result<bool> {
+        let mut folders = BTreeSet::new();
+        for content in files {
+            if self.missing_one(content)?.is_some() {
+                return Ok(false);
+            }
+            folders.insert(content.hash.split_at(2).0);
+        }
+        if self.durable {
+            let folders = Vec::from_iter(folders);
+            in_parallel(&folders, |folder| Ok(File::open(self.folder.join(folder))?.sync_all()?))?;
+        }
+        Ok(true)
+    }
+
+    /// The tree, if it and all its files are ready to commit.
     pub fn complete(&self, content: &Content) -> Result<Option<Tree>> {
-        if !self.missing([content])?.is_empty() {
+        if self.missing_one(content)?.is_some() {
             return Ok(None);
         }
         let tree = self.tree(content)?;
-        Ok(self.missing(tree.contents())?.is_empty().then_some(tree))
+        Ok(self.ready(tree.contents().into_iter().chain([content]))?.then_some(tree))
     }
 
     pub(super) fn matches(path: &Path, want: &Content) -> Result<bool> {
