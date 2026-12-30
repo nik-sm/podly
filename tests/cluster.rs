@@ -2029,3 +2029,38 @@ fn an_unreadable_launcher_lock_does_not_end_a_running_job() {
     fs::rename(held, lock).unwrap();
     assert!(succeeded(&lab.end("s1", "held", 35)));
 }
+
+#[test]
+fn a_missing_or_empty_command_cannot_submit_a_job() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "");
+    for args in [&["--cmd", "--dry-run"][..], &["--cmd", ""], &["--cmd", " \t\n"], &["-"]] {
+        let out = lab.ask("s1", &[&["cluster", "submit", "--force"][..], args].concat());
+        assert!(!out.status.success(), "{args:?} {out:?}");
+    }
+    lab.run("s1", &["cluster", "submit", "--force", "--dry-run", "--cmd=-tool"]);
+    assert_eq!(lab.run("s1", &["cluster", "status", "--all", "--json"]), "[]");
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn resubmission_applies_only_the_exclusions_given_with_the_new_worktree() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let repo = lab.path("repo");
+    assert!(Command::new("git").args(["init", "-q"]).arg(&repo).status().unwrap().success());
+    fs::write(repo.join("bar"), "excluded").unwrap();
+    fs::write(repo.join("foo"), "included").unwrap();
+    let dir = repo.to_str().unwrap();
+    let first = lab.run(
+        "s1",
+        &["cluster", "submit", "--force", "--cmd", "test -f worktree/bar", "--worktree", dir, "--exclude", "bar"],
+    );
+    assert_eq!(lab.ask("s1", &["cluster", "wait", &first]).status.code(), Some(1));
+    let second = lab.run("s1", &["cluster", "resubmit", &first, "--worktree", dir, "--exclude", "bar"]);
+    assert_eq!(lab.ask("s1", &["cluster", "wait", &second]).status.code(), Some(1));
+    lab.run("s1", &["cluster", "resubmit", &second, "--worktree", dir, "--wait"]);
+}

@@ -126,6 +126,7 @@ impl Client {
             (None, None) if direct || spec.replaces.is_some() => {}
             _ => bail!("submit a script or use --cmd"),
         }
+        ensure!(!spec.bash || spec.command_file || !spec.script.trim().is_empty(), "the shell command cannot be blank");
         if spec.name.is_none() {
             spec.name =
                 spec.command_text()?.lines().find(|s| !s.trim().is_empty()).map(|s| s.chars().take(128).collect());
@@ -140,6 +141,11 @@ impl Client {
                 Some(crate::cluster::workspace::Workspace { name, worktree: project_id(&dir.canonicalize()?) });
         }
         if let Some(dir) = &options.worktree {
+            if spec.replaces.is_some() && options.exclude.is_empty() {
+                notice(format_args!(
+                    "refreshing the worktree without exclusions. Repeat --exclude for each path to omit"
+                ));
+            }
             if let Some(space) = &mut spec.incremental {
                 space.worktree = project_id(&dir.canonicalize()?);
             }

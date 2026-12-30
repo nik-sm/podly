@@ -148,7 +148,7 @@ pub enum ClusterCommand {
     #[command(after_help = "Examples:
   podly cluster submit --cmd 'echo hello'
   podly cluster submit ./run.py
-  podly cluster submit --input ./run.py --cmd './input/run.py'
+  podly cluster submit --worktree . --incremental game --cmd 'cd worktree && make'
   podly cluster submit --after ID/app:runner --cmd './input/runner'
   podly cluster submit --input ./build.sh --entrypoint /job/input/build.sh -- --test
   podly cluster submit --entrypoint /usr/bin/printf -- '%s' hello
@@ -163,7 +163,9 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     /// Replace a queued, unsuccessful or lost job. Downstream jobs follow the replacement.
     ///
     /// Podly prints a new ID and keeps unchanged settings, images and inputs.
-    /// To send edited sources, use podly cluster resubmit ID --worktree .
+    /// Each --worktree selects files again. Repeat every --exclude you want.
+    /// To refresh a separate script too, use resubmit ID --worktree . ./run.sh.
+    /// New --after, --tag, --mount and --require-output lists replace the old lists.
     /// A queued job keeps its place. Supply missing inputs again after disk loss.
     /// Check a lost worker before resubmitting. The original job might still run.
     Resubmit {
@@ -370,7 +372,7 @@ pub struct Submission {
     /// Set a job environment variable (repeatable)
     #[arg(long, short = 'e', value_name = "NAME=VALUE")]
     env: Vec<String>,
-    /// Fail the job if this file is missing from output/ (repeatable)
+    /// Require a file relative to output/. Use --require-output app for output/app (repeatable)
     #[arg(long = "require-output", value_name = "PATH")]
     required: Vec<String>,
     /// Queue even when no online worker matches. Podly still warns.
@@ -396,7 +398,7 @@ pub struct Submission {
     after: Vec<super::after::After>,
     #[command(flatten)]
     resources: ResourceOptions,
-    /// Run a program directly without a shell. Put arguments after --
+    /// Run an absolute container path without a shell. Put arguments after --
     #[arg(long, value_name = "PATH")]
     entrypoint: Option<String>,
     /// Use the image's default entrypoint. Put arguments after --
@@ -414,8 +416,8 @@ pub struct Submission {
     /// Literal arguments for --entrypoint or --image-entrypoint only
     #[arg(last = true, value_name = "ARG")]
     arguments: Vec<String>,
-    /// Shell command or script text
-    #[arg(long, value_name = "COMMAND", allow_hyphen_values = true)]
+    /// Nonempty Bash command. Use --cmd=-text for a command starting with a hyphen
+    #[arg(long, value_name = "COMMAND")]
     cmd: Option<String>,
     /// Copy a file or directory into input/, following links (repeatable)
     #[arg(long, value_name = "PATH")]
@@ -423,7 +425,7 @@ pub struct Submission {
     /// Copy tracked and unignored files from a Git worktree into worktree/
     #[arg(long, value_name = "DIR")]
     worktree: Option<PathBuf>,
-    /// Leave out a file or folder of the worktree (repeatable)
+    /// Exclude a path relative to this worktree. Repeat on each refresh.
     #[arg(long, value_name = "PATH", requires = "worktree")]
     exclude: Vec<PathBuf>,
     /// Copy results to a new folder after exit. With --json, print final status and send the ID to stderr.

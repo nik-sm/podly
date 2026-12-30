@@ -44,7 +44,7 @@ podly cluster submit --wait --input ./build.sh --entrypoint /job/input/build.sh 
 
 The first submission sends the executable to `input/run.py` and runs the file with its shebang interpreter. The next submission shows the equivalent explicit paths. A command or standard input runs in Bash with `set -euo pipefail`. A failed pipeline fails the job. Use `${NAME:-default}` for an optional variable.
 
-The client follows links in `--input`. The client sends tracked and unignored files from `--worktree` to `worktree/`. The client and worker transfer only missing content. Each job gets private writable copies.
+The client follows links in `--input`. The client sends tracked and unignored files from `--worktree` to `worktree/`. Each new `--worktree` selects files again. Repeat `--exclude bar` to omit `bar` on every refresh. A positional script has a separate copy. Use `podly cluster resubmit JOB_ID --worktree . ./run.sh` to refresh both copies. The client and worker transfer only missing content. Each job gets private writable copies.
 
 ## Build once and test several times
 
@@ -56,7 +56,7 @@ b=$(podly cluster submit --after "$build_id/app" --cmd './input/app | grep ready
 podly cluster wait "$a" "$b" --timeout 60s
 ```
 
-Each `--after` requires success. A bare ID transfers no files. A path selects a file or directory relative to `output/`. A suffix after a colon chooses a new name under `input/`. Repeat the option for several inputs. Podly rejects duplicate names. A failed upstream job blocks downstream jobs. A missing requested file fails a waiting consumer. A producer can declare required files with `--require-output`.
+Each `--after` requires success. A bare ID transfers no files. A path selects a file or directory relative to `output/`. A suffix after a colon chooses a new name under `input/`. Repeat the option for several inputs. Podly rejects duplicate names. A failed upstream job blocks downstream jobs. A missing requested file fails a waiting consumer. Use `--require-output app` to fail the producer if `output/app` is missing. The option takes a path relative to `output/`.
 
 ## Reuse a build directory
 
@@ -95,7 +95,7 @@ Omit `--image` for the cluster default. The server pins that image at startup. A
 
 The builder prints an immutable ID. A successful rebuild moves the project name `game` to the new ID. Job 1 keeps image A even if the agent publishes image B before job 1 starts. A later submission by name gets B. A failed build leaves the name unchanged. Workers fetch missing layers on demand. Agents can build several names per project and submit many jobs per image.
 
-The image entrypoint and an explicit entrypoint accept literal arguments after `--`. Neither form needs a shell. Use `--shm-size` for private shared memory. A custom mount can use only `input`, `worktree`, `output`, `tmp`, `shared/data`, `shared/output` or `shared-output`. For example, `--mount output:/results` gives the program another path to the job's results.
+Give `--entrypoint` an absolute path inside the container. The image entrypoint and an explicit entrypoint accept literal arguments after `--`. Neither form needs a shell. Use `--shm-size` for private shared memory. A custom mount can use only `input`, `worktree`, `output`, `tmp`, `shared/data`, `shared/output` or `shared-output`. For example, `--mount output:/results` gives the program another path to the job's results.
 
 ## Inspect, recover and clean up
 
