@@ -318,7 +318,13 @@ fn selection_includes_the_exact_root_and_only_descendants() -> Result<()> {
     );
     assert!(check_names(std::slice::from_ref(&dep), &inputs).is_err());
     assert!(dep.select("one", &tree, &mut inputs).is_err());
-    assert!("build/absent".parse::<After>()?.select("one", &tree, &mut Tree::default()).is_err());
+    let absent = "build/absent".parse::<After>()?;
+    for (producer, expected) in
+        [("build", "job build has no output absent"), ("one", "job one replaced build and has no output absent")]
+    {
+        let error = absent.select(producer, &tree, &mut Tree::default()).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
     assert!("build/one/link".parse::<After>()?.select("one", &tree, &mut Tree::default()).is_err());
     let mut empty = Tree::default();
     "build".parse::<After>()?.select("one", &tree, &mut empty)?;
