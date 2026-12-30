@@ -876,13 +876,68 @@ fn a_shared_dependency_is_visited_once_and_a_partial_report_has_no_edges_yet() -
 }
 
 #[test]
+fn wait_checks_every_unassigned_producer_and_skips_granted_ones() -> Result<()> {
+    use after::Pending::{Blocked, Removed, Unmatched, Waiting};
+    let mut s = server(memory(), 0);
+    s.add("node", "pine", Role::Machine)?;
+    let capacity = placement::Capacity { cpus: 1, ram_gb: 4, ..Default::default() };
+    let mut busy = capacity.free();
+    busy.hold(&Default::default(), &[]);
+    let workers = [
+        serve::Worker { name: "pine".into(), capacity: Some(capacity.clone()), ..Default::default() },
+        serve::Worker {
+            name: "oak".into(),
+            online: true,
+            capacity: Some(capacity),
+            free: Some(busy),
+            ..Default::default()
+        },
+    ];
+    let deps = |ids: &str| ids.split_whitespace().map(str::parse).collect::<Result<Vec<after::After>>>();
+    let pending = |s: &Server, ids: &str| s.dependencies(&deps(ids)?, None, Some(&workers));
+    let missing = |id: &str| Some(Unmatched { job: id.into(), requested: Some("pine".into()) });
+    for (id, needs) in [("busy", ""), ("old", ""), ("left", "old"), ("right", "old")] {
+        let spec = container::Spec { after: deps(needs)?, ..Default::default() };
+        s.submit(SERVERS[0], id, &serde_json::to_string(&spec)?)?;
+    }
+    assert_eq!(pending(&s, "busy")?, Some(Waiting("busy".into())));
+    let mut spec = container::Spec::default();
+    spec.resources.worker = Some("pine".into());
+    s.replace(SERVERS[0], "new", "old", &spec)?;
+    for ids in ["busy left right", "right left busy", "busy right left", "left right busy"] {
+        assert_eq!(pending(&s, ids)?, missing("new"));
+    }
+    s.submit(SERVERS[0], "other", &serde_json::to_string(&spec)?)?;
+    for ids in ["other old", "old other"] {
+        assert_eq!(pending(&s, ids)?, missing("new"));
+    }
+    spec.after = deps("busy")?;
+    s.submit(SERVERS[0], "middle", &serde_json::to_string(&spec)?)?;
+    assert_eq!(pending(&s, "middle")?, missing("middle"));
+    // With no matching workers at all, still identify the shared leaf.
+    assert_eq!(s.dependencies(&deps("left right")?, None, Some(&[]))?, missing("new"));
+    assert!(s.grant("new", "node")?);
+    assert_eq!(pending(&s, "old")?, Some(Waiting("new".into())));
+    let mut done = s.latest("new")?;
+    done.end = Some(End { outcome: Outcome::Succeeded, reason: String::new() });
+    s.store.put(&done)?;
+    assert_eq!(pending(&s, "old/file")?, Some(Waiting("new".into())));
+    assert_eq!(pending(&s, "old")?, None);
+    s.remove("pine")?;
+    assert_eq!(pending(&s, "middle old")?, Some(Removed("new".into())));
+    s.cancel("busy")?;
+    assert_eq!(pending(&s, "middle")?, Some(Blocked("busy".into())));
+    Ok(())
+}
+
+#[test]
 fn an_open_workspace_is_reserved_before_the_complete_job_description_arrives() -> Result<()> {
     let mut s = server(memory(), 1);
     s.add("current", "oak", Role::Machine)?;
     s.store.0.execute("INSERT INTO recovering VALUES (?,?,?)", [ID, "current", "build"])?;
     let mut builds = workspace::ActiveBuilds::default();
-    assert_eq!(builds.pending(&s, &Default::default(), Some("build"))?, Some(after::Pending::Waiting(ID.into())));
-    assert_eq!(builds.pending(&s, &Default::default(), Some("other"))?, None);
+    assert_eq!(builds.pending(&s, &Default::default(), Some("build"), None)?, Some(after::Pending::Waiting(ID.into())));
+    assert_eq!(builds.pending(&s, &Default::default(), Some("other"), None)?, None);
     s.submit(SERVERS[1], "new", "{}")?;
     let next = s.latest("new")?;
     assert!(!s.assign_build(&next, "another", vec![], "build", &mut Default::default())?);

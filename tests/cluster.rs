@@ -3857,26 +3857,57 @@ fn rejected_json_submissions_report_the_reason_on_both_streams_without_creating_
 }
 
 #[test]
-#[ignore = "exercises the real 60-second no-worker timer"]
+#[ignore = "requires rootless Podman and exercises the real 60-second no-worker timer"]
 fn an_unmatched_producer_also_bounds_the_wait_for_its_consumers() {
     let mut lab = Lab::new();
-    lab.fake_default_image();
     lab.serve("s1", "");
-    let first = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true"]);
-    let second = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true", "--after", &first]);
-    let third = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true", "--after", &second]);
-    let other = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true", "--after", &first]);
-    let diamond =
-        lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true", "--after", &second, "--after", &other]);
+    lab.join("s1", "oak");
+    lab.work("oak", 2, "");
+    let script = "echo long >>/witness/starts; while [ ! -f /witness/go ]; do sleep .2; done";
+    let long = lab.run("s1", &["cluster", "submit", "--force", "--ram-gb", "1", "--cmd", script]);
+    lab.started("long");
+    let middle =
+        lab.run("s1", &["cluster", "submit", "--force", "--worker", "pine", "--after", &long, "--cmd", "true"]);
+    let first = lab.run("s1", &["cluster", "submit", "--force", "--tag", "unavailable", "--cmd", "true"]);
+    let after = |a: &str, b: &str| lab.run("s1", &["cluster", "submit", "--cmd", "true", "--after", a, "--after", b]);
+    let second = lab.run("s1", &["cluster", "submit", "--cmd", "true", "--after", &first]);
+    let third = lab.run("s1", &["cluster", "submit", "--cmd", "true", "--after", &second]);
+    let other = lab.run("s1", &["cluster", "submit", "--cmd", "true", "--after", &first]);
+    let diamond = after(&second, &other);
+    let script = "echo short >>/witness/starts; sleep 12";
+    let short = lab.run("s1", &["cluster", "submit", "--ram-gb", "1", "--cmd", script]);
+    lab.started("short");
+    // One sibling finishes before the deadline and one keeps running. Neither
+    // can help a consumer that also requires the unavailable producer.
+    let consumers =
+        [third, diamond, after(&long, &first), after(&first, &long), after(&short, &first), after(&first, &short)];
+    let any = lab
+        .command("s1", &["cluster", "wait", "--any", &first, &long, "--timeout", "80s", "--json"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     let began = Instant::now();
-    let out = lab.ask("s1", &["cluster", "wait", &third, &first, &diamond, "--timeout", "70s", "--json"]);
+    let out = lab
+        .command("s1", &["cluster", "wait", &middle, &first, "--timeout", "67s", "--json"])
+        .args(&consumers)
+        .output()
+        .unwrap();
+    let elapsed = began.elapsed();
+    fs::write(lab.path("witness/go"), "").unwrap();
+    let winner = any.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(4), "{out:?}");
-    assert!(began.elapsed() >= Duration::from_secs(60));
+    assert!(elapsed >= Duration::from_secs(60));
     let lines: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
-    for line in [&lines[0], &lines[2]] {
+    assert_eq!(lines.len(), consumers.len() + 2);
+    assert!(lines[0]["reason"].as_str().unwrap().contains("requested worker pine"));
+    for line in &lines[2..] {
         let reason = line["reason"].as_str().unwrap();
-        assert!(reason.contains(&first) && reason.contains("no worker online"), "{line}");
+        assert!(reason.contains(&first) && reason.contains("no online worker"), "{line}");
     }
+    // The same running job, when explicitly requested, can still win --any.
+    assert!(winner.status.success(), "{winner:?}");
+    let lines: Vec<serde_json::Value> = serde_json::from_slice(&winner.stdout).unwrap();
+    assert_eq!(lines[1]["selected"], true);
 }
 
 #[test]

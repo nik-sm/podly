@@ -66,8 +66,14 @@ impl ActiveBuilds {
         Ok(self.0.insert(known))
     }
 
-    pub(super) fn pending(&mut self, server: &Server, spec: &Spec, key: Option<&str>) -> Result<Option<Pending>> {
-        if let Some(reason) = server.pending(&spec.after, None)? {
+    pub(super) fn pending(
+        &mut self,
+        server: &Server,
+        spec: &Spec,
+        key: Option<&str>,
+        workers: Option<&[super::serve::Worker]>,
+    ) -> Result<Option<Pending>> {
+        if let Some(reason) = server.dependencies(&spec.after, None, workers)? {
             return Ok(Some(reason));
         }
         let Some(key) = key else { return Ok(None) };
@@ -365,7 +371,7 @@ fn only_the_last_success_on_the_same_worker_is_reusable() -> Result<()> {
     assert!(server.previous_build(key)?.is_none());
     let mut builds = ActiveBuilds::default();
     assert!(server.assign_build(&jobs[0], "a", vec![2], key, &mut builds)?);
-    assert_eq!(builds.pending(&server, &Spec::default(), Some(key))?, Some(Pending::Waiting(jobs[0].id.clone())));
+    assert_eq!(builds.pending(&server, &Spec::default(), Some(key), None)?, Some(Pending::Waiting(jobs[0].id.clone())));
     assert!(!server.assign_build(&jobs[1], "b", vec![], key, &mut builds)?);
     assert_eq!(server.previous_build(key)?.unwrap().devices, [2]);
     assert!(server.reuse(&jobs[0].id)?.is_none());

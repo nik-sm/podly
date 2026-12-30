@@ -108,6 +108,17 @@ impl Line {
         if self.state != "queued" {
             return;
         }
+        let no_match = |worker: Option<&str>| {
+            let reason = if workers.iter().any(|w| w.online) {
+                "no online worker offers the requested resources"
+            } else {
+                "no worker online"
+            };
+            match worker {
+                Some(name) => format!("{reason} (requested worker {name})"),
+                None => reason.to_owned(),
+            }
+        };
         match pending {
             Some(Pending::Preferred(worker)) => {
                 self.reason = format!("waiting up to 30 seconds for the previous build on {worker}");
@@ -115,29 +126,25 @@ impl Line {
             Some(Pending::Waiting(by)) => {
                 self.state = "waiting";
                 self.reason = format!("waiting for {by}");
-                self.waiting_for = Some(by);
+            }
+            Some(Pending::Unmatched { job, requested }) => {
+                self.state = "waiting";
+                self.unmatched = true;
+                self.reason = format!("waiting for {job} ({})", no_match(requested.as_deref()));
+                return;
             }
             Some(pending) => {
                 if let Some(reason) = pending.blocker() {
                     self.state = "blocked";
                     self.reason = reason;
                 }
+                return;
             }
             None => {
                 let Some(spec) = &self.details else { return };
-                let fits = |w: &Worker| {
-                    w.online
-                        && w.capacity.as_ref().is_some_and(|c| c.free().allocate(&w.name, &spec.resources).is_some())
-                };
                 self.reason =
                     if let Some(w) = workers.iter().find(|w| w.online && w.reserved_for.as_ref() == Some(&self.id)) {
                         format!("reserving capacity on {}", w.name)
-                    } else if !workers.iter().any(|w| w.online) {
-                        self.unmatched = true;
-                        "no worker online".into()
-                    } else if !workers.iter().any(fits) {
-                        self.unmatched = true;
-                        "no online worker offers the requested resources".into()
                     } else {
                         "waiting for capacity or earlier jobs".into()
                     };
@@ -145,6 +152,13 @@ impl Line {
                     self.reason.push_str(&format!(" (requested worker {name})"));
                 }
             }
+        }
+        // This job still needs a grant, even if a producer is running.
+        if let Some(spec) = &self.details
+            && !workers.iter().any(|w| w.matches(&spec.resources))
+        {
+            self.unmatched = true;
+            self.reason = no_match(spec.resources.worker.as_deref());
         }
     }
 
@@ -181,25 +195,6 @@ impl Client {
         Ok((line, result))
     }
 
-    pub(super) fn status_line(&mut self, id: &str, deadline: Option<Instant>) -> Result<Line> {
-        let (mut line, _) = self.lookup_until(id, deadline)?;
-        // The server visits shared dependencies once, so the named producer
-        // may itself be waiting. Keep the same deadline across all lookups.
-        let mut seen = std::collections::HashSet::new();
-        while let Some(by) = line.waiting_for.take()
-            && seen.insert(by.clone())
-            && let Ok((producer, _)) = self.lookup_until(&by, deadline)
-        {
-            if producer.unmatched {
-                line.unmatched = true;
-                line.reason = format!("waiting for {by} ({})", producer.reason);
-                break;
-            }
-            line.waiting_for = producer.waiting_for;
-        }
-        Ok(line)
-    }
-
     pub(super) fn wait(
         &mut self,
         jobs: Vec<String>,
@@ -218,8 +213,8 @@ impl Client {
                 if expired() {
                     break;
                 }
-                let mut line = match self.status_line(id, deadline) {
-                    Ok(line) => line,
+                let mut line = match self.lookup_until(id, deadline) {
+                    Ok((line, _)) => line,
                     Err(_) if expired() => break,
                     Err(e) => Line::error(id, format!("{e:#}")),
                 };
@@ -495,7 +490,7 @@ impl<'a> Preview<'a> {
                 _ if worker.last_seen_secs.is_none() => "registered, no report since server startup".into(),
                 _ if !worker.online => "offline".to_owned(),
                 None => "not accepting jobs".into(),
-                Some(c) if c.free().allocate(name, resources).is_none() => {
+                Some(c) if !worker.matches(resources) => {
                     if resources.worker.as_ref().is_some_and(|wanted| wanted != name) {
                         "different worker requested".into()
                     } else if let Some(tag) = resources.tags.iter().find(|t| !c.tags.contains(*t)) {

@@ -274,6 +274,13 @@ pub struct Worker {
     pub moving: Vec<Moving>,
 }
 
+impl Worker {
+    /// A busy worker still counts as a match for a queued job.
+    pub(super) fn matches(&self, request: &super::placement::Request) -> bool {
+        self.online && self.capacity.as_ref().is_some_and(|c| c.free().allocate(&self.name, request).is_some())
+    }
+}
+
 impl Moving {
     /// Nobody has looked at these results yet.
     pub fn unknown(job: &str) -> Self {
@@ -981,7 +988,7 @@ impl Service {
         for job in queue.iter().filter(|j| queued.contains(&j.id)) {
             let spec: Spec = serde_json::from_str(&job.spec)?;
             let key = spec.workspace()?;
-            if builds.pending(server, &spec, key.as_deref())?.is_some() {
+            if builds.pending(server, &spec, key.as_deref(), None)?.is_some() {
                 waiting.remove(&job.id);
                 continue;
             }
@@ -1270,7 +1277,7 @@ impl Service {
             history.insert(job.id.clone(), info);
             if server.waits(job) && !job.spec.is_empty() {
                 let key = spec.workspace()?;
-                if let Some(reason) = builds.pending(&server, &spec, key.as_deref())? {
+                if let Some(reason) = builds.pending(&server, &spec, key.as_deref(), Some(&workers))? {
                     pending.insert(job.id.clone(), reason);
                 } else if key.is_some()
                     && let Some(name) = self

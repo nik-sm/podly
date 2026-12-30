@@ -81,7 +81,7 @@ fn job_view(client: &mut Client, id: &str, view: &View) -> Result<Vec<String>> {
     let mut rows = vec![];
     match view.tab {
         0 => {
-            let job = client.status_line(id, None)?;
+            let job = client.lookup(id)?;
             rows.push(summary(&job));
             if job.invalidated {
                 rows.push(job.warning().into());

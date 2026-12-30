@@ -133,12 +133,13 @@ fn paths_and_names_are_unambiguous() {
     assert!(directory.select("one", &source, &mut Tree::default()).is_err());
 }
 
-use super::{Job, Outcome, Server, container::Spec, files::Content};
+use super::{Job, Outcome, Server, container::Spec, files::Content, serve::Worker};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Pending {
     Preferred(String),
     Waiting(String),
+    Unmatched { job: String, requested: Option<String> },
     Blocked(String),
     Removed(String),
 }
@@ -150,7 +151,7 @@ impl Pending {
             Self::Removed(id) => {
                 Some(format!("blocked by {id} because its worker was removed. Resubmit {id} to continue"))
             }
-            Self::Preferred(_) | Self::Waiting(_) => None,
+            Self::Preferred(_) | Self::Waiting(_) | Self::Unmatched { .. } => None,
         }
     }
 }
@@ -168,9 +169,21 @@ impl Server {
 
     /// Walk all unfinished predecessors so a distant failure is visible immediately.
     pub fn pending(&self, after: &[After], replacing: Option<&str>) -> Result<Option<Pending>> {
+        self.dependencies(after, replacing, None)
+    }
+
+    /// Only status supplies a worker snapshot. A missing match changes the
+    /// explanation of a wait, never whether a job is ready.
+    pub(super) fn dependencies(
+        &self,
+        after: &[After],
+        replacing: Option<&str>,
+        workers: Option<&[Worker]>,
+    ) -> Result<Option<Pending>> {
         let mut stack = after.to_vec();
         let mut seen = BTreeSet::new();
         let mut waiting = None;
+        let mut unmatched = None;
         let mut blocked = None;
         while let Some(need) = stack.pop() {
             let job = self.latest(&need.job)?;
@@ -200,17 +213,28 @@ impl Server {
                 Some(_) => blocked = Some(Pending::Blocked(job.id)),
                 None if self.lost(&job)? => blocked = Some(Pending::Blocked(job.id)),
                 None if seen.insert(job.id.clone()) => {
-                    waiting = Some(job.id);
                     // A granted job already received its producers. A successor
                     // can lack the history that made those producers eligible.
                     if job.worker.is_none() && !job.spec.is_empty() {
-                        stack.extend(serde_json::from_str::<Spec>(&job.spec)?.after);
+                        let spec: Spec = serde_json::from_str(&job.spec)?;
+                        if workers.is_some_and(|workers| !workers.iter().any(|w| w.matches(&spec.resources))) {
+                            // Prefer a leaf, breaking ties by ID regardless of --after order.
+                            let candidate = (!spec.after.is_empty(), job.id.clone(), spec.resources.worker);
+                            unmatched = Some(match unmatched {
+                                None => candidate,
+                                Some(previous) => candidate.min(previous),
+                            });
+                        }
+                        stack.extend(spec.after);
                     }
+                    waiting = Some(job.id);
                 }
                 None => {}
             }
         }
-        Ok(blocked.or_else(|| waiting.map(Pending::Waiting)))
+        Ok(blocked
+            .or_else(|| unmatched.map(|(_, job, requested)| Pending::Unmatched { job, requested }))
+            .or_else(|| waiting.map(Pending::Waiting)))
     }
 
     /// Queued jobs follow replacements. A grant fixes the producer even

@@ -912,8 +912,6 @@ impl CleanupReport {
 struct Line {
     #[serde(skip)]
     unmatched: bool,
-    #[serde(skip)]
-    waiting_for: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     selected: Option<bool>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1103,7 +1101,7 @@ impl Client {
             ClusterCommand::Workers { json } => print_workers(self.workers()?, json)?,
             ClusterCommand::Status { json, job, all } => {
                 if let Some(id) = job {
-                    let line = match self.status_line(&id, None) {
+                    let line = match self.lookup(&id) {
                         Ok(line) => line,
                         Err(e) => {
                             if json {
