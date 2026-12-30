@@ -805,6 +805,31 @@ impl Lab {
 
 #[test]
 #[ignore = "requires rootless Podman and the podly base image"]
+fn a_temporary_packing_error_does_not_report_lost_results() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let id = lab.id("retry");
+    let script =
+        "echo retry >>/witness/starts; while [ ! -e /witness/release ]; do sleep .1; done; echo ok >output/file";
+    lab.run("s1", &["cluster", "submit", "--force", "--id", &id, "--cmd", script]);
+    lab.started("retry");
+    let path = lab.path("oak/cluster/worker/jobs").join(&id).join("list");
+    fs::create_dir(&path).unwrap();
+    fs::write(lab.path("witness/release"), "").unwrap();
+    wait("packing fails", || lab.log("oak").contains("cannot read the results").then_some(()));
+    sleep(Duration::from_millis(700));
+    let status: serde_json::Value =
+        serde_json::from_str(&lab.run("s1", &["cluster", "status", &id, "--json"])).unwrap();
+    assert_eq!(status["results"]["state"], "moving", "{status}");
+    fs::remove_dir(path).unwrap();
+    assert!(lab.collect("s1", "retry", "got").status.success());
+    assert_eq!(fs::read(lab.path("got/file")).unwrap(), b"ok\n");
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
 fn files_travel_with_a_job_and_back() {
     let mut lab = Lab::new();
     lab.serve("s1", "");

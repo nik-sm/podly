@@ -191,8 +191,8 @@ impl Delivery {
 /// a job is there until the server has everything.
 fn deliver(containers: &Containers, mut server: Membership, shared: &Mutex<Shared>) {
     let mut parcels: Vec<Parcel> = Vec::new();
-    let mut later = Vec::new();
     loop {
+        let mut later = Vec::new();
         let new = {
             let mut shared = shared.lock();
             let new = std::mem::take(&mut shared.waiting);
@@ -215,12 +215,17 @@ fn deliver(containers: &Containers, mut server: Membership, shared: &Mutex<Share
             sent: parcel.upload.bytes - parcel.upload.missing(),
             paused: parcel.paused,
         };
-        shared.lock().moving = parcels.iter().map(moving).collect();
+        // A packing error delays delivery. Keep the job visible to every worker report.
+        let retrying = !later.is_empty();
+        {
+            let mut state = shared.lock();
+            state.moving = parcels.iter().map(moving).collect();
+            state.waiting.append(&mut later);
+        }
         // The one with the least to send. A huge result must not hold up small ones.
         let next = parcels.iter().enumerate().min_by_key(|(_, parcel)| parcel.upload.missing()).map(|(place, _)| place);
         let Some((place, parcel)) = next.and_then(|place| Some((place, parcels.get_mut(place)?))) else {
-            thread::sleep(Duration::from_millis(if later.is_empty() { 100 } else { 2000 }));
-            shared.lock().waiting.append(&mut later);
+            thread::sleep(Duration::from_millis(if retrying { 2000 } else { 100 }));
             continue;
         };
         let was_paused = parcel.paused;
@@ -250,12 +255,11 @@ fn deliver(containers: &Containers, mut server: Membership, shared: &Mutex<Share
                 thread::sleep(Duration::from_secs(2));
             }
         }
-        shared.lock().waiting.append(&mut later);
     }
 }
 
 fn pack(folder: &Path) -> Result<Option<Parcel>> {
-    if !folder.exists() {
+    if !folder.try_exists()? {
         return Ok(None);
     }
     let (mut capture, problems) = results(&folder.join("files/output"))?;
