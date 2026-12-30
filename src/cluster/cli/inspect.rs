@@ -51,10 +51,15 @@ impl Line {
                 self.state = "running";
                 self.reason = "waiting for the original worker to reconnect".into();
             }
+            self.invalidated = info.invalidated;
             self.finished_at = info.finished_at;
             self.replaced_by = info.replaced_by;
             self.resolved_after = info.resolved_after;
         }
+    }
+
+    pub(super) fn warning(&self) -> &'static str {
+        if self.invalidated { "worker removed. This job cannot satisfy --after" } else { "" }
     }
 
     pub(super) fn detail_rows(&self) -> Result<Vec<String>> {
@@ -364,6 +369,7 @@ pub(super) fn print_lines(lines: &[Line], single: bool, json: bool) -> Result<()
             let details: Vec<_> = [
                 if line.selected == Some(true) { "selected" } else { "" },
                 line.error.as_deref().unwrap_or(&line.reason),
+                line.warning(),
                 results.as_str(),
             ]
             .into_iter()

@@ -93,6 +93,9 @@ impl Client {
         if json {
             print_lines(std::slice::from_ref(&line), true, true)?;
         }
+        if line.invalidated {
+            notice(format_args!("job {id}: {}", line.warning()));
+        }
         if !results.problem.is_empty() {
             notice(format_args!("job {id}: {}", results.problem));
         }

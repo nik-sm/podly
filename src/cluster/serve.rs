@@ -255,6 +255,7 @@ pub struct History {
     pub resolved_after: Vec<super::after::After>,
     pub position: i64,
     pub recovered: bool,
+    pub invalidated: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1272,9 +1273,11 @@ impl Service {
                     replaced_by: r.get(1)?,
                     position: r.get(2)?,
                     recovered: false,
+                    invalidated: false,
                     resolved_after: vec![],
                 })
             })?;
+            info.invalidated = job.worker.is_some() && server.invalidated(&job.id)?;
             info.recovered = job.end.is_none() && job.server != server.id() && !server.lost(job)?;
             let spec = if job.spec.is_empty() { Spec::default() } else { serde_json::from_str(&job.spec)? };
             info.resolved_after = server.resolved_after(job, &spec.after);

@@ -877,6 +877,8 @@ struct Line {
     waiting_for: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     selected: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    invalidated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     name: Option<String>,
@@ -1024,7 +1026,7 @@ impl Client {
                     bail!("unexpected answer")
                 };
                 eprintln!(
-                    "Removed registration for {name}. A disconnected worker can still run jobs and write shared output."
+                    "Removed registration for {name}. Its previous assignments can no longer satisfy --after. A disconnected worker can still run jobs and write shared output."
                 );
                 if !jobs.is_empty() {
                     eprintln!("Lost assignments: {}. Check the original worker before resubmitting.", jobs.join(", "));
