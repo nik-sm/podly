@@ -798,3 +798,21 @@ fn recovered_consumers_cannot_hold_files_and_replayed_reports_preserve_history()
     assert_eq!(s.overview(None)?.last().unwrap().id, "first");
     Ok(())
 }
+
+#[test]
+fn replacements_cannot_cross_projects_or_form_cycles_through_canceled_jobs() -> Result<()> {
+    let mut s = server(memory(), 0);
+    let a = container::Spec { project: "alpha".into(), ..Default::default() };
+    let b = container::Spec { after: vec!["a".parse()?], ..a.clone() };
+    let me = SERVERS[0];
+    s.submit(me, "a", &serde_json::to_string(&a)?)?;
+    s.submit(me, "b", &serde_json::to_string(&b)?)?;
+    let other = container::Spec { project: "beta".into(), ..a.clone() };
+    assert!(s.replaceable("a", &other).is_err());
+    assert!(s.replace(me, "new", "a", &other).is_err());
+    s.cancel("b")?;
+    let cycle = container::Spec { after: vec!["b".parse()?], ..a.clone() };
+    assert!(s.replace(me, "new", "a", &cycle).is_err());
+    s.replace(me, "new", "a", &a)?;
+    Ok(())
+}

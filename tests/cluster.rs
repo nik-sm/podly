@@ -2281,3 +2281,29 @@ fn stop_reconciles_a_worker_with_a_shared_volume() {
     lab.run("oak", &["worker", "service"]);
     assert_eq!(lab.log("oak").matches("ready for jobs").count(), 1);
 }
+
+#[test]
+fn preview_and_submission_reject_a_replacement_from_another_project() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "");
+    for name in ["alpha", "beta"] {
+        fs::create_dir(lab.path(name)).unwrap();
+    }
+    let sent = lab
+        .command("s1", &["cluster", "submit", "--force", "--cmd", "true"])
+        .current_dir(lab.path("alpha"))
+        .output()
+        .unwrap();
+    assert!(sent.status.success());
+    let id = std::str::from_utf8(&sent.stdout).unwrap().trim();
+    for extra in [vec!["--dry-run"], vec![]] {
+        let out = lab
+            .command("s1", &["cluster", "resubmit", id, "--force", "--cmd", "true"])
+            .args(extra)
+            .current_dir(lab.path("beta"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("same project"), "{out:?}");
+    }
+}

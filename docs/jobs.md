@@ -110,6 +110,8 @@ podly cluster cleanup --older-than 7d --dry-run
 podly cluster cleanup "$bad"
 ```
 
+After the server accepts a job, the client uses the following output streams. A rejection before acceptance prints a diagnostic on stderr and leaves stdout empty, including with `--json`.
+
 | Submission options | Standard output | Standard error |
 |---|---|---|
 | No wait option or `--collect DIR` | Job ID | Diagnostics |
@@ -124,7 +126,7 @@ podly cluster cleanup "$bad"
 
 ### Replace a job
 
-**Give `resubmit ID` the complete new job.** Repeat the command, inputs, dependencies, image and resource options that the new job needs. Podly applies the same defaults as `submit`. For example, omitting `--worker` removes the worker restriction. Omitting `--image` selects the current cluster default. A queued replacement keeps the original queue position.
+**Run `resubmit ID` in the original project and supply the complete new job.** Repeat the command, inputs, dependencies, image and resource options that the new job needs. Podly applies the same defaults as `submit`. For example, omitting `--worker` removes the worker restriction. Omitting `--image` selects the current cluster default. A queued replacement keeps the original queue position.
 
 The replacement gets a new ID. Waiting consumers of the original job follow the replacement. Consumer status shows the original and current producer IDs. JSON includes `resolved_after`, `replaced_by` and the finish time `finished_at` in Unix seconds. For a running job, wait or cancel first. To repeat a successful job, submit a new job. Check a lost job’s original worker before resubmitting. The original job might still run.
 

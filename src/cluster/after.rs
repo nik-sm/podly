@@ -148,7 +148,14 @@ impl Server {
         let mut blocked = None;
         while let Some(need) = stack.pop() {
             let job = self.latest(&need.job)?;
-            ensure!(Some(job.id.as_str()) != replacing, "replacement would create a dependency loop");
+            // Replacement must not create a cycle even through a canceled producer.
+            if let Some(old) = replacing {
+                ensure!(job.id != old, "replacement would create a dependency loop");
+                if seen.insert(job.id) && !job.spec.is_empty() {
+                    stack.extend(serde_json::from_str::<Spec>(&job.spec)?.after);
+                }
+                continue;
+            }
             match job.end.as_ref().map(|end| end.outcome) {
                 Some(Outcome::Succeeded) => {
                     if need.target().is_some() {
@@ -212,6 +219,9 @@ impl Server {
             queued || lost || old.end.as_ref().is_some_and(|e| e.outcome != Outcome::Succeeded),
             "cannot replace a running or successful job"
         );
+        let original: Spec =
+            serde_json::from_str(&old.spec).context("the original project's job settings are unavailable")?;
+        ensure!(spec.project == original.project, "run resubmit from the same project as job {replaces}");
         self.pending(&spec.after, Some(replaces))?;
         Ok(old)
     }

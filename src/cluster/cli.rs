@@ -159,8 +159,9 @@ The script needs a shebang and execute permission.
 For --cmd or -, the image needs Bash. Podly uses set -euo pipefail. A failed
 pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     Submit(Box<Submission>),
-    /// Replace a queued, unsuccessful or lost job. Downstream jobs follow the replacement.
+    /// Replace a job in the same project. Supply a complete new job with submit defaults.
     ///
+    /// Replace a queued, unsuccessful or lost job. Waiting jobs follow the replacement.
     /// Specify the complete job as for submit. Podly uses the current files,
     /// image and defaults. Repeat every option the replacement needs.
     /// A queued replacement keeps the original place. Check a lost worker
