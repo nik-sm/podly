@@ -45,6 +45,7 @@ impl Client {
         deadline: Option<Instant>,
         json: bool,
     ) -> Result<i32> {
+        is_new(folder)?;
         let mut told = String::new();
         let (results, line) = loop {
             let (mut line, results) = self.lookup_until(id, deadline)?;

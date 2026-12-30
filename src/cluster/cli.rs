@@ -238,6 +238,7 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     ///
     /// The client never overwrites a directory. The client copies available
     /// files even after job failure and exits 1 for an unsuccessful job.
+    /// A blocked dependency returns 5 and leaves the destination absent.
     Collect {
         /// ID of the job
         #[arg(value_name = "ID")]
@@ -245,9 +246,15 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         /// Folder to create (default: the ID)
         #[arg(value_name = "DIR")]
         folder: Option<PathBuf>,
-        /// Only this file or folder (repeatable)
+        /// Select a path relative to output/ (repeatable). --only bin/app creates DIR/bin/app.
         #[arg(long, value_name = "PATH")]
         only: Vec<String>,
+        /// Limit waiting and downloading, for example 30s or 2h. Exit 124 on timeout.
+        #[arg(long, value_name="TIME",value_parser=seconds)]
+        timeout: Option<u32>,
+        /// Print one JSON status or error on stdout
+        #[arg(long)]
+        json: bool,
     },
     /// Delete the inputs and results of jobs that are over, to free disk space
     ///
@@ -383,7 +390,7 @@ pub struct Submission {
     /// Print JSON
     #[arg(long)]
     json: bool,
-    /// Print only the ID on stdout, even with --wait
+    /// With --wait, print only the ID on stdout. Plain submission already prints only the ID.
     #[arg(long, short = 'q', conflicts_with_all=["json","dry_run"])]
     quiet: bool,
     /// Wait for success. Optionally copy output/PATH to input/NAME (repeatable).
@@ -842,10 +849,9 @@ impl Client {
             }
             ClusterCommand::Submit(options) => return self.queue(None, *options),
             ClusterCommand::Resubmit { old, options } => return self.queue(Some(old), *options),
-            ClusterCommand::Collect { job, folder, only } => {
+            ClusterCommand::Collect { job, folder, only, timeout, json } => {
                 let folder = folder.unwrap_or_else(|| PathBuf::from(&job));
-                is_new(&folder)?;
-                return self.collect(&job, &folder, &only, None, false);
+                return self.collect(&job, &folder, &only, timeout, json);
             }
             ClusterCommand::Cleanup { mut jobs, dry_run, clean_shared_output, logs, json, yes, older_than } => {
                 if let Some(age) = older_than {

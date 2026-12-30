@@ -1541,7 +1541,16 @@ fn collecting_respects_the_deadline_and_prints_one_machine_readable_result() {
     assert_eq!(out.status.code(), Some(124), "{out:?}");
     assert!(!folder.exists());
     let id = std::str::from_utf8(&out.stdout).unwrap().trim();
-    assert!(lab.ask("s1", &["cluster", "collect", id, folder.to_str().unwrap()]).status.success());
+    let timed = lab.ask("s1", &["cluster", "collect", id, folder.to_str().unwrap(), "--timeout", "0s", "--json"]);
+    assert_eq!(timed.status.code(), Some(124));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&timed.stdout).unwrap()["id"], id);
+    assert!(!folder.exists());
+    let args = ["cluster", "collect", id, folder.to_str().unwrap(), "--timeout", "20s", "--json"];
+    let status: serde_json::Value = serde_json::from_str(&lab.run("s1", &args)).unwrap();
+    assert_eq!(status["state"], "succeeded");
+    let repeated = lab.ask("s1", &args);
+    assert_eq!(repeated.status.code(), Some(1));
+    assert!(serde_json::from_slice::<serde_json::Value>(&repeated.stdout).unwrap()["error"].is_string());
     assert_eq!(fs::read(folder.join("file")).unwrap(), b"ok\n");
     let other = lab.path("failed");
     let out = lab.ask("s1", &["cluster", "submit", "--json", "--collect", other.to_str().unwrap(), "--cmd", "exit 13"]);
