@@ -1334,6 +1334,11 @@ fn build_once_pass_selected_results_to_multiple_workers_and_block_on_failure() {
     assert_eq!(lab.run("s1", &["cluster", "logs", "-f", &missing]), "");
     lab.run("s1", &["cluster", "cleanup", &build]);
     assert_eq!(lab.status("s1", "blocked").unwrap().state, "blocked");
+    let args = ["cluster", "submit", "--dry-run", "--after", &fail, "--scratch-gb", "3", "--cmd", "true"];
+    let preview = lab.run("s1", &args);
+    assert!(preview.contains(&format!("Blocked by job {fail}")) && preview.contains("3 GB scratch"), "{preview}");
+    let json: serde_json::Value = serde_json::from_str(&lab.run("s1", &[&args[..], &["--json"]].concat())).unwrap();
+    assert_eq!(json["pending"]["Blocked"], fail);
 }
 
 #[test]

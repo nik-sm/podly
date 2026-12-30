@@ -28,13 +28,13 @@ pub struct Offer {
     /// Memory available to jobs in GB (default 95%, leaving at least 2 GB)
     #[arg(long)]
     ram_gb: Option<u32>,
-    /// Total local scratch space to reserve for jobs in GB
+    /// Scratch budget in GB. Zero excludes jobs with the default 1 GB request. Omit for no budget on a new worker.
     #[arg(long)]
     scratch_gb: Option<u32>,
     /// Offer NVIDIA indices such as 0,2 or auto for all. Use none to withdraw GPUs. Jobs request a count.
     #[arg(long)]
     gpus: Option<String>,
-    /// Advertise this tag to jobs (repeatable)
+    /// Replace the custom tag list (repeatable). The worker keeps automatic tags.
     #[arg(long = "tag")]
     tags: Vec<String>,
     /// Allow jobs to exceed CPU and memory reservations. Use --save to remember this choice.

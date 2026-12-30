@@ -71,6 +71,9 @@ impl Line {
                     } else {
                         "waiting for capacity or earlier jobs".into()
                     };
+                if let Some(name) = &spec.resources.worker {
+                    self.reason.push_str(&format!(" (requested worker {name})"));
+                }
             }
         }
     }
@@ -330,6 +333,7 @@ fn raw_tail_works_with_and_without_a_final_newline() {
 
 #[derive(Serialize)]
 pub(super) struct Preview<'a> {
+    pub(super) pending: Option<Pending>,
     resources: &'a crate::cluster::placement::Request,
     files: usize,
     bytes: u64,
@@ -345,6 +349,7 @@ impl<'a> Preview<'a> {
         workers: Vec<Worker>,
     ) -> Self {
         let mut info = Self {
+            pending: None,
             resources,
             files: tree.files().count(),
             bytes: tree.bytes(),
@@ -401,13 +406,21 @@ impl<'a> Preview<'a> {
             println!("{}", serde_json::to_string(self)?);
         } else {
             println!(
-                "{}, {}. {}, {} GB RAM, {}.",
+                "{}, {}. {}, {} GB RAM, {} GB scratch, {}.",
                 counted(self.files, "file"),
                 size(self.bytes),
                 counted(self.resources.cpus, "CPU"),
                 self.resources.ram_gb,
+                self.resources.scratch_gb,
                 counted(self.resources.gpus, "GPU")
             );
+            match &self.pending {
+                Some(Pending::Blocked(id)) => {
+                    println!("Blocked by job {id}. Resubmit the failed dependency before the job can run.")
+                }
+                Some(Pending::Waiting(id)) => println!("Waiting for job {id}."),
+                _ => {}
+            }
             println!("Matching workers: {}", self.matching_workers.join(", "));
             println!("Available workers: {}", self.available_workers.join(", "));
             for reason in &self.mismatches {

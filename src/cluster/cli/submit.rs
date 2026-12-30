@@ -178,10 +178,10 @@ impl Client {
         let retry = options.id.is_some() && self.lookup(&id).is_ok();
         if !retry || options.dry_run {
             let resources = spec.resources.clone();
-            let info = inspect::Preview::new(&resources, &capture.tree, self.workers()?);
+            let mut info = inspect::Preview::new(&resources, &capture.tree, self.workers()?);
             let problem = info.problem();
             if options.dry_run {
-                self.submit(&id, spec, capture, true)?;
+                info.pending = self.submit(&id, spec, capture, true)?;
                 info.show(options.json)?;
                 if let Some(reason) = problem {
                     eprintln!("{reason}. Use --force to queue anyway.");
@@ -253,14 +253,20 @@ impl Client {
 
     /// Send what the server does not have, and then the job. The server only
     /// accepts a job if it has all its files.
-    fn submit(&mut self, id: &str, mut spec: Spec, mut capture: Capture, preview: bool) -> Result<()> {
+    fn submit(
+        &mut self,
+        id: &str,
+        mut spec: Spec,
+        mut capture: Capture,
+        preview: bool,
+    ) -> Result<Option<crate::cluster::after::Pending>> {
         let list = tempfile::NamedTempFile::new()?;
         spec.input = if capture.tree.0.is_empty() { None } else { Some(capture.save(list.path())?) };
         let spec = serde_json::to_string(&spec)?;
         let request = Request::Submit { preview, server: self.0.server.clone(), job: id.into(), spec };
         if preview {
-            self.ask(&request)?;
-            return Ok(());
+            let Reply::Preview(pending) = self.ask(&request)?.0 else { bail!("unexpected answer") };
+            return Ok(pending);
         }
         let mut upload = Upload::new(capture);
         for _ in 0..5 {
@@ -273,7 +279,7 @@ impl Client {
                 }
                 Err(e) => return Err(e),
                 Ok((Reply::Refused(why), _)) => bail!("{why}"),
-                Ok((Reply::Done, _)) => return Ok(()),
+                Ok((Reply::Done, _)) => return Ok(None),
                 Ok((Reply::Missing, _)) => {}
                 _ => bail!("unexpected answer"),
             }

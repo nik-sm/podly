@@ -180,6 +180,7 @@ pub struct Moving {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
+    Preview(Option<super::after::Pending>),
     Previous(Option<String>),
     Image(super::images::Image),
     ImageId(String),
@@ -686,12 +687,13 @@ impl Service {
             }
         }
         let mut owner = self.server.lock();
+        let mut pending = None;
         if !settings.after.is_empty() && owner.store().get(&job)?.is_none() {
             if !preview {
                 let tree = settings.input.as_ref().map(|c| self.files.tree(c)).transpose()?.unwrap_or_default();
                 super::after::check_names(&settings.after, &tree)?;
             }
-            owner.pending(&settings.after, None)?;
+            pending = owner.pending(&settings.after, None)?;
             for dep in settings.after.iter().filter(|d| d.target().is_some()) {
                 let upstream = owner.latest(&dep.job)?;
                 if upstream.end.is_some_and(|e| e.outcome == super::Outcome::Succeeded)
@@ -731,7 +733,7 @@ impl Service {
             } else if let Some(old) = &settings.replaces {
                 owner.replaceable(old, &settings)?;
             }
-            return Ok(Reply::Done);
+            return Ok(Reply::Preview(pending));
         }
         if let Some(old) = &settings.replaces {
             owner.replace(&server, &job, old, &settings)?;
