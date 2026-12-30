@@ -10,7 +10,12 @@ Init ==
 \* A successor may have only a pre-assignment copy from another worker.
 \* The real assignment to Oak remains valid even if the successor cannot see it.
 LoseContact ==
-    /\ oak = "online" /\ oak' \in {"removed","unknown"}
+    /\ oak = "online" /\ oak' \in {"offline","unknown"}
+    /\ UNCHANGED <<a,b,canceled,received,startedLate>>
+\* A missing report permits removal. Oak may still be running A.
+Remove ==
+    /\ oak = "offline" \/ (Fault = "online" /\ oak = "online")
+    /\ oak' = "removed"
     /\ UNCHANGED <<a,b,canceled,received,startedLate>>
 Replace ==
     /\ oak \in {"removed","unknown"} /\ b = "absent"
@@ -44,9 +49,10 @@ StopA ==
 Restart ==
     /\ canceled' = IF Fault = "forget" THEN FALSE ELSE canceled
     /\ UNCHANGED <<oak,a,b,received,startedLate>>
-Next == LoseContact \/ Replace \/ StartB \/ Rejoin \/ Sync \/ StartA \/ FinishA \/ StopA \/ Restart
+Next == Remove \/ LoseContact \/ Replace \/ StartB \/ Rejoin \/ Sync \/ StartA \/ FinishA \/ StopA \/ Restart
 Spec == Init /\ [][Next]_vars
 Fair == Spec /\ WF_vars(Sync) /\ WF_vars(StopA)
+OnlyOffline == [][oak = "online" => oak' # "removed"]_vars
 Safe == ~startedLate /\ (b # "absent" => canceled)
 Settles == (oak = "joined") ~> (a \in {"refused","finished","stopped"})
 =============================================================================
