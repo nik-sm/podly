@@ -105,6 +105,41 @@ fn discover_commands_without_a_home_or_podman() {
 }
 
 #[test]
+fn build_and_cleanup_choices_match_the_command_index() {
+    let root = tempfile::tempdir().unwrap();
+    for (command, group, names, valid, invalid) in [
+        (
+            "build",
+            "any_of",
+            ["--image", "--output"],
+            &["--image game .", "--output type=local,dest=out .", "--image game --output type=local,dest=out ."][..],
+            &["."][..],
+        ),
+        (
+            "cleanup",
+            "one_of",
+            ["ID", "--older-than"],
+            &["a b", "--older-than 1d --dry-run"][..],
+            &["", "a --older-than 1d"][..],
+        ),
+    ] {
+        let run = |args: &[&str]| host_cli(root.path()).args(args).output().unwrap();
+        let index = json(run(&["commands", "cluster", command, "--json"]), 0);
+        assert_eq!(index[0][group], serde_json::json!([names]));
+        let usage = index[0]["usage"].as_str().unwrap();
+        assert!(usage.contains('|') && names.iter().all(|name| usage.contains(name)), "{usage}");
+        assert!(String::from_utf8(run(&["cluster", command, "--help"]).stdout).unwrap().contains(usage));
+        for args in valid {
+            Cli::try_parse_from(["podly", "cluster", command].into_iter().chain(args.split_whitespace())).unwrap();
+        }
+        for args in invalid {
+            let out = host_cli(root.path()).args(["cluster", command]).args(args.split_whitespace()).output().unwrap();
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+        }
+    }
+}
+
+#[test]
 fn machine_readable_host_commands() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

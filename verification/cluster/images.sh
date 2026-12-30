@@ -46,7 +46,8 @@ image_id=$("$bin" cluster build --image game context)
 [[ "$image_id" =~ ^sha256:[a-f0-9]{64}$ ]]
 a=$("$bin" cluster submit --force --image game --image-entrypoint)
 printf B >context/marker
-second=$("$bin" cluster build --image game context)
+second=$("$bin" cluster build --image game --output "type=local,dest=$root/combined" context)
+test "$(cat combined/marker)" = B
 [[ "$image_id" != "$second" ]]
 "$bin" cluster build --target files --output "type=local,dest=$root/export" context
 test "$(cat export/marker)" = B

@@ -38,6 +38,7 @@ pub enum ClusterCommand {
     },
     /// Build an image inside podly run --cluster. Workers fetch missing layers on demand.
     ///
+    /// Use --image to publish, --output to export files, or both.
     /// Podly prints the immutable ID after the server confirms publication.
     /// A local build failure leaves the name unchanged. If the server reply
     /// is lost, publication is uncertain. Builds use the sandbox network
@@ -46,9 +47,10 @@ pub enum ClusterCommand {
   image_id=$(podly cluster build --image game game-image)
   podly cluster submit --image \"$image_id\" --image-entrypoint --wait
   podly cluster build --target files --output type=local,dest=./export game-image")]
+    #[command(group(clap::ArgGroup::new("destination").required(true).multiple(true).args(["image", "output"])))]
     Build {
         /// Project-local name for the new image
-        #[arg(long, required_unless_present = "output")]
+        #[arg(long)]
         image: Option<String>,
         /// Build only up to this Containerfile stage
         #[arg(long)]
@@ -273,9 +275,10 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     /// Preview either operation with --dry-run. Unfinished consumers protect
     /// required server files. Cleanup skips jobs still sending logs or results,
     /// reports an error and continues. Give each job ID only once.
+    #[command(group(clap::ArgGroup::new("selection").required(true).args(["jobs", "older_than"])))]
     Cleanup {
         /// Select jobs that finished at least this long ago, such as 7d or 24h
-        #[arg(long,value_name="AGE",value_parser=seconds,conflicts_with="jobs")]
+        #[arg(long, value_name = "AGE", value_parser = seconds, conflicts_with = "jobs")]
         older_than: Option<u32>,
         /// Confirm deletion with --older-than
         #[arg(long, requires = "older_than")]
@@ -293,7 +296,7 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         #[arg(long)]
         clean_shared_output: bool,
         /// IDs of the jobs
-        #[arg(required_unless_present = "older_than", value_name = "ID")]
+        #[arg(value_name = "ID")]
         jobs: Vec<String>,
     },
     /// Print raw stdout or stderr

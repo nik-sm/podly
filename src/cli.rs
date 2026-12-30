@@ -174,6 +174,9 @@ struct CommandInfo {
     /// Exactly one of each group is needed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     one_of: Vec<Vec<String>>,
+    /// At least one of each group is needed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    any_of: Vec<Vec<String>>,
 }
 
 /// Whatever is not said is left out, to keep this short.
@@ -234,17 +237,19 @@ fn collect_commands(cmd: &mut Command, entries: &mut Vec<CommandInfo>) {
     let (arguments, options): (Vec<_>, Vec<_>) = cmd.get_arguments().filter(shown).partition(|arg| arg.is_positional());
     let describe = |args: Vec<&Arg>| args.into_iter().map(|arg| describe_argument(cmd, arg)).collect();
     let member = |id: &Id| cmd.get_arguments().find(|arg| arg.get_id() == id).map(argument_name);
+    let (mut one_of, mut any_of) = (Vec::new(), Vec::new());
+    for group in cmd.get_groups().filter(|group| group.is_required_set()) {
+        let choices = if group.clone().is_multiple() { &mut any_of } else { &mut one_of };
+        choices.push(group.get_args().filter_map(member).collect());
+    }
     entries.push(CommandInfo {
         command: cmd.get_bin_name().unwrap_or(cmd.get_name()).into(),
         about: cmd.get_about().map(ToString::to_string).unwrap_or_default(),
         usage: usage.trim_start_matches("Usage: ").into(),
         arguments: describe(arguments),
         options: describe(options),
-        one_of: cmd
-            .get_groups()
-            .filter(|group| group.is_required_set())
-            .map(|group| group.get_args().filter_map(member).collect())
-            .collect(),
+        one_of,
+        any_of,
     });
     for sub in cmd.get_subcommands_mut() {
         if !sub.is_hide_set() && sub.get_name() != "help" {
