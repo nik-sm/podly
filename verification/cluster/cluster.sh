@@ -85,6 +85,10 @@ run_tlc Recovery Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
 for fault in copy partial wait origin hidden; do
     run_tlc Recovery Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
+run_tlc Retire Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
+for fault in inPlace unsynced startup; do
+    run_tlc Retire Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
+done
 run_tlc Membership Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
 for fault in keep ignore; do
     run_tlc Membership Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
