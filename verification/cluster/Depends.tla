@@ -10,6 +10,8 @@ Jobs == 1..Count
 VARIABLES state, needs, heir, place, fed
 vars == <<state,needs,heir,place,fed>>
 
+\* Separate runs assign alternating projects to the available job IDs.
+Project(j) == IF Fault \in {"scoped","project"} THEN j % 2 ELSE 0
 Used == {j \in Jobs : state[j] # "new"}
 Running == {j \in Jobs : state[j] = "running"}
 Ended == {"ok","failed","canceled","replaced"}
@@ -46,6 +48,7 @@ Submit(k,wants) ==
 \* Jobs that wait for the old one are not touched.
 Resubmit(old,k,wants) ==
     /\ old \in Used /\ heir[old] = 0
+    /\ Project(k) = Project(old) \/ Fault = "project"
     /\ state[old] \in {"queued","failed","canceled"}
         \/ (Fault = "running" /\ state[old] = "running")
         \/ (Fault = "again" /\ state[old] = "ok")
@@ -99,7 +102,8 @@ Single == \A i,j \in Jobs :
     /\ i # j /\ heir[i] = heir[j] => heir[i] = 0
 NoLoop == \A j \in Jobs : j \notin Above(j)
 Places == \A i,j \in Jobs : i # j /\ state[i] = "queued" /\ state[j] = "queued" => place[i] # place[j]
-Safety == Upstream /\ Single /\ NoLoop /\ Places
+SameProject == \A j \in Used : heir[j] # 0 => Project(j) = Project(heir[j])
+Safety == Upstream /\ Single /\ NoLoop /\ Places /\ SameProject
 
 \* A resubmission changes nothing for any other job, and nothing changes a
 \* job that has started. For those who wait, success is final.

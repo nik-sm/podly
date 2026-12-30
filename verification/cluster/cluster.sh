@@ -48,6 +48,8 @@ for fault in early ended again; do
     depends 3 '{}' "$fault" Spec 'INVARIANT Upstream' 12
 done
 depends 3 '{}' running Spec 'INVARIANT Single' 12
+depends 3 '{}' scoped Spec 'INVARIANT SameProject' 0
+depends 3 '{}' project Spec 'INVARIANT SameProject' 12
 depends 3 '{}' loop Spec 'INVARIANT NoLoop' 12
 depends 3 '{}' place Spec 'PROPERTY Kept' 13
 depends 3 '{2}' reserve Fair 'PROPERTY Scheduled' 13
