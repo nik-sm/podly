@@ -658,7 +658,7 @@ mod tests {
     }
 
     fn spec(input: Option<Content>) -> String {
-        serde_json::to_string(&Spec { script: String::new(), timeout: 1, input }).unwrap()
+        serde_json::to_string(&Spec { script: String::new(), timeout: Some(1), input }).unwrap()
     }
 
     #[test]

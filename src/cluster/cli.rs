@@ -71,9 +71,9 @@ pub enum ClusterCommand {
         /// Wait for the end of the job, and put its results into this new folder
         #[arg(long, value_name = "DIR")]
         collect: Option<PathBuf>,
-        /// End the job after this many seconds
-        #[arg(long, value_name = "SECONDS", default_value_t = 86_400)]
-        time_limit: u32,
+        /// End the job after this many seconds. Jobs have no time limit by default
+        #[arg(long, value_name = "SECONDS")]
+        time_limit: Option<u32>,
         /// Repeat a submission that got no answer
         #[arg(long)]
         id: Option<String>,
@@ -400,7 +400,7 @@ impl Client {
 
     /// Send what the server does not have, and then the job. The server only
     /// accepts a job if it has all its files.
-    fn submit(&mut self, id: &str, script: String, timeout: u32, mut capture: Capture) -> Result<()> {
+    fn submit(&mut self, id: &str, script: String, timeout: Option<u32>, mut capture: Capture) -> Result<()> {
         let list = tempfile::NamedTempFile::new()?;
         let input = if capture.tree.0.is_empty() { None } else { Some(capture.save(list.path())?) };
         let spec = serde_json::to_string(&Spec { script, timeout, input })?;

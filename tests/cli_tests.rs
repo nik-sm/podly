@@ -66,7 +66,7 @@ fn discover_commands_without_a_home_or_podman() {
     let cmd = option(submit, "--cmd");
     assert!(cmd["value"] == "COMMAND" && cmd["required"] == true && cmd.get("repeatable").is_none());
     let limit = option(submit, "--time-limit");
-    assert!(limit["default"] == "86400" && limit.get("required").is_none());
+    assert!(limit.get("default").is_none() && limit.get("required").is_none());
     assert!(option(submit, "--help").is_null());
     // A switch takes no value.
     assert!(option("podly run", "--offline").get("value").is_none());

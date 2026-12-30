@@ -36,7 +36,7 @@ pub(super) const LONGEST_OUTPUT: usize = 64 << 20;
 pub struct Spec {
     pub script: String,
     /// In seconds.
-    pub timeout: u32,
+    pub timeout: Option<u32>,
     /// The list of the files that the job needs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Content>,
@@ -166,7 +166,7 @@ impl Containers {
     /// file expects. A new version of Podman or the kernel could change that.
     pub fn check(&self) -> Result<()> {
         let id = format!("check-{}", super::digest(super::secret()?.as_bytes()));
-        let spec = serde_json::to_string(&Spec { script: CHECK.into(), timeout: 60, input: None })?;
+        let spec = serde_json::to_string(&Spec { script: CHECK.into(), timeout: Some(60), input: None })?;
         let job = Job { id: id.clone(), server: String::new(), spec, canceled: false, worker: None, end: None };
         let mut helper = self.launch(Permit { job: id.clone() }, self.prepare(&job, None)?)?;
         let end = loop {
@@ -194,8 +194,9 @@ impl Containers {
     /// Whether a job runs longer than it may.
     pub fn overdue(&self, job: &Job) -> Result<bool> {
         let spec: Spec = serde_json::from_str(&job.spec)?;
+        let Some(seconds) = spec.timeout else { return Ok(false) };
         let started: f64 = fs::read_to_string(self.job(&job.id).join("lock"))?.parse()?;
-        Ok(uptime()? - started > f64::from(spec.timeout))
+        Ok(uptime()? - started > f64::from(seconds))
     }
 }
 
@@ -347,6 +348,26 @@ fn save(mut from: impl Read, path: &Path, limit: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_explicit_time_limit_ends_a_long_job() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let containers = Containers { folder: dir.path().into(), image: String::new(), podly: PathBuf::new() };
+        let mut job = Job {
+            id: "long".into(),
+            server: String::new(),
+            spec: r#"{"script":"sleep 200000","timeout":null}"#.into(),
+            canceled: false,
+            worker: None,
+            end: None,
+        };
+        fs::create_dir(containers.job(&job.id))?;
+        fs::write(containers.job(&job.id).join("lock"), (uptime()? - 100_000.0).to_string())?;
+        assert!(!containers.overdue(&job)?);
+        job.spec = r#"{"script":"sleep 200000","timeout":86400}"#.into();
+        assert!(containers.overdue(&job)?);
+        Ok(())
+    }
 
     #[test]
     fn output_is_cut_off_at_the_limit_but_read_to_its_end() -> Result<()> {
