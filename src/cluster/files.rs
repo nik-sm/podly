@@ -692,6 +692,27 @@ mod tests {
     }
 
     #[test]
+    fn upload_makes_progress_after_another_sender_replaces_a_partial_file() {
+        let (dir, files) = store();
+        let partial = dir.path().join("files/new").join(content(b"abcd").hash);
+        let first = File::create(&partial).unwrap();
+        first.lock().unwrap();
+        let (sent, reply) = std::sync::mpsc::channel();
+        let sender = thread::spawn(move || {
+            sent.send(files.put(&[part(b"abcd", 2, 2)], b"cd")).unwrap();
+        });
+        assert!(matches!(
+            reply.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        fs::remove_file(&partial).unwrap();
+        fs::write(&partial, b"ab").unwrap();
+        drop(first);
+        assert_eq!(reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap(), [4]);
+        sender.join().unwrap();
+    }
+
+    #[test]
     fn a_file_arrives_in_pieces_and_is_checked() {
         let (dir, files) = store();
         let text = b"a longer text".as_slice();

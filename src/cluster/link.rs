@@ -444,6 +444,22 @@ mod tests {
     }
 
     #[test]
+    fn a_vectored_write_makes_progress_and_respects_the_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut timed = Timed::new(listener.accept().unwrap().0).unwrap();
+        let parts = [IoSlice::new(b"abc"), IoSlice::new(b"def")];
+        let n = timed.write_vectored(&parts).unwrap();
+        assert!((1..=6).contains(&n));
+        let mut got = vec![0; n];
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(got, &b"abcdef"[..n]);
+        timed.until = Instant::now();
+        assert_eq!(timed.write_vectored(&parts).unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
     fn a_slow_talker_runs_out_of_time() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut slow = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
