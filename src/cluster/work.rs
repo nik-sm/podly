@@ -95,6 +95,7 @@ pub struct Worker {
     delivery: Delivery,
     capacity: super::placement::Capacity,
     probe: Probe,
+    monitor: super::metrics::Monitor,
     sizes: super::volume::Sizes,
     /// Whether the disk was almost full, and when somebody looked.
     full: Option<(Instant, bool)>,
@@ -117,6 +118,7 @@ pub struct Worker {
 }
 
 struct Preparing {
+    progress: super::metrics::Progress,
     job: Job,
     canceled: Arc<AtomicBool>,
     thread: JoinHandle<Result<Prepared>>,
@@ -179,6 +181,7 @@ impl Worker {
             delivery,
             capacity,
             probe: Probe::default(),
+            monitor: Default::default(),
             sizes: Default::default(),
             full: None,
             server,
@@ -197,7 +200,7 @@ impl Worker {
     pub fn check(&mut self) -> Result<()> {
         if self.containers.image == "localhost/podly-base" && super::images::local(&self.containers.image).is_err() {
             let Reply::ImageId(id) = self.ask(&Request::DefaultImage, &[])? else { bail!("unexpected answer") };
-            super::images::prepare(&id, &mut self.server, &self.files, &AtomicBool::new(false))?;
+            super::images::prepare(&id, &mut self.server, &self.files, &AtomicBool::new(false), &Default::default())?;
             self.containers.image = super::images::hash(&id)?.into();
         }
         self.containers.check().with_context(|| {
@@ -302,6 +305,7 @@ impl Worker {
                             eprintln!("Cannot reuse workspace for {}: {e:#}", job.id);
                         }
                     }
+                    self.monitor.finish(&job.id, gone.end.outcome == super::Outcome::Succeeded);
                     self.journal.finish(gone)?;
                     step("finished");
                     self.news.push_back((true, job.id.clone()));
@@ -349,7 +353,21 @@ impl Worker {
         let mut moving = self.delivery.moving();
         moving.extend(self.outputs.iter().map(|job| Moving::unknown(job)));
         let former = self.former.clone();
-        let sync = Sync { volume, former, news, open, capacity, seen: self.seen, moving };
+        let load = self.monitor.read(
+            &self.containers.folder,
+            self.containers.volume.as_ref().map(|v| &v.path),
+            self.capacity.devices.keys().copied().collect(),
+        );
+        let state = match self.mode {
+            Mode::Cancel => "stopping",
+            Mode::Drain => "draining",
+            Mode::Run if !available => "checking shared volume",
+            Mode::Run if capacity.is_none() => "disk full",
+            Mode::Run => "ready",
+        };
+        let incoming = self.preparing.values().map(|p| p.progress.lock().clone()).collect();
+        let stats = super::metrics::Stats { load, incoming, builds: self.monitor.builds.clone(), state: state.into() };
+        let sync = Sync { volume, former, news, open, capacity, seen: self.seen, moving, stats: Box::new(stats) };
         let Reply::Work { jobs, list, seen } = self.ask(&Request::Sync(sync), &[])? else { bail!("unexpected answer") };
         self.news.drain(..count);
         self.copies.copy(&list)?;
@@ -395,13 +413,16 @@ impl Worker {
         let canceled = Arc::new(AtomicBool::new(false));
         let (containers, files, mut server) = (self.containers.clone(), self.files.clone(), self.server.clone());
         let (own, stop) = (job.clone(), canceled.clone());
-        let thread = thread::spawn(move || stage(&containers, &files, &mut server, &own, &stop));
+        let progress = super::metrics::Progress::default();
+        progress.lock().job = job.id.clone();
+        let observed = progress.clone();
+        let thread = thread::spawn(move || stage(&containers, &files, &mut server, &own, &stop, &observed));
         // Without files, this takes no time.
         let start = Instant::now();
         while !thread.is_finished() && start.elapsed() < Duration::from_millis(20) {
             thread::sleep(Duration::from_millis(1));
         }
-        self.preparing.insert(job.id.clone(), Preparing { job: job.clone(), canceled, thread });
+        self.preparing.insert(job.id.clone(), Preparing { job: job.clone(), canceled, thread, progress });
         self.start_prepared()
     }
 
@@ -409,14 +430,21 @@ impl Worker {
     fn start_prepared(&mut self) -> Result<()> {
         let ready = self.preparing.iter().filter(|(_, preparing)| preparing.thread.is_finished());
         for id in ready.map(|(id, _)| id.clone()).collect::<Vec<_>>() {
-            let Some(Preparing { job, canceled, thread }) = self.preparing.remove(&id) else { continue };
+            let Some(Preparing { job, canceled, thread, progress }) = self.preparing.remove(&id) else { continue };
             let result = thread.join().unwrap_or_else(|_| Err(anyhow!("podly failed to prepare the job")));
             let prepared = match result {
                 _ if canceled.load(Ordering::Relaxed) => Err(anyhow!("canceled")),
                 result => result,
             };
             match prepared {
-                Ok(prepared) => self.start(&job, prepared)?,
+                Ok(prepared) => {
+                    if progress.lock().fetched_image {
+                        self.monitor.builds.fetched_images += 1;
+                    } else {
+                        self.monitor.builds.local_images += 1;
+                    }
+                    self.start(&job, prepared)?;
+                }
                 Err(why) => self.refuse(&job, &format!("{why:#}"))?,
             }
         }
@@ -436,6 +464,9 @@ impl Worker {
             step("accepted");
             self.sent.extend([Stream::Stdout, Stream::Stderr].map(|stream| ((job.id.clone(), stream), 0)));
             self.news.push_back((true, job.id.clone()));
+            if let Some(reused) = prepared.incremental {
+                self.monitor.running.insert(job.id.clone(), (Instant::now(), reused));
+            }
             self.helpers.push(self.containers.launch(permit, prepared)?);
             step("launched");
         }

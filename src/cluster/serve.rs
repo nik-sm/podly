@@ -131,6 +131,8 @@ pub enum Request {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sync {
+    #[serde(default)]
+    pub stats: Box<super::metrics::Stats>,
     /// Tokens from earlier servers. They prove which old jobs this worker had.
     pub former: Vec<String>,
     /// Records from the worker's journal and from its copy of the list.
@@ -206,6 +208,7 @@ pub enum Reply {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Worker {
+    pub stats: super::metrics::Stats,
     pub name: String,
     pub online: bool,
     pub last_seen_secs: u64,
@@ -253,6 +256,7 @@ pub fn have(server: &mut Membership, files: Vec<Content>) -> Result<Vec<u64>> {
 
 /// What a worker said when it last asked.
 struct Seen {
+    stats: super::metrics::Stats,
     capacity: Option<super::placement::Capacity>,
     free: Option<super::placement::Capacity>,
     last: Instant,
@@ -717,7 +721,14 @@ impl Service {
             .map(|f| f.left);
         self.workers.lock().insert(
             member.name.clone(),
-            Seen { last: Instant::now(), open: sync.open, moving: sync.moving, capacity: sync.capacity, free },
+            Seen {
+                stats: *sync.stats,
+                last: Instant::now(),
+                open: sync.open,
+                moving: sync.moving,
+                capacity: sync.capacity,
+                free,
+            },
         );
         let (list, seen) = server.store().changes(sync.seen)?;
         Ok(Reply::Work { jobs, list, seen })
@@ -916,7 +927,8 @@ impl Service {
             .workers
             .lock()
             .iter()
-            .map(|(name, Seen { last, open, moving, capacity, free })| Worker {
+            .map(|(name, Seen { last, open, moving, capacity, free, stats })| Worker {
+                stats: stats.clone(),
                 last_seen_secs: last.elapsed().as_secs(),
                 capacity: capacity.clone(),
                 free: free.clone(),
@@ -1001,6 +1013,7 @@ mod tests {
 
     fn sync(cpus: u32) -> Sync {
         Sync {
+            stats: Default::default(),
             volume: None,
             former: vec![],
             news: vec![],
@@ -1213,10 +1226,10 @@ mod tests {
         let service = service(dir.path());
         for (name, ago) in [("elm", 9), ("oak", 11)] {
             let last = Instant::now().checked_sub(Duration::from_secs(ago)).unwrap();
-            service
-                .workers
-                .lock()
-                .insert(name.into(), Seen { last, open: vec![], moving: vec![], capacity: None, free: None });
+            service.workers.lock().insert(
+                name.into(),
+                Seen { stats: Default::default(), last, open: vec![], moving: vec![], capacity: None, free: None },
+            );
         }
         let Reply::List { workers, .. } = service.list(vec![], 0).unwrap() else { panic!("not a list") };
         let online: Vec<_> = workers.iter().map(|worker| (worker.name.as_str(), worker.online)).collect();

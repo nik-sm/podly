@@ -18,6 +18,7 @@ pub mod files;
 pub mod images;
 mod journal;
 pub mod link;
+mod metrics;
 mod names;
 pub mod placement;
 mod resources;

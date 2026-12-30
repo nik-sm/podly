@@ -74,6 +74,7 @@ impl Service {
         let mine = |id: &str| server.owns(project, id).unwrap_or(false);
         for worker in workers {
             worker.open.retain(|id| mine(id));
+            worker.stats.incoming.retain(|m| mine(&m.job));
             worker.moving.retain(|m| mine(&m.job));
             if worker.reserved_for.as_deref().is_some_and(|id| !mine(id)) {
                 worker.reserved_for = None;

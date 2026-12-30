@@ -28,11 +28,12 @@ pub fn stage(
     server: &mut Membership,
     job: &Job,
     canceled: &AtomicBool,
+    progress: &super::metrics::Progress,
 ) -> Result<Prepared> {
     let spec: Spec = serde_json::from_str(&job.spec).context("cannot understand the job")?;
     if let Some(id) = &spec.image {
         loop {
-            match super::images::prepare(id, server, files, canceled) {
+            match super::images::prepare(id, server, files, canceled, progress) {
                 Err(error) if error.is::<Away>() && !canceled.load(Ordering::Relaxed) => {
                     thread::sleep(Duration::from_secs(1))
                 }
@@ -49,7 +50,7 @@ pub fn stage(
     let mut tries = 0;
     loop {
         ensure!(!canceled.load(Ordering::Relaxed), "canceled");
-        let result = fetch(files, server, &job.id, &spec, canceled).and_then(|tree| {
+        let result = fetch(files, server, &job.id, &spec, canceled, progress).and_then(|tree| {
             let prior = if spec.incremental.is_some() {
                 let Reply::Previous(id) = call(server, &Request::Previous { job: job.id.clone() }, &[])?.0 else {
                     bail!("unexpected answer")
@@ -80,7 +81,14 @@ pub fn stage(
     }
 }
 
-fn fetch(files: &Files, server: &mut Membership, id: &str, spec: &Spec, canceled: &AtomicBool) -> Result<Tree> {
+fn fetch(
+    files: &Files,
+    server: &mut Membership,
+    id: &str,
+    spec: &Spec,
+    canceled: &AtomicBool,
+    progress: &super::metrics::Progress,
+) -> Result<Tree> {
     let needs: Vec<_> = spec.after.iter().filter(|d| d.target().is_some()).collect();
     let sources = if needs.is_empty() {
         vec![]
@@ -92,13 +100,18 @@ fn fetch(files: &Files, server: &mut Membership, id: &str, spec: &Spec, canceled
         lists
     };
     let mut get = |wanted: Vec<(Content, u64)>| {
+        progress.lock().begin(false, &wanted);
         download(
             wanted,
             |parts| {
                 ensure!(!canceled.load(Ordering::Relaxed), "canceled");
                 Ok(call(server, &Request::Get(parts), &[])?.1)
             },
-            |part, bytes| files.put(std::slice::from_ref(part), bytes).map(|_| ()),
+            |part, bytes| {
+                files.put(std::slice::from_ref(part), bytes)?;
+                progress.lock().received += bytes.len() as u64;
+                Ok(())
+            },
         )
     };
     get(files.missing(spec.input.iter().chain(&sources))?)?;
@@ -305,7 +318,8 @@ mod tests {
         // Nobody listens there.
         let nowhere = || Membership { token: String::new(), server: String::new(), addresses: "127.0.0.1:1".into() };
         thread::scope(|scope| {
-            let stage = scope.spawn(|| stage(&containers, &files, &mut nowhere(), &job, &canceled).map(|_| ()));
+            let stage = scope
+                .spawn(|| stage(&containers, &files, &mut nowhere(), &job, &canceled, &Default::default()).map(|_| ()));
             thread::sleep(Duration::from_millis(300));
             assert!(!stage.is_finished(), "the server may come back");
             canceled.store(true, Ordering::Relaxed);

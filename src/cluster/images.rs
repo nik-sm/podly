@@ -176,7 +176,13 @@ impl Image {
     }
 }
 
-pub fn prepare(id: &str, server: &mut Membership, files: &Files, canceled: &AtomicBool) -> Result<()> {
+pub fn prepare(
+    id: &str,
+    server: &mut Membership,
+    files: &Files,
+    canceled: &AtomicBool,
+    progress: &super::metrics::Progress,
+) -> Result<()> {
     let key = hash(id)?;
     if local(key).as_deref().ok() == Some(id) {
         return Ok(());
@@ -185,13 +191,20 @@ pub fn prepare(id: &str, server: &mut Membership, files: &Files, canceled: &Atom
         bail!("unexpected answer")
     };
     ensure!(image.id() == id, "wrong image for this job");
+    let wanted = files.missing(image.contents()?.iter())?;
+    progress.lock().begin(true, &wanted);
+    progress.lock().fetched_image = true;
     download(
-        files.missing(image.contents()?.iter())?,
+        wanted,
         |parts| {
             ensure!(!canceled.load(Ordering::Relaxed), "canceled");
             Ok(call(server, &Request::Get(parts), &[])?.1)
         },
-        |part, data| files.put(std::slice::from_ref(part), data).map(|_| ()),
+        |part, data| {
+            files.put(std::slice::from_ref(part), data)?;
+            progress.lock().received += data.len() as u64;
+            Ok(())
+        },
     )?;
     image.import(files)
 }

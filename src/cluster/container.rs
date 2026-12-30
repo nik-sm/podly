@@ -90,6 +90,7 @@ pub struct Containers {
 
 /// A job that is ready to start, with its lock.
 pub struct Prepared {
+    pub(super) incremental: Option<bool>,
     lock: File,
     args: Vec<String>,
 }
@@ -189,7 +190,7 @@ impl Containers {
             }
         }
         args.splice(1..1, options);
-        Ok(Prepared { lock, args })
+        Ok(Prepared { lock, args, incremental: spec.incremental.is_some().then_some(reused) })
     }
 
     /// Start a job, and use up the permit. Whatever goes wrong from here on,

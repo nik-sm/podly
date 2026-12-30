@@ -441,6 +441,11 @@ fn is_low(free: u64, all: u64) -> bool {
 
 /// Whether the disk of this folder is almost full.
 pub fn almost_full(folder: &Path) -> Result<bool> {
+    let (free, all) = space(folder)?;
+    Ok(is_low(free, all))
+}
+
+pub(super) fn space(folder: &Path) -> Result<(u64, u64)> {
     let path = CString::new(folder.as_os_str().as_bytes())?;
     let mut found = MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: both pointers are valid, and `found` is read only after success.
@@ -452,7 +457,7 @@ pub fn almost_full(folder: &Path) -> Result<bool> {
         found.assume_init()
     };
     let bytes = |blocks: u64| blocks.saturating_mul(found.f_frsize);
-    Ok(is_low(bytes(found.f_bavail), bytes(found.f_blocks)))
+    Ok((bytes(found.f_bavail), bytes(found.f_blocks)))
 }
 
 /// Files on this machine that are to be sent, and where they are.
