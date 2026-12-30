@@ -279,7 +279,68 @@ def image_transfer(podly):
         assert elm.do("podman images --format '{{.Repository}}'") == "<none>"
 
 
-TESTS = {test.__name__: test for test in (network_file_systems, shared_volume, cables, power, full_disk, image_transfer)}
+def services(podly):
+    """Install both roles, lose power, drain and restart, then remove only Podly's units."""
+    with Lab(podly) as lab:
+        oak, elm = map(Podly, lab.machines("oak", "elm"))
+        for host in (oak, elm):
+            host.set_up()
+            host.do("mkdir -p .config/systemd/user && echo untouched >.config/systemd/user/other.service")
+        oak.machine.do("loginctl disable-linger dev")
+        try:
+            message = oak.do(f"podly cluster init --install-services --image {IMAGE}")
+            print(message, flush=True)
+            changed = oak.machine.do("loginctl show-user dev --property=Linger --value") == "yes"
+            assert "Enabling linger" in message
+            if not changed:
+                assert "sudo loginctl enable-linger" in message
+                oak.machine.do("loginctl enable-linger dev")
+            invite = oak.do("podly cluster invite")
+            code, text = elm.machine.ask("podly cluster join --install-services --cpus 2", user="dev")
+            assert code and "--save" in text, text
+            print(elm.do(f"podly cluster join --install-services --save --cpus 2 --image {IMAGE}",
+                         text=invite + "\n"), flush=True)
+            def ready():
+                return oak.machine.ask("podly cluster workers | grep -q online", user="dev")[0] == 0
+            wait("first start", ready)
+            for host, role in ((oak, "cluster"), (elm, "worker")):
+                checks = json.loads(host.do(f"podly {role} doctor --json"))
+                assert all(item["ok"] for item in checks), checks
+            first = oak.submit("before", 0)
+            assert oak.results(first) == [first, first]
+            for host in (oak, elm):
+                host.machine.do("sync")
+                host.machine.cut_power()
+                host.machine.switch_on().wait()
+            wait("boot without a login", ready)
+            second = oak.submit("after", 0)
+            assert oak.results(second) == [second, second]
+            elm.do("podly worker stop --drain --wait")
+            elm.machine.do("sync")
+            elm.machine.cut_power()
+            elm.machine.switch_on().wait()
+            time.sleep(2)
+            assert "2/2" not in oak.do("podly cluster workers")
+            elm.do("podly worker start")
+            wait("ready after start",lambda: "2/2" in oak.do("podly cluster workers"))
+            for host in (elm, oak):
+                host.do("podly cluster uninstall-services")
+                assert host.do("cat .config/systemd/user/other.service") == "untouched"
+                assert not host.do("find .config/systemd/user -name 'podly-*.service'")
+                assert host.machine.do("loginctl show-user dev --property=Linger --value") == "yes"
+            if changed:
+                oak.do("podly cluster uninstall-services --disable-linger")
+                assert oak.machine.do("loginctl show-user dev --property=Linger --value") == "no"
+            else:
+                assert oak.machine.ask("podly cluster uninstall-services --disable-linger",user="dev")[0]
+            assert elm.machine.ask("podly cluster uninstall-services --disable-linger",user="dev")[0]
+        except Exception:
+            for host in (oak, elm):
+                print(host.machine.ask("journalctl --no-pager -n 15 --user-unit=podly-server --user-unit=podly-worker; loginctl show-user dev -p Linger"))
+            raise
+
+
+TESTS = {test.__name__: test for test in (network_file_systems, shared_volume, cables, power, full_disk, image_transfer, services)}
 
 if __name__ == "__main__":
     podly, names = sys.argv[1], sys.argv[2:]

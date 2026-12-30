@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 
 use super::placement::{Capacity, Gpu};
 
-#[derive(Debug, Default, clap::Args, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, PartialEq, clap::Args, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Offer {
     /// Local image for the worker startup check. The server pins each job image.

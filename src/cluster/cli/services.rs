@@ -1,0 +1,179 @@
+//! Per-user systemd units. Leave unrelated units, job records and settings alone.
+use std::process::{Command, Stdio};
+
+use super::*;
+
+pub(super) const SERVER: &str = "podly-server.service";
+pub(super) const WORKER: &str = "podly-worker.service";
+
+fn unit_path(unit: &str) -> Result<PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .context("cannot find the systemd user directory")?;
+    Ok(config.join("systemd/user").join(unit))
+}
+
+fn owner(state: &Path) -> Result<String> {
+    Ok(format!("# Podly service for {}\n", super::super::digest(state.canonicalize()?.as_os_str().as_encoded_bytes())))
+}
+
+pub(super) fn installed(state: &Path, unit: &str) -> Result<bool> {
+    let path = unit_path(unit)?;
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    ensure!(
+        path.symlink_metadata()?.is_file() && fs::read_to_string(&path)?.starts_with(&owner(state)?),
+        "{} belongs to another installation. Leave the file in place",
+        path.display()
+    );
+    Ok(true)
+}
+
+fn quoted(value: &str) -> Result<String> {
+    ensure!(!value.contains(char::is_control), "control characters are not supported in service arguments");
+    let value = value.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%");
+    Ok(format!("\"{value}\""))
+}
+
+fn contents(state: &Path, unit: &str, args: &[&str]) -> Result<String> {
+    let binary = std::env::current_exe()?;
+    let program = quoted(binary.to_str().context("invalid executable path")?)?;
+    let state_dir = state.canonicalize()?;
+    let setting = quoted(&format!("PODLY_STATE_DIR={}", state_dir.to_str().context("invalid state directory")?))?;
+    let args = args.iter().map(|s| quoted(s)).collect::<Result<Vec<_>>>()?.join(" ");
+    // The ':' prefix prevents systemd from expanding environment variables in arguments.
+    Ok(format!(
+        "{}[Unit]
+Description=Podly {unit}
+
+[Service]
+Environment={setting}
+ExecStart=:{program} {args}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+",
+        owner(state)?
+    ))
+}
+
+fn ctl(args: &[&str]) -> Result<()> {
+    let out = Command::new("systemctl").arg("--user").args(args).output().context("cannot run systemctl --user")?;
+    ensure!(
+        out.status.success(),
+        "systemctl --user {} failed. {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
+}
+
+fn uid() -> Result<String> {
+    let out = Command::new("id").arg("-u").output()?;
+    Ok(std::str::from_utf8(out.stdout.trim_ascii())?.parse::<u32>()?.to_string())
+}
+
+pub(super) fn linger() -> Result<bool> {
+    let out = Command::new("loginctl").args(["show-user", &uid()?, "--property=Linger", "--value"]).output()?;
+    ensure!(out.status.success(), "cannot check linger. {}", String::from_utf8_lossy(&out.stderr).trim());
+    match out.stdout.trim_ascii() {
+        b"yes" => Ok(true),
+        b"no" => Ok(false),
+        _ => bail!("loginctl did not report linger"),
+    }
+}
+
+fn change_linger(action: &str) -> Result<()> {
+    let out = Command::new("loginctl").args(["--no-ask-password", action, &uid()?]).stdin(Stdio::null()).output()?;
+    ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(())
+}
+
+fn enable_linger(state: &Path) -> Result<()> {
+    if linger()? {
+        return Ok(());
+    }
+    eprintln!(
+        "Enabling linger for your Linux account. The user service manager starts at boot and stays active after logout for all your user services."
+    );
+    change_linger("enable-linger")?;
+    fs::write(state.join("cluster/enabled-linger"), [])?;
+    Ok(())
+}
+
+pub(super) fn install(state: &Path, unit: &str, args: &[&str]) -> Result<()> {
+    let path = unit_path(unit)?;
+    let text = contents(state, unit, args)?;
+    let exists = installed(state, unit)?;
+    if exists {
+        ensure!(
+            fs::read_to_string(&path)? == text,
+            "{} has different settings. Run podly cluster uninstall-services before changing service arguments",
+            path.display()
+        );
+    } else {
+        let dir = path.parent().context("missing systemd directory")?;
+        fs::create_dir_all(dir)?;
+        let mut new = tempfile::NamedTempFile::new_in(dir)?;
+        new.write_all(text.as_bytes())?;
+        new.persist_noclobber(&path)?;
+    }
+    if let Err(e) = enable_linger(state) {
+        eprintln!(
+            "Warning: {e:#}. Boot and logout operation may be unavailable. Ask an administrator to run loginctl enable-linger for your account, for example sudo loginctl enable-linger \"$USER\"."
+        );
+    }
+    ctl(&["daemon-reload"])?;
+    ctl(&["enable", "--now", unit])?;
+    println!("Installed {unit}. Read logs with journalctl --user -u {unit}");
+    Ok(())
+}
+
+pub(super) fn start() -> Result<()> {
+    ctl(&["start", WORKER])
+}
+
+pub(super) fn status(state: &Path, unit: &str) -> Result<String> {
+    if !installed(state, unit)? {
+        return Ok("foreground mode".into());
+    }
+    ctl(&["is-enabled", unit])?;
+    ctl(&["is-active", unit])?;
+    ensure!(linger()?, "{unit} active but linger is off. Ask an administrator to enable linger for this user");
+    Ok(format!("{unit} enabled and active, linger on"))
+}
+
+pub(super) fn uninstall(state: &Path, disable_linger: bool) -> Result<()> {
+    let marker = state.join("cluster/enabled-linger");
+    ensure!(!disable_linger || marker.try_exists()?, "Podly has no record of enabling linger for this account");
+    for unit in [WORKER, SERVER] {
+        if installed(state, unit)? {
+            ctl(&["disable", "--now", unit])?;
+            fs::remove_file(unit_path(unit)?)?;
+            ctl(&["daemon-reload"])?;
+            println!("Removed {unit}. Podly kept the local data and settings.");
+        }
+    }
+    if disable_linger {
+        change_linger("disable-linger")?;
+        fs::remove_file(marker)?;
+    } else if marker.try_exists()? {
+        println!("Linger remains on. To undo Podly’s change, run podly cluster uninstall-services --disable-linger.");
+    }
+    Ok(())
+}
+
+#[test]
+fn literal_service_arguments() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let text = contents(dir.path(), SERVER, &["a%h $NAME", r#"a"b\c"#])?;
+    assert!(text.contains("ExecStart=:"));
+    assert!(text.contains(r#""a%%h $NAME" "a\"b\\c""#));
+    assert!(quoted("foo\nExecStart=bar").is_err());
+    Ok(())
+}

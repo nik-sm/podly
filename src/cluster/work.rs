@@ -52,9 +52,12 @@ fn lock_file(dir: &Path) -> Result<File> {
 }
 
 /// Keep the lock through the last delivery and closure of the journal.
-pub(super) fn running(dir: &Path) -> Result<File> {
+pub(super) fn running(dir: &Path, explicit: bool) -> Result<File> {
     let lock = lock_file(dir)?;
     lock.try_lock().context("a worker is already running")?;
+    if !explicit {
+        return Ok(lock);
+    }
     for request in ["cancel", "drain"] {
         match fs::remove_file(dir.join(request)) {
             Ok(()) => {}

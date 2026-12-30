@@ -30,6 +30,12 @@ use crate::{
 
 #[derive(Debug, clap::Subcommand)]
 pub enum ClusterCommand {
+    /// Check connectivity, storage, Podman, images and service readiness
+    Doctor {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Build an image inside podly run --cluster. Workers fetch missing layers on demand.
     ///
     /// Podly prints the immutable ID after a successful upload. A failed build
@@ -69,6 +75,9 @@ pub enum ClusterCommand {
   podly cluster invite | podly cluster join --name oak"
     )]
     Init {
+        /// Install the server as a systemd user service and enable linger for this account
+        #[arg(long)]
+        install_services: bool,
         /// Local image to pin for jobs without --image
         #[arg(long, default_value = "localhost/podly-base")]
         image: String,
@@ -90,6 +99,9 @@ pub enum ClusterCommand {
     /// works for ten minutes on any number of machines. Podly saves a separate
     /// credential on each machine. Use podly worker start on later runs.
     Join {
+        /// Install the worker as a systemd user service. Use --save with new worker settings.
+        #[arg(long, conflicts_with = "no_start")]
+        install_services: bool,
         /// Register this machine without starting the worker
         #[arg(long)]
         no_start: bool,
@@ -104,6 +116,12 @@ pub enum ClusterCommand {
         /// Local path of the shared folder that the server uses
         #[arg(long, value_name = "DIR")]
         shared_data: Option<PathBuf>,
+    },
+    /// Stop and remove both local Podly services. Keep job records and worker settings.
+    UninstallServices {
+        /// Undo linger if Podly enabled it. This affects every user service on this account.
+        #[arg(long)]
+        disable_linger: bool,
     },
     /// Remove a machine that is gone for good
     Remove {
@@ -396,6 +414,12 @@ pub enum ConfigCommand {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum WorkerCommand {
+    /// Check connectivity, storage, Podman, images and service readiness
+    Doctor {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Start this worker in the foreground. A terminal interrupt leaves jobs running.
     #[command(visible_alias = "start")]
     Run {
@@ -414,6 +438,9 @@ pub enum WorkerCommand {
         #[arg(long)]
         wait: bool,
     },
+    /// Automatic start. Preserve a prior drain or cancel request.
+    #[command(hide = true)]
+    Service,
     /// Runs one job for the worker
     #[command(hide = true)]
     JobHelper {
@@ -438,18 +465,51 @@ pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
     }
     let client = folder(state, "client")?;
     match command {
-        ClusterCommand::Init { listen, shared_data, image } => {
-            start_server(&folder(state, "server")?, &client, &listen, env, shared_data.as_deref(), &image)?
+        ClusterCommand::Doctor { json } => return doctor::run(state, false, json),
+        ClusterCommand::UninstallServices { disable_linger } => services::uninstall(state, disable_linger)?,
+        ClusterCommand::Init { listen, shared_data, image, install_services } => {
+            let server = folder(state, "server")?;
+            if install_services {
+                super::store::local(&server)?;
+                super::images::local(&image)?;
+                Volume::server(&server, shared_data.as_deref())?;
+                services::install(
+                    state,
+                    services::SERVER,
+                    &["cluster", "init", "--listen", &listen, "--image", &image],
+                )?;
+                let began = Instant::now();
+                while !Client::open(&client).is_ok_and(|mut c| c.workers().is_ok()) {
+                    ensure!(
+                        began.elapsed() < Duration::from_secs(15),
+                        "server did not start. Check journalctl --user -u podly-server"
+                    );
+                    thread::sleep(Duration::from_millis(100));
+                }
+            } else {
+                start_server(&server, &client, &listen, env, shared_data.as_deref(), &image)?
+            }
         }
-        ClusterCommand::Join { name, shared_data, no_start, offer, save } => {
+        ClusterCommand::Join { name, shared_data, no_start, offer, save, install_services } => {
             let dir = folder(state, "worker")?;
+            if (install_services || no_start) && !save && offer != Default::default() {
+                bail!(
+                    "these worker options cannot apply to a foreground run. Repeat podly cluster join with --save to remember them"
+                );
+            }
             join(&dir, &client, &name.unwrap_or_else(|| env.hostname()), shared_data.as_deref())?;
-            if !no_start {
+            if !no_start && !install_services {
                 worker(WorkerCommand::Run { offer, save }, state)?;
-            } else if save {
+            } else if save || install_services {
                 let offer = offer.resolve(&dir)?;
                 offer.capacity()?;
-                offer.save(&dir)?;
+                if save {
+                    offer.save(&dir)?;
+                }
+                if install_services {
+                    drop(super::work::running(&dir, true)?);
+                    services::install(state, services::WORKER, &["worker", "service"])?;
+                }
             }
         }
         command => return Client::open(&client)?.run(command),
@@ -459,21 +519,45 @@ pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
 
 pub fn worker(command: WorkerCommand, state: &Path) -> Result<()> {
     match command {
+        WorkerCommand::Doctor { json } => {
+            ensure!(doctor::run(state, true, json)? == 0, "worker checks failed");
+            Ok(())
+        }
         WorkerCommand::JobHelper { folder, args } => container::help(&folder, &args, &crate::cli::install_stop_flag()),
         WorkerCommand::Stop { drain, wait } => super::work::stop(&folder(state, "worker")?, drain, wait),
+        WorkerCommand::Service => run_worker(state, Default::default(), false, false),
         WorkerCommand::Run { offer, save } => {
-            let program = PathBuf::from("/proc/self/exe");
-            let dir = folder(state, "worker")?;
-            let _running = super::work::running(&dir)?;
-            let offer = offer.resolve(&dir)?;
-            let mut worker = super::work::Worker::open(&dir, offer.image(), program, &offer)?;
-            worker.check()?;
-            if save {
-                offer.save(&dir)?;
+            if services::installed(state, services::WORKER)? {
+                ensure!(
+                    save || offer == Default::default(),
+                    "use --save to change worker settings for the installed service"
+                );
+                let dir = folder(state, "worker")?;
+                let _lock = super::work::running(&dir, true)?;
+                if save {
+                    let offer = offer.resolve(&dir)?;
+                    offer.capacity()?;
+                    offer.save(&dir)?;
+                }
+                drop(_lock);
+                return services::start();
             }
-            worker.run(&dir, &crate::cli::install_stop_flag())
+            run_worker(state, offer, save, true)
         }
     }
+}
+
+fn run_worker(state: &Path, offer: super::resources::Offer, save: bool, explicit: bool) -> Result<()> {
+    let program = PathBuf::from("/proc/self/exe");
+    let dir = folder(state, "worker")?;
+    let _running = super::work::running(&dir, explicit)?;
+    let offer = offer.resolve(&dir)?;
+    let mut worker = super::work::Worker::open(&dir, offer.image(), program, &offer)?;
+    worker.check()?;
+    if save {
+        offer.save(&dir)?;
+    }
+    worker.run(&dir, &crate::cli::install_stop_flag())
 }
 
 fn start_server(
@@ -564,6 +648,7 @@ fn join(worker: &Path, client: &Path, name: &str, shared: Option<&Path>) -> Resu
     }
     Volume::save(&file, &volume)?;
     journal.joined(&member)?;
+    Volume::save(&worker.join("current-volume.json"), &volume)?;
     // On the server's own machine, the user can do more than this member.
     if !Client::open(client).is_ok_and(|known| known.0.server == server) {
         save(client, &member)?;
@@ -724,7 +809,12 @@ impl Client {
                     print_lines(&self.status(all)?, false, json)?;
                 }
             }
-            ClusterCommand::Init { .. } | ClusterCommand::Join { .. } => bail!("not a request"),
+            ClusterCommand::Doctor { .. }
+            | ClusterCommand::UninstallServices { .. }
+            | ClusterCommand::Init { .. }
+            | ClusterCommand::Join { .. } => {
+                bail!("not a request")
+            }
         }
         Ok(0)
     }
@@ -1114,7 +1204,9 @@ impl Client {
 }
 
 mod build;
+mod doctor;
 mod inspect;
+mod services;
 use inspect::{print_lines, print_workers};
 
 fn find_results(job: &str, results: Option<Results>, workers: &[Worker], had: Option<&str>) -> ResultsLine {
