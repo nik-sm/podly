@@ -20,6 +20,7 @@ pub mod link;
 mod names;
 pub mod placement;
 mod resources;
+pub mod runtime;
 pub mod serve;
 mod server;
 pub mod sources;

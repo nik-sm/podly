@@ -408,6 +408,7 @@ impl Service {
                 let _using = self.using.read();
                 let mut settings: Spec = serde_json::from_str(&spec).context("cannot understand the job")?;
                 settings.resources.check()?;
+                settings.runtime.check()?;
                 if let Some(input) = &settings.input
                     && self.files.complete(input)?.is_none()
                 {
@@ -937,20 +938,7 @@ mod tests {
     }
 
     fn spec(input: Option<Content>) -> String {
-        serde_json::to_string(&Spec {
-            replaces: None,
-            name: None,
-            env: Default::default(),
-            required: vec![],
-            after: vec![],
-            bash: false,
-            resources: Default::default(),
-            shared_output_gb: None,
-            script: String::new(),
-            timeout: Some(1),
-            input,
-        })
-        .unwrap()
+        serde_json::to_string(&Spec { timeout: Some(1), input, ..Default::default() }).unwrap()
     }
 
     #[test]

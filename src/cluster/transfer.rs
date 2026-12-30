@@ -267,20 +267,7 @@ mod tests {
         };
         let files = Files::open(&dir.path().join("files"), false).unwrap();
         let input = Some(Content { hash: "0".repeat(64), size: 1 });
-        let spec = serde_json::to_string(&Spec {
-            replaces: None,
-            name: None,
-            env: Default::default(),
-            required: vec![],
-            after: vec![],
-            bash: false,
-            resources: Default::default(),
-            shared_output_gb: None,
-            script: String::new(),
-            timeout: Some(1),
-            input,
-        })
-        .unwrap();
+        let spec = serde_json::to_string(&Spec { timeout: Some(1), input, ..Default::default() }).unwrap();
         let job = Job {
             devices: vec![],
             id: "job".into(),

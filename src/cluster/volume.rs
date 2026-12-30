@@ -17,7 +17,7 @@ const MARKER: &str = ".podly-volume";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Volume {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     pub id: String,
 }
 

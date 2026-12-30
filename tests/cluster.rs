@@ -1299,3 +1299,55 @@ fn unmatched_submissions_fail_unless_forced_and_busy_workers_still_match() {
     );
     lab.run("s1", &["cluster", "submit", "--cmd", "true", "--wait"]);
 }
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn direct_tools_receive_literal_arguments_and_only_podly_managed_mounts() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let id = lab.id("entry");
+    for bad in ["/etc:/secrets", "input:/job", "tmp:/proc", "output:/data:ro"] {
+        assert!(!lab.ask("s1", &["cluster", "submit", "--mount", bad, "--cmd", "true"]).status.success());
+    }
+    let file = lab.path("file");
+    fs::write(&file, "contents").unwrap();
+    lab.run(
+        "s1",
+        &[
+            "cluster",
+            "submit",
+            "--force",
+            "--id",
+            &id,
+            "--entrypoint",
+            "/bin/sh",
+            "--mount",
+            "input:/src",
+            "--input",
+            file.to_str().unwrap(),
+            "--mount",
+            "output:/out",
+            "--mount",
+            "tmp:/scratch",
+            "--shm-size",
+            "96m",
+            "--env",
+            "LABEL=hello world",
+            "--",
+            "-c",
+            r#"set -eu
+        test "$(cat /src/file)" = contents
+        test "$(df -k /dev/shm | tail -1 | awk '{print $2}')" = 98304
+        echo "$LABEL $1 $2" >/scratch/item
+        cp /scratch/item /out/item"#,
+            "sh",
+            "--privileged",
+            "$HOME",
+        ],
+    );
+    let out = lab.collect("s1", "entry", "results");
+    assert!(out.status.success(), "{out:?}: {}", lab.run("s1", &["cluster", "logs", "--stderr", &id]));
+    assert_eq!(fs::read_to_string(lab.path("results/item")).unwrap(), "hello world --privileged $HOME\n");
+}

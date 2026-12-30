@@ -67,10 +67,12 @@ pub enum ClusterCommand {
     /// `worktree/`. What it writes to `output/` comes back to the server.
     /// Each job reserves 1 CPU and 4 GB RAM by default. Use --cpus and
     /// --ram-gb for parallel builds and larger computations.
-    #[command(group(clap::ArgGroup::new("source").required(true).args(["script","cmd"])))]
+    #[command(group(clap::ArgGroup::new("source").required(true).args(["script","cmd","entrypoint","image_entrypoint"])))]
     #[command(after_help = "Examples:
   podly cluster submit --cmd 'echo hello'
   podly cluster submit --input data.csv ./run.py
+  podly cluster submit --entrypoint /usr/bin/printf -- '%s' hello
+  podly cluster submit --image-entrypoint -- --version
   printf 'echo hello\\n' | podly cluster submit -
 
 Podly sends ./run.py as input/run.py and runs ./input/run.py in the job container.
@@ -265,9 +267,24 @@ pub struct Submission {
     after: Vec<super::after::After>,
     #[command(flatten)]
     resources: ResourceOptions,
+    /// Run a program directly without a shell. Put arguments after --
+    #[arg(long, value_name = "PATH")]
+    entrypoint: Option<String>,
+    /// Use the image's default entrypoint. Put arguments after --
+    #[arg(long)]
+    image_entrypoint: bool,
+    /// Also mount input, worktree, output, tmp, shared/data, shared/output or shared-output at a container path
+    #[arg(long = "mount", value_name = "SOURCE:/PATH")]
+    mounts: Vec<String>,
+    /// Private /dev/shm size, for example 512m or 2g
+    #[arg(long, value_name = "SIZE")]
+    shm_size: Option<String>,
     /// Executable script to send, or - to read shell commands from standard input
     #[arg(value_name = "SCRIPT")]
     script: Option<PathBuf>,
+    /// Arguments passed literally to the program
+    #[arg(last = true, value_name = "ARG")]
+    arguments: Vec<String>,
     /// Shell command or script text
     #[arg(long, value_name = "COMMAND", allow_hyphen_values = true)]
     cmd: Option<String>,
@@ -670,6 +687,30 @@ impl Client {
         if let Some(name) = options.name {
             spec.name = Some(name);
         }
+        if !options.mounts.is_empty() {
+            spec.runtime.mounts = options.mounts;
+        }
+        if options.shm_size.is_some() {
+            spec.runtime.shm_size = options.shm_size;
+        }
+        let direct = options.entrypoint.is_some() || options.image_entrypoint;
+        if direct {
+            ensure!(
+                !(options.image_entrypoint && options.entrypoint.is_some())
+                    && options.cmd.is_none()
+                    && options.script.is_none(),
+                "select a single command or entrypoint"
+            );
+            spec.bash = false;
+            spec.script.clear();
+            spec.runtime.direct = Some(super::runtime::Direct { program: options.entrypoint, args: options.arguments });
+        } else {
+            ensure!(options.arguments.is_empty(), "arguments after -- need --entrypoint or --image-entrypoint");
+            if options.cmd.is_some() || options.script.is_some() {
+                spec.runtime.direct = None;
+            }
+        }
+        spec.runtime.check()?;
         match (options.cmd, options.script) {
             (Some(cmd), None) => {
                 spec.bash = true;
@@ -686,7 +727,7 @@ impl Client {
                     spec.name = path.file_stem().and_then(|n| n.to_str()).map(str::to_owned);
                 }
             }
-            (None, None) if spec.replaces.is_some() => {}
+            (None, None) if direct || spec.replaces.is_some() => {}
             _ => bail!("submit a script or use --cmd"),
         }
         if spec.name.is_none() {

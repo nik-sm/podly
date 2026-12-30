@@ -38,6 +38,8 @@ pub(super) const LONGEST_OUTPUT: usize = 64 << 20;
 pub struct Spec {
     pub script: String,
     #[serde(default)]
+    pub runtime: super::runtime::Runtime,
+    #[serde(default)]
     pub replaces: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
@@ -83,7 +85,7 @@ pub struct Containers {
 /// A job that is ready to start, with its lock.
 pub struct Prepared {
     lock: File,
-    options: Vec<String>,
+    args: Vec<String>,
 }
 
 pub fn check_variable(key: &str) -> Result<()> {
@@ -134,6 +136,7 @@ impl Containers {
         if let Some((files, tree)) = input {
             files.unpack(tree, &folder.join("files"))?;
         }
+        spec.runtime.check()?;
         let mut guard = self.volume.as_ref().map(|v| v.prepare(&job.id, &job.server)).transpose()?.unwrap_or_default();
         for (key, value) in &spec.env {
             check_variable(key)?;
@@ -162,7 +165,15 @@ impl Containers {
         for id in &job.devices {
             options.push(format!("--device=nvidia.com/gpu={id}"));
         }
-        Ok(Prepared { lock, options })
+        options.extend(spec.runtime.options(&folder, self.volume.as_ref(), &job.id)?);
+        let mut args = run_args(&job.id, &folder, &self.image, self.volume.as_ref(), spec.runtime.direct.as_ref())?;
+        if spec.runtime.direct.is_some() {
+            for (key, value) in &spec.env {
+                options.push(format!("--env={key}={value}"));
+            }
+        }
+        args.splice(1..1, options);
+        Ok(Prepared { lock, args })
     }
 
     /// Start a job, and use up the permit. Whatever goes wrong from here on,
@@ -170,12 +181,10 @@ impl Containers {
     pub fn launch(&self, permit: Permit, prepared: Prepared) -> Result<Child> {
         let Permit { job: id } = permit;
         let folder = self.job(&id);
-        let mut args = run_args(&id, &folder, &self.image, self.volume.as_ref())?;
-        args.splice(1..1, prepared.options);
         Command::new(&self.podly)
             .args(["worker", "job-helper"])
             .arg(&folder)
-            .args(args)
+            .args(prepared.args)
             .stdin(prepared.lock)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -227,17 +236,10 @@ impl Containers {
     pub fn check(&self) -> Result<()> {
         let id = format!("check-{}", super::digest(super::secret()?.as_bytes()));
         let spec = serde_json::to_string(&Spec {
-            replaces: None,
-            name: None,
-            env: Default::default(),
-            required: vec![],
-            after: vec![],
-            bash: false,
-            shared_output_gb: None,
             resources: super::placement::Request { ram_gb: 1, ..Default::default() },
             script: if self.enforced { format!("{LIMIT_CHECK}\n{CHECK}") } else { CHECK.into() },
             timeout: Some(60),
-            input: None,
+            ..Default::default()
         })?;
         let job = Job {
             devices: vec![],
@@ -339,9 +341,15 @@ impl Stream {
     }
 }
 
-/// The whole command. Only the ID comes from outside, and it has been checked.
-/// The script reaches the container as a file.
-fn run_args(id: &str, folder: &Path, image: &str, volume: Option<&Volume>) -> Result<Vec<String>> {
+/// Scripts reach the container as files. Direct arguments come after the
+/// image, where Podman cannot interpret them as its own options.
+fn run_args(
+    id: &str,
+    folder: &Path,
+    image: &str,
+    volume: Option<&Volume>,
+    direct: Option<&super::runtime::Direct>,
+) -> Result<Vec<String>> {
     let owner = fs::metadata(folder)?;
     let folder = folder.to_str().filter(|path| !path.contains(':')).context("the worker's folder has an odd name")?;
     ensure!(!image.starts_with('-'), "invalid image");
@@ -359,7 +367,6 @@ fn run_args(id: &str, folder: &Path, image: &str, volume: Option<&Volume>) -> Re
         "--userns=keep-id",
         "--workdir=/job",
         "--env=HOME=/job",
-        "--entrypoint=sh",
     ]
     .map(String::from)
     .into();
@@ -372,7 +379,20 @@ fn run_args(id: &str, folder: &Path, image: &str, volume: Option<&Volume>) -> Re
     if let Some(volume) = volume {
         args.extend(volume.mounts(id));
     }
-    args.extend([image.into(), "/job/script".into()]);
+    if let Some(command) = direct {
+        if let Some(path) = &command.program {
+            args.push(format!("--entrypoint={}", serde_json::to_string(&[path])?));
+        }
+        if let Some(volume) = volume {
+            // A shell-free image cannot run the script's mount guard. Require
+            // the job-specific owner marker as a bind source at container creation.
+            args.push(format!("--volume={}/.podly-owners/{id}:/job/.shared-owner:ro", volume.path.display()));
+        }
+        args.push(image.into());
+        args.extend(command.args.iter().cloned());
+    } else {
+        args.extend(["--entrypoint=sh".into(), image.into(), "/job/script".into()]);
+    }
     Ok(args)
 }
 
@@ -534,16 +554,16 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let folder = dir.path().join("brisk-fern-1");
         fs::create_dir(&folder)?;
-        let args = run_args("brisk-fern-1", &folder, "image", None)?;
+        let args = run_args("brisk-fern-1", &folder, "image", None, None)?;
         for needed in ["--network=none", "--read-only", "--cap-drop=all", "--security-opt=no-new-privileges"] {
             assert!(args.iter().any(|arg| arg == needed), "{needed}");
         }
         assert!(args.ends_with(&["image".into(), "/job/script".into()]));
         assert_eq!(args.iter().filter(|arg| arg.contains("brisk-fern-1")).count(), 2, "its name and its folder");
-        assert!(run_args("a", &folder, "--privileged", None).is_err());
+        assert!(run_args("a", &folder, "--privileged", None, None).is_err());
         let odd = dir.path().join("a:b");
         fs::create_dir(&odd)?;
-        assert!(run_args("a", &odd, "image", None).is_err(), "Podman would read this as two folders");
+        assert!(run_args("a", &odd, "image", None, None).is_err(), "Podman would read this as two folders");
         Ok(())
     }
 }
