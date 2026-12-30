@@ -367,17 +367,17 @@ pub struct Submission {
     /// Check local files and worker eligibility without uploading or queuing
     #[arg(long,conflicts_with_all=["wait","collect"])]
     dry_run: bool,
-    /// Wait for the job to end and report its status
-    #[arg(long, conflicts_with = "collect")]
+    /// Print the ID to stderr and the final status to stdout. Use --quiet for just the ID on stdout.
+    #[arg(long, conflicts_with = "collect", group = "waiting")]
     wait: bool,
-    /// Maximum client wait. The job keeps running.
-    #[arg(long,requires="wait",value_name="TIME",value_parser=seconds)]
+    /// Limit the client wait, including result downloads with --collect. Exit 124 and leave the job running.
+    #[arg(long,requires="waiting",value_name="TIME",value_parser=seconds)]
     timeout: Option<u32>,
     /// Print JSON
     #[arg(long)]
     json: bool,
-    /// Print only the ID (already the default)
-    #[arg(long, short = 'q')]
+    /// Print only the ID on stdout, even with --wait
+    #[arg(long, short = 'q', conflicts_with_all=["json","dry_run"])]
     quiet: bool,
     /// Wait for success. Optionally copy output/PATH to input/NAME (repeatable).
     #[arg(long, value_name = "ID[/PATH[:NAME]]")]
@@ -415,7 +415,7 @@ pub struct Submission {
     #[arg(long, value_name = "PATH", requires = "worktree")]
     exclude: Vec<PathBuf>,
     /// Wait for the end of the job, and put its results into this new folder
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", group = "waiting")]
     collect: Option<PathBuf>,
     /// End the job after a duration such as 90s, 30m, 4h or 2d. Jobs have no time limit by default
     #[arg(long, value_name = "TIME",value_parser=seconds)]
@@ -815,7 +815,7 @@ impl Client {
             ClusterCommand::Collect { job, folder, only } => {
                 let folder = folder.unwrap_or_else(|| PathBuf::from(&job));
                 is_new(&folder)?;
-                return self.collect(&job, &folder, &only);
+                return self.collect(&job, &folder, &only, None, false);
             }
             ClusterCommand::Cleanup { mut jobs, dry_run, clean_shared_output, logs, json, yes, older_than } => {
                 if let Some(age) = older_than {
@@ -909,7 +909,7 @@ impl Client {
             ClusterCommand::Logs { job, stderr, follow, tail } => {
                 self.logs(&job, if stderr { Stream::Stderr } else { Stream::Stdout }, follow, tail)?;
             }
-            ClusterCommand::Wait { jobs, any, timeout, json } => return self.wait(jobs, any, timeout, json),
+            ClusterCommand::Wait { jobs, any, timeout, json } => return self.wait(jobs, any, timeout, json, false),
             ClusterCommand::Dashboard { interval } => dashboard::run(self, interval)?,
             ClusterCommand::Workers { json } => print_workers(self.workers()?, json)?,
             ClusterCommand::Status { json, job, all } => {
@@ -1108,18 +1108,24 @@ impl Client {
         }
         self.submit(&id, spec, capture)?;
         drop(command);
-        if options.wait {
-            eprintln!("{id}");
-            return self.wait(vec![id], false, options.timeout, options.json);
-        }
-        if options.json {
+        if options.wait || options.collect.is_some() && options.json {
+            if options.quiet {
+                println!("{id}");
+                stdout().flush()?;
+            } else {
+                eprintln!("{id}");
+            }
+        } else if options.json {
             println!("{}", serde_json::to_string(&Response { id: id.clone(), error: None })?);
         } else {
             println!("{id}");
         }
+        if options.wait {
+            return self.wait(vec![id], false, options.timeout, options.json, options.quiet);
+        }
         if let Some(folder) = options.collect {
             stdout().flush()?;
-            return self.collect(&id, &folder, &[]);
+            return self.collect(&id, &folder, &[], options.timeout, options.json);
         }
         Ok(0)
     }
@@ -1197,12 +1203,47 @@ impl Client {
         Ok(())
     }
 
-    /// Returns the exit code of the program.
-    fn collect(&mut self, id: &str, folder: &Path, only: &[String]) -> Result<i32> {
+    /// Bound a read even if a server stops replying. Only the foreground
+    /// thread writes files or publishes the destination directory.
+    fn read_until(&mut self, request: Request, deadline: Option<Instant>) -> Result<(Reply, Vec<u8>)> {
+        let Some(end) = deadline else { return self.ask(&request) };
+        let mut reader = Client(self.0.clone());
+        let (send, recv) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = send.send(reader.ask(&request));
+        });
+        recv.recv_timeout(end.saturating_duration_since(Instant::now()))?
+    }
+
+    fn collect(&mut self, id: &str, folder: &Path, only: &[String], timeout: Option<u32>, json: bool) -> Result<i32> {
+        let deadline = timeout.map(|s| Instant::now() + Duration::from_secs(s.into()));
+        match self.collect_until(id, folder, only, deadline, json) {
+            Err(_) if deadline.is_some_and(|end| Instant::now() >= end) => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&Response { id: id.into(), error: Some("collection timed out".into()) })?
+                    );
+                }
+                eprintln!("Collection timed out. The job is unchanged.");
+                Ok(124)
+            }
+            result => result,
+        }
+    }
+
+    fn collect_until(
+        &mut self,
+        id: &str,
+        folder: &Path,
+        only: &[String],
+        deadline: Option<Instant>,
+        json: bool,
+    ) -> Result<i32> {
         let mut told = String::new();
-        let (outcome, results) = loop {
+        let (outcome, results, line) = loop {
             let Reply::List { jobs, results, workers, names, pending, .. } =
-                self.ask(&Request::Look { job: id.into() })?.0
+                self.read_until(Request::Look { job: id.into() }, deadline)?.0
             else {
                 bail!("unexpected answer")
             };
@@ -1217,7 +1258,9 @@ impl Client {
                 bail!("job {id} never started. {}", end.reason);
             }
             if let (Some(outcome), Some(results)) = (outcome, &results) {
-                break (outcome, results.clone());
+                let mut line = self.describe(job, Some(results.clone()), &workers, &names);
+                line.details = None;
+                break (outcome, results.clone(), line);
             }
             let line = self.describe(job, results, &workers, &names);
             ensure!(line.state != "lost", "job {id} is lost, {}", line.reason);
@@ -1230,11 +1273,16 @@ impl Client {
                 notice(format_args!("job {id}: {text}"));
                 told = text;
             }
-            thread::sleep(Duration::from_millis(500));
+            let pause = Duration::from_millis(500);
+            thread::sleep(deadline.map_or(pause, |end| end.saturating_duration_since(Instant::now()).min(pause)));
+            ensure!(deadline.is_none_or(|end| Instant::now() < end), "collection timed out");
         };
         ensure!(results.problem != super::server::LOST_RESULTS, "job {id}: {}", results.problem);
         let list = results.list.with_context(|| format!("the files of job {id} are deleted"))?;
-        self.fetch(&list, folder, only)?;
+        self.fetch(&list, folder, only, deadline)?;
+        if json {
+            print_lines(&[line], true, true)?;
+        }
         if !results.problem.is_empty() {
             notice(format_args!("job {id}: {}", results.problem));
         }
@@ -1245,7 +1293,7 @@ impl Client {
     }
 
     /// Get files from the server into a new folder, which appears when it is complete.
-    fn fetch(&mut self, list: &Content, folder: &Path, only: &[String]) -> Result<()> {
+    fn fetch(&mut self, list: &Content, folder: &Path, only: &[String], deadline: Option<Instant>) -> Result<()> {
         let parent = folder.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
         fs::create_dir_all(parent)?;
         let new = tempfile::Builder::new().prefix(".podly-").tempdir_in(parent)?;
@@ -1256,7 +1304,7 @@ impl Client {
             let mut progress = Progress::new("getting", left);
             download(
                 wanted,
-                |parts| Ok(call(&mut self.0, &Request::Get(parts), &[])?.1),
+                |parts| Ok(self.read_until(Request::Get(parts), deadline)?.1),
                 |part, bytes| {
                     left -= bytes.len() as u64;
                     progress.left(left);
@@ -1284,6 +1332,7 @@ impl Client {
         let results = new.path().join("results");
         fs::create_dir(&results)?;
         store.move_out(&tree, &results)?;
+        ensure!(deadline.is_none_or(|end| Instant::now() < end), "collection timed out");
         is_new(folder)?;
         fs::rename(&results, folder).with_context(|| format!("cannot create {}", folder.display()))
     }

@@ -1365,6 +1365,44 @@ fn inspect_worker_and_follow_a_real_job_after_the_client_times_out() {
 
 #[test]
 #[ignore = "requires rootless Podman and the podly base image"]
+fn collecting_respects_the_deadline_and_prints_one_machine_readable_result() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let folder = lab.path("unpublished");
+    let out = lab.ask(
+        "s1",
+        &[
+            "cluster",
+            "submit",
+            "--force",
+            "--collect",
+            folder.to_str().unwrap(),
+            "--timeout",
+            "1s",
+            "--cmd",
+            "sleep 3; echo ok >output/file",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    assert!(!folder.exists());
+    let id = std::str::from_utf8(&out.stdout).unwrap().trim();
+    assert!(lab.ask("s1", &["cluster", "collect", id, folder.to_str().unwrap()]).status.success());
+    assert_eq!(fs::read(folder.join("file")).unwrap(), b"ok\n");
+    let other = lab.path("failed");
+    let out = lab.ask("s1", &["cluster", "submit", "--json", "--collect", other.to_str().unwrap(), "--cmd", "exit 13"]);
+    assert_eq!(out.status.code(), Some(1));
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["exit_code"], 13);
+    assert_eq!(result["state"], "failed");
+    let id = lab.run("s1", &["cluster", "submit", "--wait", "--quiet", "--cmd", "true"]);
+    assert_eq!(id.split_whitespace().count(), 1);
+    lab.run("s1", &["cluster", "status", &id]);
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
 fn explicit_stop_cancels_and_drain_finishes_without_taking_another_job() {
     let mut lab = Lab::new();
     lab.serve("s1", "");

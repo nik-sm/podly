@@ -67,7 +67,14 @@ impl Client {
         Ok(line)
     }
 
-    pub(super) fn wait(&mut self, jobs: Vec<String>, any: bool, timeout: Option<u32>, json: bool) -> Result<i32> {
+    pub(super) fn wait(
+        &mut self,
+        jobs: Vec<String>,
+        any: bool,
+        timeout: Option<u32>,
+        json: bool,
+        quiet: bool,
+    ) -> Result<i32> {
         let began = Instant::now();
         let mut lines: Vec<Line> = Vec::new();
         let mut no_worker = HashMap::new();
@@ -132,7 +139,9 @@ impl Client {
         if code == 124 && !json {
             eprintln!("Wait timed out. The jobs are unchanged.");
         }
-        print_lines(&lines, jobs.len() == 1, json)?;
+        if !quiet {
+            print_lines(&lines, jobs.len() == 1, json)?;
+        }
         Ok(code)
     }
 
