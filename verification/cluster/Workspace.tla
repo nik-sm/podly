@@ -1,36 +1,51 @@
 ----------------------------- MODULE Workspace -----------------------------
 \* Three attempts using one worktree. Job 3 uses a different image.
-EXTENDS Naturals, FiniteSets
+EXTENDS Naturals
 CONSTANT Fault
-VARIABLES phase, host, latest, saved, stale
-vars == <<phase,host,latest,saved,stale>>
+VARIABLES phase, host, latest, saved, stale, overlap
+vars == <<phase,host,latest,saved,stale,overlap>>
 Jobs == 1..3
 Hosts == 1..2
-Active == {j \in Jobs : phase[j] \in {"active","partial","recovered"}}
+Active == {j \in Jobs : phase[j] \in {"granted","active","partial","recovered"}}
 Init ==
     /\ phase = [j \in Jobs |-> "waiting"]
     /\ host = [j \in Jobs |-> 0]
     /\ latest = 0 /\ saved = [h \in Hosts |-> 0]
-    /\ stale = FALSE
+    /\ stale = FALSE /\ overlap = FALSE
 Compatible(x,y) == (x = 3) = (y = 3)
+\* A durable grant can outlive removal even before journal acceptance.
+Advance(j,from,to) ==
+    /\ phase[j] = from
+    /\ phase' = [phase EXCEPT ![j] = to]
+    /\ UNCHANGED <<host,latest,saved,stale,overlap>>
+Local(j) ==
+    \/ Advance(j,"granted","active")
+    \/ Advance(j,"granted","missingGrant")
+    \/ Advance(j,"active","missing")
+    \/ Advance(j,"missingGrant","granted")
+    \/ Advance(j,"missing","active")
 Recover(j) ==
     /\ phase[j] = "active"
     \* The open job's workspace key can arrive before the full journal entry.
     /\ phase' = [phase EXCEPT ![j] = "partial"]
     \* A replacement server has no trusted build history for reuse.
-    /\ latest' = 0 /\ UNCHANGED <<host,saved,stale>>
-Details(j) ==
-    /\ phase[j] = "partial"
-    /\ phase' = [phase EXCEPT ![j] = "recovered"]
-    /\ UNCHANGED <<host,latest,saved,stale>>
+    /\ latest' = 0 /\ UNCHANGED <<host,saved,stale,overlap>>
+Ignored(j) ==
+    \/ Fault = "overlap"
+    \/ Fault = "partial" /\ phase[j] = "partial"
+    \/ Fault = "forgetRecovered" /\ phase[j] = "recovered"
+    \/ Fault = "rejoin" /\ phase[j] = "active" /\ latest # 0 /\ latest # j
+    \/ Fault = "journal" /\ phase[j] = "granted" /\ latest # 0 /\ latest # j
 Grant(j,h) ==
     LET prev == saved[h]
         ok == prev # 0 /\ prev = latest /\ Compatible(j,prev)
         use == ok \/ (prev # 0 /\ Fault = "reuse")
-    IN /\ phase[j] = "waiting" /\ (Active = {} \/ Fault = "overlap"
-             \/ (Fault = "partial" /\ \E k \in Active : phase[k] = "partial")
-             \/ (Fault = "forgetRecovered" /\ \E k \in Active : phase[k] = "recovered"))
-       /\ phase' = [phase EXCEPT ![j] = "active"]
+    IN /\ phase[j] = "waiting"
+       /\ \A k \in Jobs : host[k] = h => phase[k] \notin {"missing","missingGrant"}
+       /\ \A k \in Active : Ignored(k)
+       \* Rejoin can reveal overlapping builds. Never grant a third one.
+       /\ overlap' = (Active # {})
+       /\ phase' = [phase EXCEPT ![j] = "granted"]
        /\ host' = [host EXCEPT ![j] = h]
        /\ saved' = [saved EXCEPT ![h] = 0]
        /\ stale' = use /\ ~ok
@@ -40,10 +55,10 @@ End(j) ==
     /\ \E outcome \in {"ok","failed","lost"} :
         /\ phase' = [phase EXCEPT ![j] = outcome]
         /\ saved' = [saved EXCEPT ![host[j]] = IF outcome = "ok" \/ Fault = "failed" THEN j ELSE 0]
-    /\ UNCHANGED <<host,latest,stale>>
-Next == \E j \in Jobs : (\E h \in Hosts : Grant(j,h)) \/ End(j) \/ Recover(j) \/ Details(j)
+    /\ UNCHANGED <<host,latest,stale,overlap>>
+Next == \E j \in Jobs : (\E h \in Hosts : Grant(j,h)) \/ End(j) \/ Local(j) \/ Recover(j)
+                        \/ Advance(j,"partial","recovered")
 Spec == Init /\ [][Next]_vars
-Private == Cardinality(Active) <= 1
 Fresh == ~stale /\ (\A h \in Hosts : saved[h] # 0 => phase[saved[h]] = "ok")
-Safe == Private /\ Fresh
+Safe == ~overlap /\ Fresh
 =============================================================================
