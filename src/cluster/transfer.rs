@@ -249,7 +249,15 @@ mod tests {
         let spec =
             serde_json::to_string(&Spec { shared_output_gb: None, script: String::new(), timeout: Some(1), input })
                 .unwrap();
-        let job = Job { id: "job".into(), server: String::new(), spec, canceled: false, worker: None, end: None };
+        let job = Job {
+            devices: vec![],
+            id: "job".into(),
+            server: String::new(),
+            spec,
+            canceled: false,
+            worker: None,
+            end: None,
+        };
         let canceled = AtomicBool::new(false);
         // Nobody listens there.
         let nowhere = || Membership { token: String::new(), server: String::new(), addresses: "127.0.0.1:1".into() };

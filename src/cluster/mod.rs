@@ -17,6 +17,7 @@ pub mod files;
 mod journal;
 pub mod link;
 mod names;
+pub mod placement;
 pub mod serve;
 mod server;
 pub mod sources;
@@ -72,13 +73,16 @@ pub struct Job {
     pub canceled: bool,
     /// The only worker that may start the job.
     pub worker: Option<String>,
+    /// GPU indices reserved when the server granted the job.
+    pub devices: Vec<u32>,
     pub end: Option<End>,
 }
 
 impl Job {
     /// Add what another record says about the same job.
     fn learn(&mut self, news: &Self) -> Result<()> {
-        let same = self.id == news.id
+        let same = (self.worker.is_none() || news.worker.is_none() || self.devices == news.devices)
+            && self.id == news.id
             && self.server == news.server
             && (self.spec == news.spec || self.spec.is_empty() || news.spec.is_empty());
         ensure!(
@@ -90,6 +94,9 @@ impl Job {
             self.spec.clone_from(&news.spec);
         }
         self.canceled |= news.canceled;
+        if self.worker.is_none() && news.worker.is_some() {
+            self.devices.clone_from(&news.devices);
+        }
         self.worker = self.worker.take().or_else(|| news.worker.clone());
         self.end = self.end.take().or_else(|| news.end.clone());
         Ok(())

@@ -184,6 +184,7 @@ fn id(token: usize) -> String {
 
 fn granted(origin: usize, token: usize) -> Job {
     Job {
+        devices: vec![],
         id: ID.into(),
         server: SERVERS[origin].into(),
         spec: String::new(),
@@ -387,7 +388,7 @@ fn a_folder_has_one_user_and_remembers_everything() -> Result<()> {
     let (server, _) = Server::open(&path)?;
     assert_eq!((server.id(), server.store().jobs()?), (id.as_str(), before));
     assert_ne!(Server::open(&dir.path().join("other.db"))?.0.id(), id);
-    server.store.0.pragma_update(None, "user_version", 2)?;
+    server.store.0.pragma_update(None, "user_version", 3)?;
     drop(server);
     assert!(format!("{:#}", Server::open(&path).err().unwrap()).contains("another version"));
     Ok(())
@@ -578,5 +579,26 @@ fn a_worker_moves_only_when_the_new_server_has_confirmed() -> Result<()> {
     journal.joined(&moved)?;
     assert_eq!(journal.memberships()?[0].addresses, "b:2");
     assert_ne!(journal.join("s1", "a:1")?.token, first.token, "a return needs a new token");
+    Ok(())
+}
+
+#[test]
+fn assigned_devices_survive_a_restart_and_cannot_be_changed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("server.db");
+    let (mut server, key) = Server::open(&path)?;
+    server.submit(&key.id, "one", "job")?;
+    let mut copy = memory();
+    copy.copy(&server.store().jobs()?)?;
+    assert!(server.assign("one", "oak", vec![2, 5])?);
+    drop(server);
+    let (mut server, _) = Server::open(&path)?;
+    let mut job = server.store().get("one")?.unwrap();
+    assert_eq!(job.devices, [2, 5]);
+    copy.copy(std::slice::from_ref(&job))?;
+    assert_eq!(copy.get("one")?, Some(job.clone()));
+    job.devices.pop();
+    assert!(server.store.put(&job).is_err());
+    assert!(copy.copy(&[job]).is_err());
     Ok(())
 }

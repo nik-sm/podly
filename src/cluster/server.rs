@@ -106,8 +106,15 @@ impl Server {
     pub fn submit(&mut self, server: &str, id: &str, spec: &str) -> Result<()> {
         check_id(id)?;
         ensure!(server == self.id, "job {id} was submitted to another server and may have run there");
-        let job =
-            Job { id: id.into(), server: server.into(), spec: spec.into(), canceled: false, worker: None, end: None };
+        let job = Job {
+            devices: vec![],
+            id: id.into(),
+            server: server.into(),
+            spec: spec.into(),
+            canceled: false,
+            worker: None,
+            end: None,
+        };
         match self.store.get(id)? {
             None => self.store.put(&job),
             Some(old) => {
@@ -139,9 +146,14 @@ impl Server {
     /// Let one worker start a job, once and for all. It must not hear of this
     /// before the call returns.
     pub fn grant(&mut self, id: &str, worker: &str) -> Result<bool> {
+        self.assign(id, worker, vec![])
+    }
+
+    pub fn assign(&mut self, id: &str, worker: &str, devices: Vec<u32>) -> Result<bool> {
         self.remembers()?;
         let Some(mut job) = self.store.get(id)?.filter(|job| self.waits(job)) else { return Ok(false) };
         job.worker = Some(worker.into());
+        job.devices = devices;
         self.store.put(&job)?;
         Ok(true)
     }

@@ -179,7 +179,15 @@ impl Containers {
             timeout: Some(60),
             input: None,
         })?;
-        let job = Job { id: id.clone(), server: String::new(), spec, canceled: false, worker: None, end: None };
+        let job = Job {
+            devices: vec![],
+            id: id.clone(),
+            server: String::new(),
+            spec,
+            canceled: false,
+            worker: None,
+            end: None,
+        };
         // The startup test uses only local storage, even if the share is offline.
         let local = Self { volume: None, ..self.clone() };
         let mut helper = local.launch(Permit { job: id.clone() }, local.prepare(&job, None)?)?;
@@ -384,6 +392,7 @@ mod tests {
         let containers =
             Containers { volume: None, folder: dir.path().into(), image: String::new(), podly: PathBuf::new() };
         let mut job = Job {
+            devices: vec![],
             id: "long".into(),
             server: String::new(),
             spec: r#"{"script":"sleep 200000","timeout":null}"#.into(),

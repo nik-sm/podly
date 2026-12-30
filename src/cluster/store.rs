@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Params, params};
 use super::Job;
 
 /// Change this with the tables, and convert older files.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 /// The triggers hold even if the rest of podly has a mistake.
 const SCHEMA: &str = r#"
@@ -73,11 +73,11 @@ fn check_disk(folder: &Path, refused: &[(i64, &str)]) -> Result<()> {
 /// for its copy of the server's list.
 pub struct Store(pub(super) Connection);
 
-type Columns = (String, String, String, bool, Option<String>, Option<String>, i64);
+type Columns = (String, String, String, bool, Option<String>, Option<String>, i64, String);
 
-fn job((id, server, spec, canceled, worker, end, _): Columns) -> Result<Job> {
+fn job((id, server, spec, canceled, worker, end, _, devices): Columns) -> Result<Job> {
     let end = end.map(|end| serde_json::from_str(&end)).transpose().with_context(|| format!("damaged job {id}"))?;
-    Ok(Job { id, server, spec, canceled, worker, end })
+    Ok(Job { id, server, spec, canceled, worker, end, devices: serde_json::from_str(&devices)? })
 }
 
 impl Store {
@@ -99,7 +99,18 @@ impl Store {
         db.pragma_update(None, "fullfsync", true)?; // Only macOS needs this.
         if !db.table_exists(None, "jobs")? {
             db.execute_batch(SCHEMA)?;
-            db.pragma_update(None, "user_version", VERSION)?;
+            db.pragma_update(None, "user_version", 1)?;
+        }
+        if db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? == 1 {
+            db.execute_batch(
+                "BEGIN IMMEDIATE;
+                ALTER TABLE jobs ADD COLUMN devices TEXT NOT NULL DEFAULT '[]';
+                CREATE TRIGGER keep_devices BEFORE UPDATE ON jobs
+                WHEN old.worker IS NOT NULL AND old.devices IS NOT new.devices
+                BEGIN SELECT raise(ABORT, 'a device assignment never changes'); END;
+                PRAGMA user_version=2;
+                COMMIT;",
+            )?;
         }
         Ok(Self(db))
     }
@@ -159,11 +170,19 @@ impl Store {
     pub(super) fn put(&mut self, job: &Job) -> Result<()> {
         let end = job.end.as_ref().map(serde_json::to_string).transpose()?;
         let mut write = self.0.prepare_cached(
-            r#"INSERT INTO jobs SELECT ?1, ?2, ?3, ?4, ?5, ?6, coalesce(max(changed), 0) + 1 FROM jobs WHERE true
+            r#"INSERT INTO jobs SELECT ?1, ?2, ?3, ?4, ?5, ?6, coalesce(max(changed), 0) + 1, ?7 FROM jobs WHERE true
                ON CONFLICT (id) DO UPDATE
-               SET spec = ?3, canceled = ?4, worker = ?5, "end" = ?6, changed = excluded.changed"#,
+               SET spec = ?3, canceled = ?4, worker = ?5, "end" = ?6, devices = ?7, changed = excluded.changed"#,
         )?;
-        write.execute(params![job.id, job.server, job.spec, job.canceled, job.worker, end])?;
+        write.execute(params![
+            job.id,
+            job.server,
+            job.spec,
+            job.canceled,
+            job.worker,
+            end,
+            serde_json::to_string(&job.devices)?
+        ])?;
         Ok(())
     }
 }

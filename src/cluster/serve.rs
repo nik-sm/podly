@@ -679,7 +679,15 @@ mod tests {
         let (oak, elm) = (member(&service, "oak", Role::Machine), member(&service, "elm", Role::Machine));
         let mut store = Store::open(&dir.path().join("old.db")).unwrap();
         let worker = Some(digest(b"old oak"));
-        let job = Job { id: "a".into(), server: "old".into(), spec: "".into(), canceled: false, worker, end: None };
+        let job = Job {
+            devices: vec![],
+            id: "a".into(),
+            server: "old".into(),
+            spec: "".into(),
+            canceled: false,
+            worker,
+            end: None,
+        };
         store.copy(std::slice::from_ref(&job)).unwrap();
         let over = Job { end: Some(End::failed("")), ..job };
         let news = || vec![over.clone()];
