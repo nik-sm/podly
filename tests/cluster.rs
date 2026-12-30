@@ -167,7 +167,7 @@ exec {podman} \"$@\"
         let script = format!(
             "echo {id} >>/witness/starts\ni=0\nwhile [ $i -lt {tenths} ]; do echo {id} $i; i=$((i+1)); sleep 0.1; done\necho {id} >>/witness/ends"
         );
-        self.ask(server, &["cluster", "submit", "--id", &self.id(id), "--cmd", &script])
+        self.ask(server, &["cluster", "submit", "--force", "--id", &self.id(id), "--cmd", &script])
     }
 
     fn output(id: &str, tenths: u32) -> String {
@@ -260,7 +260,7 @@ fn only_the_machine_of_the_server_can_change_anything() {
         lab.run("oak", &[&["cluster"], args].concat());
     }
     assert_eq!(lab.status("oak", "job"), lab.status("s1", "job"));
-    for args in [&["submit", "--cmd", "true"][..], &["cancel", &job], &["invite"], &["remove", "oak"]] {
+    for args in [&["submit", "--force", "--cmd", "true"][..], &["cancel", &job], &["invite"], &["remove", "oak"]] {
         let out = lab.ask("oak", &[&["cluster"], args].concat());
         assert!(!out.status.success());
         assert!(String::from_utf8(out.stderr).unwrap().contains("only the machine of the server can do this"));
@@ -436,7 +436,7 @@ fn a_job_ends_whatever_happens_to_its_processes() {
                 if victim == "shutdown" {
                     // A job that ends well when it is told to stop. That is no success.
                     let script = format!("echo {id} >>/witness/starts\ntrap 'exit 0' TERM\nsleep 30 & wait");
-                    lab.run("s1", &["cluster", "submit", "--id", &lab.id(&id), "--cmd", &script]);
+                    lab.run("s1", &["cluster", "submit", "--force", "--id", &lab.id(&id), "--cmd", &script]);
                 } else {
                     assert!(lab.submit("s1", &id, 10).status.success());
                 }
@@ -477,7 +477,10 @@ fn a_job_ends_when_it_is_canceled_or_takes_too_long() {
     lab.work("oak", 2, "");
     let submit = |name: &str, timeout, rest: &str| {
         let script = format!("echo {name} >>/witness/starts\n{rest}");
-        lab.run("s1", &["cluster", "submit", "--id", &lab.id(name), "--time-limit", timeout, "--cmd", &script]);
+        lab.run(
+            "s1",
+            &["cluster", "submit", "--force", "--id", &lab.id(name), "--time-limit", timeout, "--cmd", &script],
+        );
     };
     submit("slow", "2", "trap 'exit 0' TERM; sleep 30 & wait");
     submit("unwanted", "60", "trap 'exit 0' TERM; sleep 30 & wait");
@@ -649,7 +652,7 @@ fn files_travel_with_a_job_and_back() {
     let submit = |lab: &Lab, id: &str, script: &str| {
         let (id, worktree) = (lab.id(id), project.to_str().unwrap());
         let sources = ["--input", data.to_str().unwrap(), "--worktree", worktree];
-        lab.run("s1", &[&["cluster", "submit", "--id", &id, "--cmd", script], &sources[..]].concat());
+        lab.run("s1", &[&["cluster", "submit", "--force", "--id", &id, "--cmd", script], &sources[..]].concat());
     };
 
     submit(
@@ -716,7 +719,8 @@ fn results_arrive_whatever_crashes() {
                 let id = lab.id("job");
                 let script =
                     "echo job >>/witness/starts; cat input/file input/file >output/twice; echo job >>/witness/ends";
-                let submit = ["cluster", "submit", "--id", &id, "--input", file.to_str().unwrap(), "--cmd", script];
+                let submit =
+                    ["cluster", "submit", "--force", "--id", &id, "--input", file.to_str().unwrap(), "--cmd", script];
                 let first = lab.ask("s1", &submit);
                 assert_eq!(first.status.success(), crash != "submitted", "{first:?}");
                 lab.crashed(machine);
@@ -746,7 +750,10 @@ fn a_job_without_its_files_never_starts() {
     fs::write(&file, "content").unwrap();
     let submit = |lab: &Lab, id: &str| {
         let script = format!("echo {id} >>/witness/starts; cat input/file >&2; echo {id} >>/witness/ends");
-        lab.run("s1", &["cluster", "submit", "--id", &lab.id(id), "--input", file.to_str().unwrap(), "--cmd", &script])
+        lab.run(
+            "s1",
+            &["cluster", "submit", "--force", "--id", &lab.id(id), "--input", file.to_str().unwrap(), "--cmd", &script],
+        )
     };
     // The files of a job are not where they should be, as after a mistake of the user.
     submit(&lab, "broken");
@@ -798,7 +805,7 @@ fn scripts_run_only_in_the_job_and_keep_their_names() {
     lab.serve("s1", "");
     let script = lab.path("agent's $(exit 2) script");
     let file = script.to_str().unwrap();
-    let submit = ["cluster", "submit", "--id", &lab.id("file"), file];
+    let submit = ["cluster", "submit", "--force", "--id", &lab.id("file"), file];
     assert!(!lab.ask("s1", &["cluster", "submit", file, "--cmd", "false"]).status.success());
     fs::write(&script, "echo missing").unwrap();
     assert!(!lab.ask("s1", &submit).status.success());
@@ -808,7 +815,7 @@ fn scripts_run_only_in_the_job_and_keep_their_names() {
     lab.run("s1", &submit);
     fs::remove_file(script).unwrap();
     let mut pipe = lab
-        .command("s1", &["cluster", "submit", "--id", &lab.id("pipe"), "-"])
+        .command("s1", &["cluster", "submit", "--force", "--id", &lab.id("pipe"), "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
@@ -833,7 +840,15 @@ fn long_logs_keep_the_error_at_the_end_without_inserting_text() {
     let id = lab.id("noisy");
     lab.run(
         "s1",
-        &["cluster", "submit", "--id", &id, "--cmd", "printf start; head -c 67108864 /dev/zero; printf end; exit 1"],
+        &[
+            "cluster",
+            "submit",
+            "--force",
+            "--id",
+            &id,
+            "--cmd",
+            "printf start; head -c 67108864 /dev/zero; printf end; exit 1",
+        ],
     );
     assert_eq!(lab.collect("s1", "noisy", "out").status.code(), Some(1));
     assert!(lab.status("s1", "noisy").unwrap().reason.contains("stdout: omitted 8 bytes"));
@@ -882,6 +897,7 @@ fn shared_output_is_live_and_only_its_owner_can_write() {
         &[
             "cluster",
             "submit",
+            "--force",
             "--id",
             &id,
             "--cmd",
@@ -897,7 +913,7 @@ fn shared_output_is_live_and_only_its_owner_can_write() {
     fs::rename(lab.path("away"), &share).unwrap();
     let value = share.join(format!("output/{id}/value"));
     wait("shared file appears", || value.exists().then_some(()));
-    lab.run("s1",&["cluster","submit","--id",&other,"--cmd",&format!(
+    lab.run("s1",&["cluster","submit","--force", "--id",&other,"--cmd",&format!(
         "file=/shared/output/{id}/value; cp \"$file\" output/copy || exit 1; touch \"$file\" && exit 2; touch /shared/data/sample && exit 3; echo ok >/shared-output/own")]);
     let result = lab.collect("s1", "consumer", "received");
     fs::write(lab.path("witness/done"), "").unwrap();
@@ -915,7 +931,15 @@ fn shared_output_limits_apply_to_new_jobs_even_after_a_server_restart() {
     let set = |lab: &Lab, gb: &str| lab.run("s1", &["cluster", "config", "set", "shared-output-gb", gb]);
     set(&lab, "1");
     let id = lab.id("large");
-    let submit = ["cluster", "submit", "--id", &id, "--cmd", "truncate -s 1100000000 /shared-output/large && sleep 30"];
+    let submit = [
+        "cluster",
+        "submit",
+        "--force",
+        "--id",
+        &id,
+        "--cmd",
+        "truncate -s 1100000000 /shared-output/large && sleep 30",
+    ];
     lab.run("s1", &submit);
     set(&lab, "2");
     lab.kill("s1");
@@ -927,6 +951,7 @@ fn shared_output_limits_apply_to_new_jobs_even_after_a_server_restart() {
         &[
             "cluster",
             "submit",
+            "--force",
             "--id",
             &lab.id("larger"),
             "--cmd",
@@ -950,6 +975,7 @@ fn preview_and_remove_server_and_shared_results_separately() {
         &[
             "cluster",
             "submit",
+            "--force",
             "--id",
             &id,
             "--cmd",
@@ -1005,11 +1031,14 @@ fn saved_worker_resources_and_job_requests_control_real_jobs() {
     });
     assert_eq!(lab.log("oak").matches("reservations are not enforced").count(), 2);
     let script = "echo $PODLY_CPUS $PODLY_RAM_GB >output/resources";
-    lab.run("s1", &["cluster", "submit", "--id", &lab.id("large"), "--cpus", "3", "--cmd", script]);
-    lab.run("s1",&["cluster","submit","--id",&lab.id("a"),"--cmd","echo $PODLY_CPUS $PODLY_RAM_GB >output/resources; echo a >>/witness/starts; while [ ! -f /witness/release ]; do sleep 0.1; done"]);
+    lab.run("s1", &["cluster", "submit", "--force", "--id", &lab.id("large"), "--cpus", "3", "--cmd", script]);
+    lab.run("s1",&["cluster","submit","--force", "--id",&lab.id("a"),"--cmd","echo $PODLY_CPUS $PODLY_RAM_GB >output/resources; echo a >>/witness/starts; while [ ! -f /witness/release ]; do sleep 0.1; done"]);
     lab.started("a");
-    lab.run("s1", &["cluster", "submit", "--id", &lab.id("b"), "--tag", "build", "--ram-gb", "3", "--cmd", script]);
-    lab.run("s1", &["cluster", "submit", "--id", &lab.id("c"), "--ram-gb", "2", "--cmd", script]);
+    lab.run(
+        "s1",
+        &["cluster", "submit", "--force", "--id", &lab.id("b"), "--tag", "build", "--ram-gb", "3", "--cmd", script],
+    );
+    lab.run("s1", &["cluster", "submit", "--force", "--id", &lab.id("c"), "--ram-gb", "2", "--cmd", script]);
     assert!(lab.collect("s1", "c", "small").status.success());
     assert_eq!(lab.status("s1", "b").unwrap().state, "queued");
     fs::write(lab.path("witness/release"), "").unwrap();
@@ -1030,7 +1059,15 @@ fn an_inline_build_cannot_hide_a_failure_behind_an_echo_or_pipe() {
     for (name, text) in [("pipe", "false | cat"), ("failed", "false"), ("unset", "echo $PODLY_MISSING_VALUE")] {
         lab.run(
             "s1",
-            &["cluster", "submit", "--id", &lab.id(name), "--cmd", &format!("{text}\necho wrong >output/success")],
+            &[
+                "cluster",
+                "submit",
+                "--force",
+                "--id",
+                &lab.id(name),
+                "--cmd",
+                &format!("{text}\necho wrong >output/success"),
+            ],
         );
         assert_eq!(lab.collect("s1", name, name).status.code(), Some(1));
         assert!(!lab.path(name).join("success").exists());
@@ -1045,7 +1082,7 @@ fn build_once_pass_selected_results_to_multiple_workers_and_block_on_failure() {
     lab.join("s1", "oak");
     lab.join("s1", "elm");
     let build = lab.id("build");
-    lab.run("s1",&["cluster","submit","--id",&build,"--worker","oak","--cmd",
+    lab.run("s1",&["cluster","submit","--force", "--id",&build,"--worker","oak","--cmd",
         "mkdir output/assets; echo hello >output/assets/a; printf '#!/bin/sh\ncat input/data/a\n' >output/app; chmod +x output/app"]);
     let app = format!("{build}/app:runner");
     let data = format!("{build}/assets:data");
@@ -1055,6 +1092,7 @@ fn build_once_pass_selected_results_to_multiple_workers_and_block_on_failure() {
             &[
                 "cluster",
                 "submit",
+                "--force",
                 "--id",
                 &lab.id(name),
                 "--worker",
@@ -1070,8 +1108,11 @@ fn build_once_pass_selected_results_to_multiple_workers_and_block_on_failure() {
         assert_eq!(lab.status("s1", name).unwrap().state, "waiting");
     }
     let fail = lab.id("bad");
-    lab.run("s1", &["cluster", "submit", "--id", &fail, "--cmd", "exit 1"]);
-    lab.run("s1", &["cluster", "submit", "--id", &lab.id("blocked"), "--after", &fail, "--cmd", "echo wrong"]);
+    lab.run("s1", &["cluster", "submit", "--force", "--id", &fail, "--cmd", "exit 1"]);
+    lab.run(
+        "s1",
+        &["cluster", "submit", "--force", "--id", &lab.id("blocked"), "--after", &fail, "--cmd", "echo wrong"],
+    );
     lab.work("oak", 2, "");
     assert!(lab.collect("s1", "build", "done").status.success());
     assert!(!lab.ask("s1", &["cluster", "cleanup", &build]).status.success());
@@ -1103,6 +1144,7 @@ fn resubmit_redirects_waiters_and_keeps_inputs_and_settings() {
         &[
             "cluster",
             "submit",
+            "--force",
             "--id",
             &first,
             "--input",
@@ -1123,6 +1165,7 @@ fn resubmit_redirects_waiters_and_keeps_inputs_and_settings() {
         &[
             "cluster",
             "submit",
+            "--force",
             "--id",
             &test,
             "--after",
@@ -1131,8 +1174,8 @@ fn resubmit_redirects_waiters_and_keeps_inputs_and_settings() {
             "cat input/renamed >output/result",
         ],
     );
-    assert!(!lab.ask("s1", &["cluster", "resubmit", &first, "--after", &test]).status.success());
-    lab.run("s1", &["cluster", "resubmit", &first, "--id", &next, "--time-limit", "1m"]);
+    assert!(!lab.ask("s1", &["cluster", "resubmit", "--force", &first, "--after", &test]).status.success());
+    lab.run("s1", &["cluster", "resubmit", "--force", &first, "--id", &next, "--time-limit", "1m"]);
     assert_eq!(lab.status("s1", "first").unwrap().reason, "replaced");
     assert!(!lab.ask("s1", &["cluster", "resubmit", &first]).status.success());
     lab.work("oak", 2, "");
@@ -1167,6 +1210,7 @@ fn inspect_worker_and_follow_a_real_job_after_the_client_times_out() {
         &[
             "cluster",
             "submit",
+            "--force",
             "--id",
             &id,
             "--cmd",
@@ -1220,4 +1264,38 @@ fn explicit_stop_cancels_and_drain_finishes_without_taking_another_job() {
     lab.run("oak", &["worker", "stop", "--wait"]);
     assert_eq!(lab.end("s1", "second", 300).reason, "canceled");
     lab.run("oak", &["worker", "stop"]);
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn unmatched_submissions_fail_unless_forced_and_busy_workers_still_match() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    let id = lab.id("one");
+    let submit = ["cluster", "submit", "--id", &id, "--cmd", "echo one >/witness/starts; sleep 2"];
+    let out = lab.ask("s1", &submit);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--force"));
+    assert!(lab.status("s1", "one").is_none());
+    let out = lab.ask("s1", &[&submit[..], &["--force"]].concat());
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("No worker online"));
+    assert!(!lab.ask("s1", &["cluster", "resubmit", &id]).status.success());
+    lab.work("oak", 1, "");
+    lab.started("one");
+    let out = lab.ask("s1", &["cluster", "submit", "--cmd", "true", "--cpus", "4"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("need 4"));
+    let line = lab.run("s1", &["cluster", "submit", "--cmd", "true", "--dry-run", "--json"]);
+    let info: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(info["matching_workers"][0], "oak");
+    assert_eq!(info["available_workers"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        serde_json::from_str::<Vec<serde_json::Value>>(&lab.run("s1", &["cluster", "status", "--all", "--json"]))
+            .unwrap()
+            .len(),
+        1
+    );
+    lab.run("s1", &["cluster", "submit", "--cmd", "true", "--wait"]);
 }

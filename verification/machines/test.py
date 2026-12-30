@@ -67,7 +67,7 @@ END
         """The job gets a file with its name, and leaves one with twice its name."""
         script = (f"echo {name} >>/witness/starts; sync; sleep {seconds}; cat input/{name} input/{name} >output/twice; "
                   f"echo {name} >>/witness/ends; sync")
-        return self.do(f"echo {name} >{name}; podly cluster submit --id {name} --input {name} --cmd '{script}'")
+        return self.do(f"echo {name} >{name}; podly cluster submit --force --id {name} --input {name} --cmd '{script}'").splitlines()[-1]
 
     def results(self, name):
         return self.do(f"podly cluster collect {name} results-{name} && cat results-{name}/twice").split()
@@ -135,10 +135,10 @@ def shared_volume(podly):
         oak.do("echo data >/export/data/example")
         elm.do("podly cluster join --shared-data /mnt/jobs", text=oak.do("podly cluster invite") + "\n")
         elm.work()
-        oak.do("""podly cluster submit --id writer --cmd 'cat /shared/data/example > /shared-output/file'""")
+        oak.do("""podly cluster submit --force --id writer --cmd 'cat /shared/data/example > /shared-output/file'""")
         wait("writer succeeds", lambda: oak.state("writer") == "succeeded")
         assert oak.do("cat /export/output/writer/file") == "data"
-        oak.do("""podly cluster submit --id reader --cmd '
+        oak.do("""podly cluster submit --force --id reader --cmd '
             touch /shared/output/writer/file && exit 1
             touch /shared/data/example && exit 1
             cat /shared/output/writer/file >output/result' --collect answer""")
@@ -227,7 +227,7 @@ def full_disk(podly):
         elm.work()
 
         def make(name, size):
-            oak.do(f"podly cluster submit --id {name} --cmd 'head -c {size}M /dev/urandom >output/data; sha256sum output/data'")
+            oak.do(f"podly cluster submit --force --id {name} --cmd 'head -c {size}M /dev/urandom >output/data; sha256sum output/data'")
             wait(f"{name} ends", lambda: oak.state(name) == "succeeded")
 
         def state(name):

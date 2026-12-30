@@ -258,3 +258,98 @@ fn raw_tail_works_with_and_without_a_final_newline() {
         assert_eq!(last_lines(bytes, 9), bytes);
     }
 }
+
+#[derive(Serialize)]
+pub(super) struct Preview<'a> {
+    resources: &'a crate::cluster::placement::Request,
+    files: usize,
+    bytes: u64,
+    matching_workers: Vec<String>,
+    available_workers: Vec<String>,
+    mismatches: Vec<String>,
+}
+
+impl<'a> Preview<'a> {
+    pub(super) fn new(
+        resources: &'a crate::cluster::placement::Request,
+        tree: &crate::cluster::files::Tree,
+        workers: Vec<Worker>,
+    ) -> Self {
+        let mut info = Self {
+            resources,
+            files: tree.files().count(),
+            bytes: tree.bytes(),
+            matching_workers: vec![],
+            available_workers: vec![],
+            mismatches: vec![],
+        };
+        for worker in workers {
+            let name = &worker.name;
+            let reason = match &worker.capacity {
+                _ if !worker.online => "offline".to_owned(),
+                None => "not accepting jobs".into(),
+                Some(c) if c.free().allocate(name, resources).is_none() => {
+                    if resources.worker.as_ref().is_some_and(|wanted| wanted != name) {
+                        "different worker requested".into()
+                    } else if let Some(tag) = resources.tags.iter().find(|t| !c.tags.contains(*t)) {
+                        format!("missing tag {tag}")
+                    } else if c.cpus < resources.cpus {
+                        format!("offers {} CPUs, need {}", c.cpus, resources.cpus)
+                    } else if c.ram_gb < resources.ram_gb {
+                        format!("offers {} GB RAM, need {}", c.ram_gb, resources.ram_gb)
+                    } else if c.scratch_gb.is_some_and(|gb| gb < resources.scratch_gb) {
+                        "insufficient scratch space".into()
+                    } else {
+                        "insufficient matching GPUs".into()
+                    }
+                }
+                Some(_) => {
+                    info.matching_workers.push(name.clone());
+                    if worker.reserved_for.is_none()
+                        && worker.free.is_some_and(|f| {
+                            f.free().allocate(name, resources).is_some()
+                                && (!resources.exclusive || worker.open.is_empty())
+                        })
+                    {
+                        info.available_workers.push(name.clone());
+                    }
+                    continue;
+                }
+            };
+            info.mismatches.push(format!("{name}: {reason}"));
+        }
+        info
+    }
+
+    pub(super) fn problem(&self) -> Option<String> {
+        if !self.matching_workers.is_empty() {
+            return None;
+        }
+        Some(if self.mismatches.is_empty() {
+            "No worker online".into()
+        } else {
+            format!("No online worker matches ({})", self.mismatches.join(", "))
+        })
+    }
+
+    pub(super) fn show(&self, json: bool) -> Result<()> {
+        if json {
+            println!("{}", serde_json::to_string(self)?);
+        } else {
+            println!(
+                "{} files, {}. {} CPUs, {} GB RAM, {} GPUs.",
+                self.files,
+                size(self.bytes),
+                self.resources.cpus,
+                self.resources.ram_gb,
+                self.resources.gpus
+            );
+            println!("Matching workers: {}", self.matching_workers.join(", "));
+            println!("Available workers: {}", self.available_workers.join(", "));
+            for reason in &self.mismatches {
+                println!("{reason}");
+            }
+        }
+        Ok(())
+    }
+}

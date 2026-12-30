@@ -242,6 +242,12 @@ pub struct Submission {
     /// Fail the job if this file is missing from output/ (repeatable)
     #[arg(long = "require-output", value_name = "PATH")]
     required: Vec<String>,
+    /// Queue even when no online worker matches. Podly still warns.
+    #[arg(long)]
+    force: bool,
+    /// Check local files and worker eligibility without uploading or queuing
+    #[arg(long,conflicts_with_all=["wait","collect"])]
+    dry_run: bool,
     /// Wait for the job to end and report its status
     #[arg(long, conflicts_with = "collect")]
     wait: bool,
@@ -697,6 +703,26 @@ impl Client {
         if let Some(input) = &spec.input {
             self.inherit(input, &mut capture, options.worktree.is_some())?;
         }
+        spec.resources.check()?;
+        super::after::check_names(&spec.after, &capture.tree)?;
+        let retry = options.id.as_ref().is_some_and(|id| self.lookup(id).is_ok());
+        if !retry || options.dry_run {
+            let info = inspect::Preview::new(&spec.resources, &capture.tree, self.workers()?);
+            let problem = info.problem();
+            if options.dry_run {
+                info.show(options.json)?;
+            }
+            if let Some(reason) = problem {
+                if !options.force {
+                    eprintln!("{reason}. Use --force to queue anyway.");
+                    return Ok(1);
+                }
+                eprintln!("Warning: {reason}. The job may wait indefinitely.");
+            }
+            if options.dry_run {
+                return Ok(0);
+            }
+        }
         let id = options.id.map_or_else(names::job_id, Ok)?;
         self.submit(&id, spec, capture)?;
         if options.wait {
@@ -748,8 +774,6 @@ impl Client {
     /// Send what the server does not have, and then the job. The server only
     /// accepts a job if it has all its files.
     fn submit(&mut self, id: &str, mut spec: Spec, mut capture: Capture) -> Result<()> {
-        spec.resources.check()?;
-        super::after::check_names(&spec.after, &capture.tree)?;
         let list = tempfile::NamedTempFile::new()?;
         spec.input = if capture.tree.0.is_empty() { None } else { Some(capture.save(list.path())?) };
         let spec = serde_json::to_string(&spec)?;
