@@ -164,7 +164,7 @@ USER dev
 Then run `podly stop` and `podly run` to use the new image. An agent can edit `.podly/Containerfile`, but only you can approve the change and restart the sandbox.
 
 **Project settings need your approval** whenever files are added, edited or removed. An agent can make these changes. Podly stores a copy of the approved settings in `~/.local/state/podly/approved/` and uses only that copy.
-If you switch to a branch without `.podly/` in the same project folder, Podly asks before switching to the host defaults.
+If approved settings disappear, for example on a branch without `.podly/`, Podly asks before using other settings. The same applies in every subfolder of the project.
 In scripts, review the files first, then pass `--trust`.
 
 ```sh

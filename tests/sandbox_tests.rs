@@ -422,6 +422,50 @@ fn info_and_noninteractive_launch_report_a_removed_settings_folder() {
 }
 
 #[test]
+fn removed_settings_need_approval_from_every_folder_below_them() {
+    let ctx = TestCtx::new();
+    let repo = ctx.project("repo");
+    fs::create_dir(repo.join(".git")).unwrap();
+    let package = repo.join("package");
+    let deep = package.join("src/deep");
+    fs::create_dir_all(&deep).unwrap();
+    fs::create_dir(package.join(".podly")).unwrap();
+    let hosts = |dir: &Path, name: &str| fs::write(dir.join(".podly/allowlist.txt"), name).unwrap();
+    hosts(&repo, "repo.example\n");
+    hosts(&package, "package.example\n");
+    let run = ["tmp", "--offline", "--", "true"];
+    let trusted = ["tmp", "--offline", "--trust", "--", "true"];
+    for dir in [&repo, &package] {
+        ctx.untrusted(dir, &trusted).unwrap();
+    }
+    ctx.untrusted(&deep, &run).unwrap();
+
+    // The settings of the repository would silently take over here.
+    fs::rename(package.join(".podly"), package.join("saved")).unwrap();
+    for dir in [&package, &deep] {
+        assert_error(ctx.untrusted(dir, &run), "repeat with --trust");
+        let loc = WorkspaceLocation::locate(dir);
+        assert_eq!(loc.ws, repo);
+        let removed = format!("{} (removed)", package.join(".podly/allowlist.txt").display());
+        assert_eq!(trust::unapproved(&ctx.paths, &loc).unwrap(), [removed]);
+    }
+    ctx.untrusted(&repo, &run).unwrap();
+    // One approval counts for every folder below.
+    ctx.untrusted(&deep, &trusted).unwrap();
+    ctx.untrusted(&package, &run).unwrap();
+
+    // Without any settings left, each folder is a project of its own.
+    fs::rename(repo.join(".podly"), repo.join("saved")).unwrap();
+    assert_eq!(WorkspaceLocation::locate(&deep).ws, deep);
+    assert_error(ctx.untrusted(&deep, &run), "repeat with --trust");
+    ctx.untrusted(&deep, &trusted).unwrap();
+    ctx.untrusted(&deep, &run).unwrap();
+    // Settings that come back are new again.
+    fs::rename(repo.join("saved"), repo.join(".podly")).unwrap();
+    assert_error(ctx.untrusted(&deep, &run), "repeat with --trust");
+}
+
+#[test]
 fn settings_written_by_podly_need_no_extra_approval() {
     let ctx = TestCtx::new();
     let proj = ctx.dir("proj");

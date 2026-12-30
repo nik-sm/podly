@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 use crate::{
-    config::{AppPaths, WorkspaceLocation, Written},
+    config::{AppPaths, WorkspaceLocation, Written, folder_name},
     output::{notice, plain},
     runner::HostEnv,
 };
@@ -30,8 +30,8 @@ enum Item {
 type Files = BTreeMap<String, Item>;
 
 /// One folder per project, replaced at each approval.
-fn copy_of(paths: &AppPaths, loc: &WorkspaceLocation) -> PathBuf {
-    paths.state_dir.join("approved").join(&loc.name)
+fn approved(paths: &AppPaths, name: &str) -> PathBuf {
+    paths.state_dir.join("approved").join(name)
 }
 
 // Include every file, since a Containerfile can copy any of them.
@@ -102,59 +102,88 @@ fn write(dir: &Path, files: &Files) -> Result<()> {
     fs::rename(new, dir).with_context(|| format!("save approved settings in {}", dir.display()))
 }
 
-/// Removing the whole settings folder removes every previously approved file.
-fn compare(copy: &Path, loc: &WorkspaceLocation) -> Result<(Files, Vec<String>)> {
-    let new = match &loc.local_dir {
-        Some(dir) => {
-            ensure!(!dir.is_symlink(), "{} must be a real directory", dir.display());
-            read(dir)?
-        }
-        None => Files::new(),
-    };
-    let old = read(copy)?;
-    let added = new.iter().filter_map(|(name, item)| match old.get(name) {
-        None => Some(format!("{name} (new)")),
-        Some(previous) if previous != item => Some(format!("{name} (changed)")),
-        Some(_) => None,
-    });
-    let removed = old.keys().filter(|name| !new.contains_key(*name)).map(|name| format!("{name} (removed)"));
-    let changes = added.chain(removed).collect();
-    Ok((new, changes))
+/// The settings of one folder that differ from its approved copy.
+struct Change {
+    dir: PathBuf,
+    copy: PathBuf,
+    files: Files,
+    names: Vec<String>,
 }
 
-/// Files in `.podly/` that differ from what was approved on this host.
-pub(crate) fn unapproved(paths: &AppPaths, loc: &WorkspaceLocation) -> Result<Vec<String>> {
-    let (_, changes) = compare(&copy_of(paths, loc), loc)?;
-    Ok(changes)
+/// Compare the project's settings with the approved copy. Settings that have
+/// disappeared from a folder on the way to the project would leave different
+/// ones in force, so that counts as removing each approved file.
+fn changes(paths: &AppPaths, loc: &WorkspaceLocation) -> Result<Vec<Change>> {
+    let mut found = Vec::new();
+    // Without a subfolder, `join` would add a slash.
+    let here: PathBuf = loc.ws.join(&loc.sub).components().collect();
+    for dir in here.ancestors() {
+        let settings = loc.local_dir.as_ref().filter(|_| dir == loc.ws);
+        let files = match settings {
+            Some(dir) => {
+                ensure!(!dir.is_symlink(), "{} must be a real directory", dir.display());
+                read(dir)?
+            }
+            None => Files::new(),
+        };
+        let copy = approved(paths, &folder_name(dir));
+        let old = read(&copy)?;
+        let added = files.iter().filter_map(|(name, item)| match old.get(name) {
+            None => Some(format!("{name} (new)")),
+            Some(previous) if previous != item => Some(format!("{name} (changed)")),
+            Some(_) => None,
+        });
+        let removed = old.keys().filter(|name| !files.contains_key(*name)).map(|name| format!("{name} (removed)"));
+        let names: Vec<_> = added.chain(removed).collect();
+        if !names.is_empty() {
+            found.push(Change { dir: dir.join(".podly"), copy, files, names });
+        }
+        if settings.is_some() || dir.join(".git").exists() {
+            break;
+        }
+    }
+    Ok(found)
+}
+
+/// Settings that differ from what was approved on this host.
+pub fn unapproved(paths: &AppPaths, loc: &WorkspaceLocation) -> Result<Vec<String>> {
+    let own = loc.ws.join(".podly");
+    let label = |dir: &Path, name| if dir == own { name } else { format!("{}/{name}", dir.display()) };
+    let changes = changes(paths, loc)?;
+    Ok(changes.into_iter().flat_map(|c| c.names.into_iter().map(move |name| label(&c.dir, name))).collect())
 }
 
 /// Ask before applying changes to project settings. Afterwards settings are
 /// read from the approved copy, whatever happens to the project meanwhile.
 pub fn check(paths: &AppPaths, env: &dyn HostEnv, loc: &mut WorkspaceLocation, trust: bool) -> Result<()> {
-    let copy = copy_of(paths, loc);
-    let (files, changes) = compare(&copy, loc)?;
-    if loc.local_dir.is_none() && changes.is_empty() {
-        return Ok(());
-    }
+    let changes = changes(paths, loc)?;
     if !changes.is_empty() && !trust {
-        let dir = loc.ws.join(".podly");
-        notice(format_args!(
-            "unapproved changes to {} on this host:\n  {}\nThese changes can affect the image, network access and environment. A coding agent may have made them.",
-            dir.display(),
-            changes.iter().map(plain).collect::<Vec<_>>().join("\n  ")
-        ));
+        for change in &changes {
+            notice(format_args!(
+                "unapproved changes to {} on this host:\n  {}",
+                change.dir.display(),
+                change.names.iter().map(plain).collect::<Vec<_>>().join("\n  ")
+            ));
+        }
+        notice("these changes can affect the image, network access and environment. A coding agent may have made them");
         ensure!(env.confirm("Apply these changes?"), "review the changes, then repeat with --trust to apply them");
     }
-    if !changes.is_empty() || !copy.try_exists()? {
-        write(&copy, &files)?;
+    for change in &changes {
+        write(&change.copy, &change.files)?;
     }
-    loc.approved = Some(copy);
+    if loc.local_dir.is_some() {
+        let copy = approved(paths, &loc.name);
+        if !copy.try_exists()? {
+            write(&copy, &Files::new())?; // The folder is empty.
+        }
+        loc.approved = Some(copy);
+    }
     Ok(())
 }
 
 /// Approve files that podly itself just wrote at the user's request.
 pub(crate) fn approve(paths: &AppPaths, loc: &WorkspaceLocation, written: Written) -> Result<()> {
-    let copy = copy_of(paths, loc);
+    let copy = approved(paths, &loc.name);
     let mut files = read(&copy)?;
     files.extend(written.into_iter().map(|(name, bytes)| (name, Item::File { bytes, executable: false })));
     write(&copy, &files)
