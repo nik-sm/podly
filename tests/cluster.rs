@@ -2485,3 +2485,21 @@ fn rejected_json_submissions_report_the_reason_on_both_streams_without_creating_
     );
     assert_eq!(lab.run("s1", &["cluster", "status", "--json"]), "[]");
 }
+
+#[test]
+#[ignore = "exercises the real 60-second no-worker timer"]
+fn an_unmatched_producer_also_bounds_the_wait_for_its_consumers() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "");
+    let first = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true"]);
+    let second = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true", "--after", &first]);
+    let third = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true", "--after", &second]);
+    let began = Instant::now();
+    let out = lab.ask("s1", &["cluster", "wait", &third, &first, "--timeout", "70s", "--json"]);
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    assert!(began.elapsed() >= Duration::from_secs(60));
+    let lines: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(lines[0]["reason"].as_str().unwrap().contains(&first));
+    assert!(lines[0]["reason"].as_str().unwrap().contains("no worker online"));
+}

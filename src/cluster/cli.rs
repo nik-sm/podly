@@ -787,6 +787,10 @@ impl CleanupReport {
 
 #[derive(Default, Serialize)]
 struct Line {
+    #[serde(skip)]
+    unmatched: bool,
+    #[serde(skip)]
+    waiting_for: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     selected: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

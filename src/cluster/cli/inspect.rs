@@ -58,6 +58,7 @@ impl Line {
             Some(Pending::Waiting(by)) => {
                 self.state = "waiting";
                 self.reason = format!("waiting for {by}");
+                self.waiting_for = Some(by);
             }
             Some(Pending::Blocked(by)) => {
                 self.state = "blocked";
@@ -73,8 +74,10 @@ impl Line {
                     if let Some(w) = workers.iter().find(|w| w.online && w.reserved_for.as_ref() == Some(&self.id)) {
                         format!("reserving capacity on {}", w.name)
                     } else if !workers.iter().any(|w| w.online) {
+                        self.unmatched = true;
                         "no worker online".into()
                     } else if !workers.iter().any(fits) {
+                        self.unmatched = true;
                         "no online worker offers the requested resources".into()
                     } else {
                         "waiting for capacity or earlier jobs".into()
@@ -145,7 +148,16 @@ impl Client {
                     Err(_) if expired() => break,
                     Err(e) => Line::error(id, format!("{e:#}")),
                 };
-                if line.state == "queued" && line.reason.starts_with("no ") {
+                // A dependency can be the job that no worker can run. A
+                // running producer or a pending results upload has no such limit.
+                if let Some(by) = &line.waiting_for
+                    && let Ok((producer, _)) = self.lookup_until(by, deadline)
+                    && producer.unmatched
+                {
+                    line.unmatched = true;
+                    line.reason.push_str(&format!(" ({})", producer.reason));
+                }
+                if line.unmatched {
                     no_worker.entry(i).or_insert_with(Instant::now);
                 } else {
                     no_worker.remove(&i);
