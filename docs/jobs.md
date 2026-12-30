@@ -48,7 +48,9 @@ The first submission sends the executable to `input/run.py` and runs the file wi
 
 Use `--env NAME=VALUE` once per variable. Shell commands and direct programs both default to `HOME=/job`. Set `--env HOME=/custom` to override the default. Podly reserves names starting with `PODLY_`. Each job receives its ID in `PODLY_TASK_ID` and its resource request in `PODLY_CPUS` and `PODLY_RAM_GB`.
 
-The client follows links in `--input`. The client sends tracked and unignored files from `--worktree` to `worktree/`. Each new `--worktree` selects files again. Repeat `--exclude bar` to omit `bar` on every refresh. A positional script has a separate copy. Use `podly cluster resubmit JOB_ID --worktree . ./run.sh` to refresh both copies. The client and worker transfer only missing content. Each job gets private writable copies.
+The client follows symbolic links in `--input`. With `--worktree`, the client sends tracked and unignored files to `worktree/` and preserves symbolic links. If a link replaces a directory, the client skips the files Git still tracks under that directory.
+
+Each new `--worktree` selects files again. Repeat `--exclude bar` to omit `bar` on every refresh. A positional script has a separate copy. Use `podly cluster resubmit JOB_ID --worktree . ./run.sh` to refresh both copies. The client and worker transfer only missing content. Each job gets private writable copies.
 
 ## Build once and test several times
 

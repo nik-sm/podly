@@ -1,6 +1,6 @@
 //! What `submit` sends along: `--input` and `--worktree`.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     ffi::OsStr,
     fs,
     io::{self, Read},
@@ -77,12 +77,6 @@ pub fn worktree(dir: &Path, exclude: &[PathBuf], capture: &mut Capture) -> Resul
         skipped.retain(|entry| !entry.starts_with(&path));
     }
     ensure!(exclude.is_empty() || !entries.is_empty(), "--exclude leaves no files to send");
-    // A folder can have become a link since its files were added.
-    let hidden = |path: &Path| path.ancestors().skip(1).any(|parent| entries.contains_key(parent));
-    let gone: Vec<_> = entries.keys().filter(|path| hidden(path)).cloned().collect();
-    for path in &gone {
-        entries.remove(path);
-    }
     ensure!(!entries.is_empty(), "git lists no files in {}. Use --input to send the folder anyway", dir.display());
     let mut files = Vec::new();
     capture.insert("worktree".into(), Entry::Folder)?;
@@ -101,6 +95,14 @@ pub fn worktree(dir: &Path, exclude: &[PathBuf], capture: &mut Capture) -> Resul
     Ok(skipped.iter().map(|path| path.display().to_string()).collect())
 }
 
+fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match path.symlink_metadata() {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("cannot send {}", path.display())),
+    }
+}
+
 /// Files and links that git tracks or would add, whatever is staged.
 fn list(dir: &Path, prefix: &Path, found: &mut BTreeMap<PathBuf, bool>, skipped: &mut Vec<PathBuf>) -> Result<()> {
     // This only reads. It neither stages files nor refreshes the index.
@@ -111,19 +113,32 @@ fn list(dir: &Path, prefix: &Path, found: &mut BTreeMap<PathBuf, bool>, skipped:
         "--worktree needs a folder in a git repository. Use --input for other folders.\n{}",
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    for name in out.stdout.split(|byte| *byte == 0).filter(|name| !name.is_empty()) {
+    let mut folders = HashMap::new();
+    'files: for name in out.stdout.split(|byte| *byte == 0).filter(|name| !name.is_empty()) {
         let rel = Path::new(OsStr::from_bytes(name));
         // Another repository in this one, such as a second worktree.
         if name.ends_with(b"/") {
             skipped.push(prefix.join(rel));
             continue;
         }
+        // Git can still list a tracked child after an ignored link replaces its folder.
+        // Check each parent once, from the root down, before looking up the child.
+        let mut parent = dir.to_owned();
+        for part in rel.parent().unwrap_or(Path::new("")) {
+            parent.push(part);
+            let is_dir = if let Some(&known) = folders.get(&parent) {
+                known
+            } else {
+                let is_dir = metadata(&parent)?.is_some_and(|m| m.is_dir());
+                folders.insert(parent.clone(), is_dir);
+                is_dir
+            };
+            if !is_dir {
+                continue 'files;
+            }
+        }
         let path = dir.join(rel);
-        let meta = match path.symlink_metadata() {
-            Ok(meta) => meta,
-            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => continue,
-            Err(e) => return Err(e).with_context(|| format!("cannot send {}", path.display())),
-        };
+        let Some(meta) = metadata(&path)? else { continue };
         if meta.is_dir() {
             // A submodule. Without its own .git it is not checked out.
             if path.join(".git").symlink_metadata().is_ok() {
@@ -198,6 +213,7 @@ mod tests {
         symlink("src", tree.join("was")).unwrap();
         write(&tree, &[("src/dir", "through a link")]);
         symlink("/nowhere", tree.join("dangling")).unwrap();
+        git(&tree, &["add", "dangling"]);
         // A second repository, such as another agent's worktree.
         git(&tree, &["worktree", "add", "-q", "nested", "-b", "nested"]);
         let status = || Command::new("git").arg("-C").arg(&tree).args(["status", "--short"]).output().unwrap().stdout;
@@ -232,6 +248,12 @@ mod tests {
             assert!(without(&[wrong]).unwrap_err().to_string().contains("to exclude"), "{wrong}");
         }
         assert!(without(&["."]).unwrap_err().to_string().contains("leaves no files"));
+
+        // Even a metadata lookup of the old tracked child would fail with a link loop.
+        fs::remove_file(tree.join("was")).unwrap();
+        symlink("was", tree.join("was")).unwrap();
+        let (found, _) = read(&tree, &[]).unwrap();
+        assert_eq!(found.0["worktree/was"], Entry::Link("was".into()));
     }
 
     #[test]

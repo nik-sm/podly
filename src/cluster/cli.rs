@@ -400,7 +400,7 @@ pub struct Submission {
     /// Copy a file or directory into input/, following links (repeatable)
     #[arg(long, value_name = "PATH")]
     input: Vec<PathBuf>,
-    /// Copy tracked and unignored files from a Git worktree into worktree/
+    /// Copy tracked and unignored files from a Git worktree into worktree/, preserving symbolic links
     #[arg(long, value_name = "DIR")]
     worktree: Option<PathBuf>,
     /// Exclude a path relative to this worktree. Repeat on each refresh.

@@ -3290,6 +3290,39 @@ fn a_missing_or_empty_command_cannot_submit_a_job() {
 }
 
 #[test]
+fn worktree_skips_tracked_files_behind_an_ignored_link_but_input_follows_the_link() {
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "");
+    let repo = lab.path("repo");
+    let conf = repo.join("conf");
+    fs::create_dir_all(conf.join("sub")).unwrap();
+    fs::write(conf.join("sub/data"), "original").unwrap();
+    for args in [["init", "-q"], ["add", "conf/sub/data"]] {
+        assert!(Command::new("git").current_dir(&repo).args(args).status().unwrap().success());
+    }
+    fs::rename(&conf, lab.path("outside")).unwrap();
+    fs::write(lab.path("outside/sub/data"), "outside contents").unwrap();
+    std::os::unix::fs::symlink("../outside", &conf).unwrap();
+    fs::write(repo.join(".gitignore"), "/conf\n").unwrap();
+
+    let submit = ["cluster", "submit", "--force", "--cmd", "true", "--worktree", repo.to_str().unwrap()];
+    let store = lab.path("s1/cluster/server/files");
+    lab.run("s1", &submit);
+    let sent = contents(&store);
+    assert!(sent.iter().any(|(_, text)| text.contains("worktree/.gitignore")));
+    assert!(!sent.iter().any(|(_, text)| text.contains("worktree/conf") || text == "outside contents"), "{sent:?}");
+
+    let preview = lab.run("s1", &[&submit[..], &["--dry-run", "--json"]].concat());
+    let preview: serde_json::Value = serde_json::from_str(&preview).unwrap();
+    assert_eq!(preview["bytes"], 6);
+    lab.run("s1", &[&submit[..], &["--input", conf.to_str().unwrap()]].concat());
+    let sent = contents(&store);
+    assert!(sent.iter().any(|(_, text)| text.contains("input/conf/sub/data")));
+    assert!(sent.iter().any(|(_, text)| text == "outside contents"));
+}
+
+#[test]
 #[ignore = "requires rootless Podman and the podly base image"]
 fn resubmission_applies_only_the_exclusions_given_with_the_new_worktree() {
     let mut lab = Lab::new();
