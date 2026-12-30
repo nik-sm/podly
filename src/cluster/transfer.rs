@@ -246,7 +246,9 @@ fn deliver(containers: &Containers, mut server: Membership, shared: &Mutex<Share
                     step("confirmed");
                     let job = parcels.swap_remove(place).job;
                     if let Err(error) = retire(containers, &job) {
-                        shared.lock().trouble = Some(format!("cannot remove job {job}: {error:#}"));
+                        eprintln!(
+                            "podly worker: cannot remove job {job}: {error:#}. Cleanup resumes at the next worker start."
+                        );
                     }
                 }
             }

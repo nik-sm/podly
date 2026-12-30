@@ -1271,6 +1271,32 @@ fn files_travel_with_a_job_and_back() {
 
 #[test]
 #[ignore = "requires rootless Podman and the podly base image"]
+fn a_failed_removal_after_delivery_does_not_block_drain() {
+    let mut lab = Lab::new();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    lab.work("oak", 1, "");
+    let id = lab.id("sent");
+    let jobs = lab.path("oak/cluster/worker/jobs");
+    // Force the rename to fail after the server confirms delivery.
+    let obstacle = jobs.join(format!(".retired-{id}"));
+    fs::write(&obstacle, "").unwrap();
+    lab.run("s1", &["cluster", "submit", "--force", "--id", &id, "--cmd", "echo done >output/file"]);
+    wait("cleanup fails", || lab.log("oak").contains("cannot remove job").then_some(()));
+    fs::remove_file(obstacle).unwrap();
+    lab.run("oak", &["worker", "stop", "--drain"]);
+    let (_, worker) = lab.running.last_mut().unwrap();
+    assert!(wait("the worker drains", || worker.try_wait().unwrap()).success());
+    lab.running.pop();
+    lab.run("oak", &["worker", "stop", "--wait"]);
+    lab.work("oak", 1, "");
+    wait("cleanup resumes", || (lab.jobs_left("oak") == 0).then_some(()));
+    assert!(lab.collect("s1", "sent", "out").status.success());
+    assert_eq!(fs::read(lab.path("out/file")).unwrap(), b"done\n");
+}
+
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
 fn a_worker_never_sends_partially_deleted_results() {
     for server in ["s1", "s2"] {
         let mut lab = Lab::new();

@@ -150,14 +150,19 @@ impl Worker {
         // A crash can leave a retired folder between rename and sync. Commit
         // any such renames before deleting leftovers and unaccepted jobs.
         File::open(&containers.folder)?.sync_all()?;
+        let mut leftovers = HashSet::new();
         for entry in fs::read_dir(&containers.folder)? {
-            let path = entry?.path();
-            if !own.iter().any(|job| containers.job(&job.id) == path) {
-                remove_all(&path)?;
+            leftovers.insert(entry?.path());
+        }
+        let mut outputs = VecDeque::new();
+        for job in own {
+            if leftovers.remove(&containers.job(&job.id)) && job.end.is_some() {
+                outputs.push_back(job.id);
             }
         }
-        let over = own.into_iter().filter(|job| job.end.is_some() && containers.job(&job.id).exists());
-        let outputs = over.map(|job| job.id).collect();
+        for path in leftovers {
+            remove_all(&path)?;
+        }
         let files = Arc::new(Files::open(&folder.join("files"), false)?);
         let delivery = Delivery::start(containers.clone(), server.clone());
         let (seen, canceled, helpers, stopping) = (0, HashSet::new(), Vec::new(), HashMap::new());
@@ -241,7 +246,6 @@ impl Worker {
                     && self.journal.store().open_jobs()?.is_empty()
                     && self.outputs.is_empty()
                     && self.delivery.moving().is_empty()
-                    && self.delivery.trouble().is_ok()
                     && control::confirmed(dir)? == Mode::Stopped
                 {
                     return Ok(());
