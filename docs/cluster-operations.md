@@ -65,10 +65,6 @@ podly worker start --cpus 2 --ram-gb 8 --scratch-gb 10 --tag build --save
 
 The worker and the job both use `--scratch-gb`. The worker offers a total budget. Each job reserves part of the budget. Without a budget, the scheduler ignores scratch requests. The worker checks free disk space independently. The worker never enforces a disk quota.
 
-A worker selects GPU indices. For example, `--gpus 0` offers the first GPU. A job requests a count, so `--gpus 0` requests no GPU. Workers also accept a comma-separated list, `auto` for all devices or `none` to withdraw GPUs.
-
-Install `nvidia-smi` and configure NVIDIA CDI for rootless Podman. The worker tests each selected GPU in a read-only container at startup. Worker doctor tests the saved selection. If `nvidia-cdi-hook` fails, check the OCI runtime. [crun 1.26](https://github.com/containers/crun/releases/tag/1.26) includes the [read-only mount fix](https://github.com/containers/crun/issues/1924). The hardware test passed with crun 1.31. Use `--gpus none` to run CPU jobs while correcting GPU setup.
-
 The worker tests CPU and memory enforcement in a real container. Hosts without delegated cgroups v2 support, including many AlmaLinux 8 installations, need explicit consent for accounting alone. The next command allows jobs to exceed reservations for this run. Add `--save` to remember that choice.
 
 ```sh
@@ -76,6 +72,26 @@ podly worker start --no-enforce-resource-limits
 ```
 
 Use `--enforce-resource-limits` to require CPU and RAM enforcement again. Add `--save` to keep the change. Use `--reset` to ignore all saved options for one run. With `--reset --save`, Podly replaces the saved options with the defaults plus any options on the same command. Stop the worker before changing settings.
+
+## Choose a container runtime and GPUs
+
+Podman uses a program called an **OCI runtime** to start each container. Podly uses Podman’s default runtime unless the operator selects `runc` or `crun` with `--runtime` on `cluster join` or `worker start`. The choice applies only to this worker’s jobs and checks. The worker’s `--image` selects the test image. The server pins each job image.
+
+Install the selected runtime on the worker. On a registered, stopped worker, save the choice for foreground runs and the installed service.
+
+```sh
+podly worker start --runtime runc --save
+```
+
+Omit `--save` to try a runtime for one foreground run. Run `podly worker doctor` in another terminal to test the **saved** runtime and GPUs. To restore Podman’s choice and keep the other saved settings, stop the worker and run the next command.
+
+```sh
+podly worker start --runtime default --save
+```
+
+For NVIDIA GPUs, install `nvidia-smi` and configure NVIDIA CDI for rootless Podman. Add `--gpus 0` to offer the first GPU. Workers also accept a list of indices such as `0,2`, `auto` for all GPUs or `none` to withdraw all GPUs. Jobs request a count, so `cluster submit --gpus 1` requests one GPU.
+
+The worker tests each selected GPU in a read-only container at startup. If `nvidia-cdi-hook` fails, try `--runtime runc` or install [crun 1.26 or later](https://github.com/containers/crun/releases/tag/1.26) with the [read-only mount fix](https://github.com/containers/crun/issues/1924). Use `--gpus none` to run CPU jobs while correcting GPU setup.
 
 ## Install or remove services
 
@@ -100,7 +116,7 @@ podly worker doctor --json
 podly cluster dashboard
 ```
 
-Run each doctor on the corresponding machine. The worker check uses saved settings. The dashboard shows live settings. Use the arrow keys and Enter for details, Tab for job views, Space for charts, Esc to go back and q to quit. A chart gap indicates a missing measurement.
+Run each doctor on the corresponding machine. The worker check uses saved settings. The dashboard shows live capacity and utilization. Use the arrow keys and Enter for details, Tab for job views, Space for charts, Esc to go back and q to quit. A chart gap indicates a missing measurement.
 
 ```sh
 podly worker stop --drain --wait
