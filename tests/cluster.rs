@@ -983,6 +983,46 @@ fn files_travel_with_a_job_and_back() {
     }
 }
 
+#[test]
+#[ignore = "requires rootless Podman and the podly base image"]
+fn a_worker_never_sends_partially_deleted_results() {
+    for server in ["s1", "s2"] {
+        let mut lab = Lab::new();
+        lab.serve("s1", "");
+        lab.join("s1", "oak");
+        lab.work("oak", 1, "retired");
+        let id = lab.id("sent");
+        let script = "echo one >output/a; echo two >output/b";
+        lab.run("s1", &["cluster", "submit", "--force", "--id", &id, "--cmd", script]);
+        lab.crashed("oak");
+
+        // Stop at the start of recursive deletion and simulate one unlink.
+        let mut entries = fs::read_dir(lab.path("oak/cluster/worker/jobs")).unwrap();
+        let folder = entries.next().unwrap().unwrap().path();
+        assert!(entries.next().is_none());
+        assert_ne!(folder, lab.path("oak/cluster/worker/jobs").join(&id));
+        fs::remove_file(folder.join("files/output/b")).unwrap();
+
+        if server == "s2" {
+            lab.serve("s2", "");
+            lab.join("s2", "oak");
+        }
+        lab.work("oak", 1, "");
+        wait("the worker discards the leftover folder", || (lab.jobs_left("oak") == 0).then_some(()));
+        assert!(lab.collect("s1", "sent", "original").status.success());
+        assert_eq!(contents(&lab.path("original")), [("a".into(), "one\n".into()), ("b".into(), "two\n".into())]);
+        if server == "s2" {
+            wait("the successor learns the outcome", || lab.status("s2", "sent").filter(succeeded));
+            let row: serde_json::Value =
+                serde_json::from_str(&lab.run("s2", &["cluster", "status", &id, "--json"])).unwrap();
+            assert_eq!(row["results"]["state"], "lost", "{row}");
+            let out = lab.collect("s2", "sent", "successor");
+            assert!(!out.status.success(), "{out:?}");
+            assert!(!lab.path("successor").exists());
+        }
+    }
+}
+
 /// Every step after which a crash could lose files, or delete the only copy.
 #[test]
 #[ignore = "requires rootless Podman and the podly base image"]

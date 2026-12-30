@@ -142,7 +142,9 @@ impl Worker {
             oci_runtime: offer.runtime(),
             podly,
         };
-        // A folder without a journal entry is from a job that never started here.
+        // A crash can leave a retired folder between rename and sync. Commit
+        // any such renames before deleting leftovers and unaccepted jobs.
+        File::open(&containers.folder)?.sync_all()?;
         for entry in fs::read_dir(&containers.folder)? {
             let path = entry?.path();
             if !own.iter().any(|job| containers.job(&job.id) == path) {

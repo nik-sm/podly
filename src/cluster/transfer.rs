@@ -1,6 +1,7 @@
 //! How a worker gets the files of its jobs and sends the results, while other
 //! jobs run. Nothing here decides whether a job starts.
 use std::{
+    fs::{self, File},
     path::Path,
     sync::{
         Arc,
@@ -244,8 +245,8 @@ fn deliver(containers: &Containers, mut server: Membership, shared: &Mutex<Share
                 if done {
                     step("confirmed");
                     let job = parcels.swap_remove(place).job;
-                    if let Err(error) = remove_all(&containers.job(&job)) {
-                        shared.lock().trouble = Some(format!("{error:#}"));
+                    if let Err(error) = retire(containers, &job) {
+                        shared.lock().trouble = Some(format!("cannot remove job {job}: {error:#}"));
                     }
                 }
             }
@@ -256,6 +257,16 @@ fn deliver(containers: &Containers, mut server: Membership, shared: &Mutex<Share
             }
         }
     }
+}
+
+/// A restart redelivers any finished job whose folder still bears its ID.
+/// Commit the rename before deleting even one file. No job ID contains a dot.
+fn retire(containers: &Containers, job: &str) -> Result<()> {
+    let retired = containers.folder.join(format!(".retired-{job}"));
+    fs::rename(containers.job(job), &retired)?;
+    File::open(&containers.folder)?.sync_all()?;
+    step("retired");
+    remove_all(&retired)
 }
 
 fn pack(folder: &Path) -> Result<Option<Parcel>> {
