@@ -318,8 +318,21 @@ def services(podly):
                 assert all(item["ok"] for item in checks), checks
                 if role == "worker":
                     assert any("runtime runc" in item["detail"] for item in checks), checks
-            first = oak.submit("before", 0)
-            assert oak.results(first) == [first, first]
+            # runuser -l opens a PAM session. Check both sides of the final logout.
+            state = "loginctl show-user dev --property=State --value"
+            pids = {}
+            for host, unit in ((oak, "podly-server"), (elm, "podly-worker")):
+                assert host.do(state) in ("active", "online")
+                pids[host] = int(host.do(f"systemctl --user show {unit} --property=MainPID --value"))
+                wait("last logout", lambda: host.machine.do(state) == "lingering")
+            # setpriv lets the client submit and collect without opening another login.
+            client = "cd /home/dev && HOME=/home/dev setpriv --reuid=dev --regid=dev --init-groups podly cluster"
+            first = oak.machine.do(f"{client} submit --cmd 'echo before >output/message'")
+            oak.machine.do(f"{client} collect {first} before --timeout 20s")
+            assert oak.machine.do("cat /home/dev/before/message") == "before"
+            for host, pid in pids.items():
+                assert host.machine.do(state) == "lingering"
+                host.machine.do(f"test -d /proc/{pid}")
             for host in (oak, elm):
                 host.machine.do("sync")
                 host.machine.cut_power()
