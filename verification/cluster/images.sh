@@ -17,7 +17,7 @@ cd "$root"
 unset PODLY_CLUSTER_DIR
 export PODLY_STATE_DIR="$root/server" PODLY_CONFIG_DIR="$root/config"
 mkdir project context
-"$bin" cluster serve --listen 127.0.0.1:0 >server.log 2>&1 &
+"$bin" cluster init --listen 127.0.0.1:0 >server.log 2>&1 &
 server=$!
 for i in {1..100}; do "$bin" cluster status &>/dev/null && break; sleep .1; done
 "$bin" cluster invite | PODLY_STATE_DIR="$root/worker" "$bin" cluster join --no-start --name images
@@ -55,7 +55,7 @@ if "$bin" cluster build --image game context; then exit 1; fi
 b=$("$bin" cluster submit --force --image game --image-entrypoint)
 c=$("$bin" cluster submit --force --image "$image_id" --entrypoint /print)
 if "$bin" cluster submit --force --image unknown --cmd true; then exit 1; fi
-CONTAINERS_STORAGE_CONF="$root/run.conf" PODLY_STATE_DIR="$root/worker" "$bin" worker run --image docker.io/library/debian:trixie-slim --accounting-only --cpus 2 >worker.log 2>&1 &
+CONTAINERS_STORAGE_CONF="$root/run.conf" PODLY_STATE_DIR="$root/worker" "$bin" worker start --image docker.io/library/debian:trixie-slim --accounting-only --cpus 2 >worker.log 2>&1 &
 worker=$!
 "$bin" cluster wait "$a" "$b" "$c" --timeout 60
 for pair in "$a A" "$b B" "$c A"; do

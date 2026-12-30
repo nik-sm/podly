@@ -56,7 +56,7 @@ ready() {
 server=$!
 ready "$server" cluster status
 cluster invite | cluster join --name gpu-probe --no-start
-"$bin" worker run --cpus 2 --ram-gb 8 --image "$image" --gpus 0 "$@" >worker.log 2>&1 &
+"$bin" worker start --cpus 2 --ram-gb 8 --image "$image" --gpus 0 "$@" >worker.log 2>&1 &
 worker=$!
 online() { cluster workers | grep -q online; }
 ready "$worker" online

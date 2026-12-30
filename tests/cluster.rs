@@ -133,7 +133,7 @@ exec {podman} \"$@\"
         let image = std::env::var("PODLY_TEST_IMAGE").unwrap_or_else(|_| "localhost/podly-base".into());
         self.start(
             machine,
-            &["cluster", "serve", "--image", &image, "--listen", address.as_deref().unwrap_or("127.0.0.1:0")],
+            &["cluster", "init", "--image", &image, "--listen", address.as_deref().unwrap_or("127.0.0.1:0")],
             crash,
         );
         wait("the server starts", || member.exists().then_some(()));
@@ -154,7 +154,7 @@ exec {podman} \"$@\"
         let image = std::env::var("PODLY_TEST_IMAGE").unwrap_or_else(|_| "localhost/podly-base".into());
         self.start(
             machine,
-            &["worker", "run", "--accounting-only", "--cpus", &slots.to_string(), "--image", &image],
+            &["worker", "start", "--accounting-only", "--cpus", &slots.to_string(), "--image", &image],
             crash,
         );
         wait("the worker is ready", || (self.log(machine).matches("ready for").count() > before).then_some(()));
@@ -585,7 +585,7 @@ fn a_worker_takes_no_jobs_if_podman_does_not_isolate_them() {
     lab.join("s1", "oak");
     let image = std::env::var("PODLY_TEST_IMAGE").unwrap_or_else(|_| "localhost/podly-base".into());
     let refused = |without: &str, image: &str| -> String {
-        let mut worker = lab.command("oak", &["worker", "run", "--accounting-only", "--image", image]);
+        let mut worker = lab.command("oak", &["worker", "start", "--accounting-only", "--image", image]);
         let worker = worker.env("WITHOUT", without).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         let mut worker = worker.spawn().unwrap();
         let ended = wait_or_kill(&mut worker);
@@ -887,7 +887,7 @@ impl Lab {
         let share = self.path("shared");
         fs::create_dir(&share).unwrap();
         let dir = share.to_str().unwrap();
-        self.start("s1", &["cluster", "serve", "--listen", "127.0.0.1:0", "--shared-data", dir], "");
+        self.start("s1", &["cluster", "init", "--listen", "127.0.0.1:0", "--shared-data", dir], "");
         wait("server starts", || self.ask("s1", &["cluster", "status"]).status.success().then_some(()));
         let invitation = self.run("s1", &["cluster", "invite"]);
         for (args, expected) in [(vec![], false), (vec!["--shared-data", dir], true)] {
@@ -1032,7 +1032,7 @@ fn saved_worker_resources_and_job_requests_control_real_jobs() {
         "oak",
         &[
             "worker",
-            "run",
+            "start",
             "--accounting-only",
             "--save",
             "--tag",
@@ -1048,7 +1048,7 @@ fn saved_worker_resources_and_job_requests_control_real_jobs() {
     );
     wait("worker starts", || lab.log("oak").contains("ready for jobs with 2 CPUs and 6 GB").then_some(()));
     lab.kill("oak");
-    lab.start("oak", &["worker", "run"], "");
+    lab.start("oak", &["worker", "start"], "");
     wait("worker uses saved settings", || {
         (lab.log("oak").matches("ready for jobs with 2 CPUs and 6 GB").count() == 2).then_some(())
     });

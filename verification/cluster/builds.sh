@@ -23,7 +23,7 @@ server=$!
 for i in {1..100}; do cluster status &>/dev/null && break; sleep .1; done
 cluster invite | "$bin" cluster join --name oak --no-start
 start() {
-    "$bin" worker run --accounting-only --cpus 20 --ram-gb 40 >worker.log 2>&1 &
+    "$bin" worker start --accounting-only --cpus 20 --ram-gb 40 >worker.log 2>&1 &
     worker=$!
     for i in {1..100}; do cluster workers | grep -q online && return; sleep .1; done
     cat worker.log

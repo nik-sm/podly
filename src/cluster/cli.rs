@@ -71,11 +71,8 @@ pub enum ClusterCommand {
     /// server over TLS on TCP port 7312 by default. Workers need no incoming
     /// Podly ports. Use --listen 127.0.0.1:7312 for local use or SSH forwarding.
     /// Run podly cluster invite in another terminal to add workers.
-    #[command(
-        visible_alias = "serve",
-        after_help = "On this server in a second terminal:
-  podly cluster invite | podly cluster join --name oak"
-    )]
+    #[command(after_help = "On this server in a second terminal:
+  podly cluster invite | podly cluster join --name oak")]
     Init {
         /// Install the server as a systemd user service and enable linger for this account
         #[arg(long)]
@@ -294,8 +291,8 @@ pub struct ResourceOptions {
     /// Memory to reserve in GB (default 4)
     #[arg(long, value_parser=clap::value_parser!(u32).range(1..))]
     pub ram_gb: Option<u32>,
-    /// Local scratch space to reserve in GB (default 1)
-    #[arg(long = "disk-gb")]
+    /// Reserve local scratch space in GB on workers with a scratch budget (default 1, no quota)
+    #[arg(long)]
     pub scratch_gb: Option<u32>,
     /// Whole GPUs to reserve exclusively (default 0)
     #[arg(long)]
@@ -474,8 +471,7 @@ pub enum WorkerCommand {
     ///
     /// A terminal interrupt leaves jobs running. The worker resumes supervision
     /// on the next start. New service settings require --save.
-    #[command(visible_alias = "start")]
-    Run {
+    Start {
         #[command(flatten)]
         offer: super::resources::Offer,
         /// Remember these worker settings for later runs on this machine
@@ -554,7 +550,7 @@ pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
             }
             join(&dir, &client, &name.unwrap_or_else(|| env.hostname()), shared_data.as_deref())?;
             if !no_start && !install_services {
-                worker(WorkerCommand::Run { offer, save }, state)?;
+                worker(WorkerCommand::Start { offer, save }, state)?;
             } else if save || install_services {
                 let offer = offer.resolve(&dir)?;
                 offer.capacity()?;
@@ -583,7 +579,7 @@ pub fn worker(command: WorkerCommand, state: &Path) -> Result<()> {
         }
         WorkerCommand::Stop { drain, wait } => super::work::stop(&folder(state, "worker")?, drain, wait),
         WorkerCommand::Service => run_worker(state, Default::default(), false, false),
-        WorkerCommand::Run { offer, save } => {
+        WorkerCommand::Start { offer, save } => {
             if services::installed(state, services::WORKER)? {
                 ensure!(
                     save || offer == Default::default(),

@@ -50,13 +50,13 @@ END
         self.do(f"setsid {command} >>{log} 2>&1 </dev/null &")
 
     def serve(self):
-        self.start(f"podly cluster serve --image {IMAGE}", "server.log")
+        self.start(f"podly cluster init --image {IMAGE}", "server.log")
         wait("the server answers", lambda: self.machine.ask("podly cluster status", user="dev")[0] == 0)
 
     def work(self, slots=2):
         ready = lambda: self.machine.ask("cat worker.log", user="dev")[1].count("ready for")
         before = ready()
-        self.start(f"podly worker run --cpus {slots} --ram-gb 8 --image {IMAGE}", "worker.log")
+        self.start(f"podly worker start --cpus {slots} --ram-gb 8 --image {IMAGE}", "worker.log")
         try:
             wait("the worker is ready", lambda: ready() > before)
         except AssertionError as late:
@@ -117,13 +117,13 @@ def network_file_systems(podly):
         print(elm.do("findmnt -rno TARGET,FSTYPE | grep -E 'mnt|sshfs'"))
         invitation = "podly:" + "ab" * 16 + "-" + "cd" * 16 + "@127.0.0.1:1\n"
         for folder, name in (("/mnt/nfs4/home", "NFS"), ("/mnt/nfs3/home", "NFS"), ("/home/dev/sshfs", "FUSE")):
-            for command in ("cluster serve", "cluster join", "worker run"):
+            for command in ("cluster init", "cluster join", "worker start"):
                 code, text = elm.ask(f"PODLY_STATE_DIR={folder}/x timeout 10 /lab/podly {command}", user="dev", text=invitation)
                 assert code == 1 and f"is on {name}, but the server and the workers need a local disk" in text, (folder, command, code, text)
             assert elm.do(f"find {folder}/x -type f", user="dev") == "", "it wrote something there"
         elm.do("podman load -q -i /lab/image.tar",user="dev")
         for folder in ("/home/dev/local", "/mnt/memory/x"):
-            code, text = elm.ask(f"PODLY_STATE_DIR={folder} timeout 3 /lab/podly cluster serve --image {IMAGE}", user="dev")
+            code, text = elm.ask(f"PODLY_STATE_DIR={folder} timeout 3 /lab/podly cluster init --image {IMAGE}", user="dev")
             assert code == 124 and "listening" in text, (folder, code, text)
 
 
@@ -137,7 +137,7 @@ def shared_volume(podly):
         oak.machine.do("""mkdir -p /export && chown dev /export
             echo '/export 10.7.0.0/24(rw,sync,no_subtree_check,fsid=0)' >/etc/exports && systemctl start nfs-server""")
         elm.machine.do("mkdir /mnt/jobs && mount -t nfs4 10.7.0.1:/ /mnt/jobs")
-        oak.start(f"podly cluster serve --image {IMAGE} --shared-data /export", "server.log")
+        oak.start(f"podly cluster init --image {IMAGE} --shared-data /export", "server.log")
         wait("server online", lambda: oak.machine.ask("podly cluster status", user="dev")[0] == 0)
         oak.do("podly cluster config set shared-output-gb 200")
         oak.do("echo data >/export/data/example")
@@ -271,7 +271,7 @@ def image_transfer(podly):
         oak.serve()
         elm.join(oak)
         assert not elm.do("podman images -q")
-        elm.start("podly worker run --cpus 2 --ram-gb 8", "worker.log")
+        elm.start("podly worker start --cpus 2 --ram-gb 8", "worker.log")
         try:
             wait("ready after image import", lambda: "ready for" in elm.do("cat worker.log"))
         except AssertionError as error:

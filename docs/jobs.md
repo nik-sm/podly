@@ -23,7 +23,7 @@ podly cluster submit --cpus 2 --ram-gb 6 --time-limit 30m --wait \
   --cmd 'echo "$PODLY_CPUS CPUs, $PODLY_RAM_GB GB"'
 ```
 
-Use `--gpus` for whole GPUs, `--gpu-model` for a model such as L4 and `--gpu-memory-gb` for minimum memory per GPU. Use `--worker` or repeated `--tag` options to select workers. Use `--exclusive` to run alone on a worker. Use `--disk-gb` to request local scratch space.
+Use `--gpus` for whole GPUs, `--gpu-model` for a model such as L4 and `--gpu-memory-gb` for minimum memory per GPU. Use `--worker` or repeated `--tag` options to select workers. Use `--exclusive` to run alone on a worker. Use `--scratch-gb` to request local scratch space.
 
 A busy worker counts as a match. When no online worker can run the job, submission and resubmission fail. Use `--dry-run` to check the request or `--force` to queue despite the warning. Forced jobs can wait indefinitely.
 

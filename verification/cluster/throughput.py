@@ -53,7 +53,7 @@ with tempfile.TemporaryDirectory() as temp:
     try:
         ready(lambda: cluster("status", "--json"))
         subprocess.run([binary, "cluster", "join", "--no-start"], text=True, input=cluster("invite")+"\n", check=True)
-        worker = subprocess.Popen([binary, "worker", "run", "--cpus", "4", "--ram-gb", "16", "--accounting-only"])
+        worker = subprocess.Popen([binary, "worker", "start", "--cpus", "4", "--ram-gb", "16", "--accounting-only"])
         ready(lambda: "online" in cluster("workers"))
         print(f"cold {submit(tree,'A'):.3f}s", flush=True)
         cold = stored()

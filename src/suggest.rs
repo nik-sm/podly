@@ -10,7 +10,7 @@ use crate::cli::Cli;
 
 /// Words from similar tools. Real command names are found without this list.
 const OTHER_WORDS: &[(&str, &[&str])] = &[
-    ("start", &["podly run", "podly worker run", "podly cluster init"]),
+    ("start", &["podly run", "podly worker start", "podly cluster init"]),
     ("worker status", &["podly cluster workers"]),
     ("describe", &["podly info"]),
     ("inspect", &["podly info"]),
@@ -42,12 +42,14 @@ fn named(cmd: &Command, path: &str, word: &str, found: &mut Vec<String>) {
 
 fn commands_for(group: &str, word: &str) -> Vec<String> {
     let mut found = Vec::new();
-    named(&Cli::command(), "podly", word, &mut found);
+
     let in_group = format!("{group} {word}");
     for (_, commands) in OTHER_WORDS.iter().filter(|(w, _)| *w == word || *w == in_group) {
         found.extend(commands.iter().map(ToString::to_string));
     }
-    found.dedup();
+    if found.is_empty() {
+        named(&Cli::command(), "podly", word, &mut found);
+    }
     // Prefer the group that was typed.
     let (inside, outside): (Vec<_>, Vec<_>) =
         found.into_iter().partition(|command| command.starts_with(&format!("podly {group} ")));
@@ -75,7 +77,15 @@ pub fn explain(error: &Error, args: impl Iterator<Item = OsString>) -> Option<St
     }
     if error.kind() == ErrorKind::InvalidSubcommand {
         let word = strings(error, ContextKind::InvalidSubcommand).pop()?;
-        let group = if group == word { "" } else { group };
+        let mut parent = &Cli::command();
+        let mut path = Vec::new();
+        for arg in args.iter().filter(|a| !a.starts_with('-')).take_while(|a| a.as_str() != word) {
+            let Some(command) = parent.find_subcommand(arg) else { break };
+            path.push(command.get_name());
+            parent = command;
+        }
+        let path = path.join(" ");
+        let group = path.as_str();
         match (group, word.as_str()) {
             ("", "restart") => return Some("to restart this sandbox, run `podly stop` then `podly run`".into()),
             ("images", "ls" | "list") => return Some("list local images with `podman images`".into()),
@@ -118,9 +128,10 @@ fn wrong_commands_lead_to_the_right_ones() {
     for (typed, expected) in [
         ("status", "`podly cluster status`?"),
         ("submit", "`podly cluster submit`?"),
-        ("start", "`podly run` or `podly worker run` or `podly cluster init`?"),
+        ("start", "`podly run` or `podly worker start` or `podly cluster init`?"),
         ("describe", "`podly info`?"),
         ("cluster submti", "`podly cluster submit`?"),
+        ("cluster config get", "`podly cluster config set`?"),
         ("cluster stats", "`podly cluster status`?"),
         ("cluster nodes", "`podly cluster workers`?"),
         ("cluster start", "mean `podly cluster init`?"),

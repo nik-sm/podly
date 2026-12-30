@@ -53,7 +53,7 @@ if [[ -t 0 ]]; then
 fi
 if [[ "$role" == worker ]]; then
     cluster join --name probe --no-start
-    "$bin" worker run --cpus 2 --ram-gb 8 "$@" >test.log 2>&1 &
+    "$bin" worker start --cpus 2 --ram-gb 8 "$@" >test.log 2>&1 &
     pid=$!
     wait_for 600 cluster status test-complete
     cluster wait --timeout 120 test-complete
