@@ -37,10 +37,12 @@ for rare in NoRecovery NoFix NoDistantBlock; do
     depends 3 '{}' none Spec "INVARIANT $rare" 12
 done
 
-run_tlc Placement Spec 'INVARIANT Capacity Distinct Protected' 0 'CONSTANT Fault = "none"'
+run_tlc Placement Spec 'INVARIANT Capacity Distinct Protected CanBackfill' 0 'CONSTANT Fault = "none"'
 run_tlc Placement Spec 'INVARIANT Capacity' 12 'CONSTANT Fault = "forget"'
 run_tlc Placement Spec 'INVARIANT Distinct' 12 'CONSTANT Fault = "gpu"'
 run_tlc Placement Spec 'INVARIANT Protected' 12 'CONSTANT Fault = "bypass"'
+run_tlc Placement Spec 'INVARIANT Protected' 12 'CONSTANT Fault = "workspace"'
+run_tlc Placement Spec 'INVARIANT CanBackfill' 12 'CONSTANT Fault = "drain"'
 run_tlc Drain Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
 for fault in late cancel early undelivered unconfirmed restart invalid stale unlocked localOnly; do
     run_tlc Drain Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""

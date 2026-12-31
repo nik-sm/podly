@@ -109,6 +109,11 @@ impl ActiveBuilds {
         Ok(server.ready(&spec.after)? && self.holder(server, key)?.is_none())
     }
 
+    pub(super) fn protect(&mut self, server: &Server, key: String, job: &str) -> Result<()> {
+        self.occupied(server)?.insert(key, job.to_owned());
+        Ok(())
+    }
+
     /// Why a job is not ready, for people.
     pub(super) fn pending(
         &mut self,

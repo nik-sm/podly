@@ -1090,8 +1090,20 @@ impl Service {
         let mut builds = ActiveBuilds::default();
         let queue = server.queue()?;
         let queued: HashSet<_> = queue.iter().filter(|j| server.waits(j)).map(|j| &j.id).collect();
-        waiting.retain(|id, _| queued.contains(id));
         let workers = self.workers.lock();
+        // Rebuild this worker's reservation in queue order. A previously
+        // blocked job may now be ready ahead of the old reservation.
+        waiting.retain(|id, wait| {
+            if wait
+                .reserved
+                .as_ref()
+                .is_some_and(|w| w == &member.name || workers.get(w).is_none_or(|seen| seen.last.elapsed() >= ONLINE))
+            {
+                wait.reserved = None;
+            }
+            queued.contains(id)
+        });
+        let mut reserved = false;
         for job in queue.iter().filter(|j| queued.contains(&j.id)) {
             let spec: Spec = serde_json::from_str(&job.spec)?;
             let key = spec.workspace()?;
@@ -1131,23 +1143,22 @@ impl Service {
                     waiting.remove(&job.id);
                     step("granted");
                 }
-            } else if capacity.free().allocate(&member.name, &request).is_none() {
-                if wait.reserved.as_ref() == Some(&member.name) {
-                    wait.reserved = None;
-                }
-            } else if now.duration_since(since) >= super::placement::GRACE {
-                // Only one eligible worker drains. A different worker may run
-                // the job sooner if all requested resources become available.
-                if wait
-                    .reserved
-                    .as_ref()
-                    .is_none_or(|w| workers.get(w).is_none_or(|seen| seen.last.elapsed() >= ONLINE))
-                {
-                    wait.reserved = Some(member.name.clone());
-                }
-                if wait.reserved.as_ref() == Some(&member.name) {
-                    break;
-                }
+                continue;
+            }
+            if !reserved
+                && wait.reserved.is_none()
+                && now.duration_since(since) >= super::placement::GRACE
+                && capacity.free().allocate(&member.name, &request).is_some()
+            {
+                wait.reserved = Some(member.name.clone());
+                reserved = true;
+                free.reserve(&request);
+            }
+            // A later build on any worker would occupy the workspace.
+            if wait.reserved.is_some()
+                && let Some(key) = key
+            {
+                builds.protect(server, key, &job.id)?;
             }
         }
         Ok(())
@@ -1327,9 +1338,15 @@ impl Service {
                 worker.last_seen_secs = Some(seen.last.elapsed().as_secs());
                 worker.capacity = seen.capacity.clone();
                 worker.free = seen.free.clone();
-                worker.reserved_for =
-                    waiting.iter().find(|(_, w)| w.reserved.as_ref() == Some(&worker.name)).map(|(id, _)| id.clone());
-                worker.reserved = worker.reserved_for.is_some();
+                if let Some(free) = &mut worker.free
+                    && let Some((id, _)) = waiting.iter().find(|(_, w)| w.reserved.as_ref() == Some(&worker.name))
+                    && let Some(job) = server.store().get(id)?
+                    && server.waits(&job)
+                {
+                    free.reserve(&serde_json::from_str::<Spec>(&job.spec)?.resources);
+                    worker.reserved_for = Some(id.clone());
+                    worker.reserved = true;
+                }
                 worker.online = seen.last.elapsed() < ONLINE;
                 worker.open = seen.open.clone();
                 worker.moving = seen.moving.clone();

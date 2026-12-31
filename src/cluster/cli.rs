@@ -232,8 +232,8 @@ They use set -euo pipefail. Use ${NAME:-default} for optional variables.")]
     },
     /// Show worker availability, capacity and resource limits
     ///
-    /// Free counts show capacity left after assignments. An exclusive job has the worker to itself.
-    /// A reserved worker holds capacity for an earlier job. Both states can apply.
+    /// Free counts show capacity left after assignments and reservations.
+    /// A reserved worker can run other jobs in the space left over. An exclusive job runs alone.
     /// Use podly cluster submit --dry-run to check availability for a specific job.
     Workers {
         /// Print JSON

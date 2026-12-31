@@ -118,7 +118,7 @@ The cluster check also runs the following models and verifies counterexamples wi
 | [Recovery](Recovery.tla) | Former assignments, partial journal reports, temporary packing failures and lost results |
 | [Replay](Replay.tla) | Alternating live updates and history when both queues have records and replies arrive |
 | [Retire](Retire.tla) | Acknowledged result folders, interrupted deletion and redelivery after a worker restart |
-| [Placement](Placement.tla) | Worker capacity, exclusive GPUs and reservations |
+| [Placement](Placement.tla) | Worker capacity, GPU allocation and backfilling around one protected job |
 | [Affinity](Affinity.tla) | Bounded preference for the previous build worker |
 | [Workspace](Workspace.tla) | Serial builds across recovery and per-worker reuse after normal exits or missing outputs |
 | [Drain](Drain.tla) | Assignments in transit, late reports, refusal without a supervisor, separate termination, result delivery, confirmation and explicit restart |
@@ -139,6 +139,7 @@ The server can assign replacement B while worker Oak is offline. Original job A 
 
 | What can go wrong | Model fault | Rust test in [the process suite](../../tests/cluster.rs) |
 |---|---|---|
+| A later job takes reserved resources or a workspace, or a busy GPU blocks independent builds | Placement `bypass`, `workspace`, `drain` | [The GPU reservation test](../../src/cluster/serve/tests.rs) |
 | Changing an earlier job hides an unfinished job on the next page | Depends `offset` | [The queue pagination test](../../src/cluster/serve/tests.rs) |
 | A job leaves an unreadable build that blocks cache eviction | Workspace `scan` | [The cache trimming test](../../src/cluster/work/cache.rs) |
 | A worker rejoins between lookup and selection in `wait --any` | Delivery `rejoin` | [The wait test](../../src/cluster/cli/inspect.rs) |

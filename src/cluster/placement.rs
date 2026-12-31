@@ -120,9 +120,12 @@ impl Free {
         {
             return None;
         }
-        let count = usize::try_from(r.gpus).ok()?;
-        let devices: Vec<_> = self
-            .left
+        let devices = self.matching_gpus(r);
+        (devices.len() == r.gpus as usize).then_some(devices)
+    }
+
+    fn matching_gpus(&self, r: &Request) -> Vec<u32> {
+        self.left
             .devices
             .iter()
             .filter(|(_, gpu)| {
@@ -134,9 +137,22 @@ impl Free {
                         >= u64::from(r.gpu_memory_gb.unwrap_or_default()) * 1_000_000_000
             })
             .map(|(&id, _)| id)
-            .take(count)
-            .collect();
-        (devices.len() == count).then_some(devices)
+            .take(r.gpus as usize)
+            .collect()
+    }
+
+    /// Keep whatever part of the request is free now. Recompute on each
+    /// worker report, so newly freed resources go to the waiting job first.
+    pub(super) fn reserve(&mut self, r: &Request) {
+        if r.exclusive {
+            // Only an assignment sets the exclusive flag.
+            self.left.cpus = 0;
+            self.left.ram_gb = 0;
+            self.left.scratch_gb = self.left.scratch_gb.map(|_| 0);
+            self.left.devices.clear();
+        } else {
+            self.hold(r, &self.matching_gpus(r));
+        }
     }
 
     pub fn permits(mut self, r: &Request, assigned: &[u32]) -> bool {
@@ -165,9 +181,9 @@ mod tests {
     fn every_placement_in_a_small_cluster_matches_the_model() {
         let gpu = Gpu { model: "NVIDIA L4".into(), memory_mib: 23000 };
         let offer = Capacity {
-            cpus: 3,
-            ram_gb: 3,
-            scratch_gb: Some(3),
+            cpus: 4,
+            ram_gb: 4,
+            scratch_gb: Some(4),
             devices: [(2, gpu.clone()), (5, gpu)].into(),
             ..Default::default()
         };
@@ -175,7 +191,7 @@ mod tests {
             cpus: 1 + u32::from(id == 6),
             ram_gb: 1 + u32::from(id == 7),
             scratch_gb: 1 + u32::from(id == 4),
-            gpus: u32::from(id <= 3),
+            gpus: u32::from(id <= 3) + u32::from(id == 2),
             exclusive: id == 5,
             worker: (id == 8).then(|| "elm".into()),
             ..Default::default()
@@ -187,26 +203,39 @@ mod tests {
                 let mut free = offer.free();
                 let mut gpu = order.into_iter();
                 for &id in &held {
-                    let devices = if id <= 3 { gpu.next().into_iter().collect() } else { vec![] };
+                    let devices: Vec<_> = gpu.by_ref().take(request(id).gpus as usize).collect();
                     free.hold(&request(id), &devices);
                 }
                 let unused: BTreeSet<_> = gpu.collect();
-                for id in 1..=8 {
-                    if held.contains(&id) {
+                // Zero means no reservation. Otherwise compare every later
+                // request with the budget including the protected job.
+                for reserved in 0..=7 {
+                    if held.contains(&reserved) {
                         continue;
                     }
-                    let fits = id != 8
-                        && !held.contains(&5)
-                        && (id != 5 || held.is_empty())
-                        && [4, 6, 7]
-                            .into_iter()
-                            .all(|extra| held.len() + 1 + usize::from(id == extra || held.contains(&extra)) <= 3)
-                        && (id > 3 || !unused.is_empty());
-                    let found = free.allocate("oak", &request(id));
-                    assert_eq!(found.is_some(), fits, "held={held:?} request={id}");
-                    if let Some(ids) = found {
-                        assert_eq!(ids.len(), usize::from(id <= 3));
-                        assert!(ids.iter().all(|id| unused.contains(id)));
+                    let mut room = free.clone();
+                    let mut demand = held.clone();
+                    if reserved != 0 {
+                        room.reserve(&request(reserved));
+                        demand.push(reserved);
+                    }
+                    for id in reserved + 1..=8 {
+                        if held.contains(&id) {
+                            continue;
+                        }
+                        let fits = id != 8
+                            && !demand.contains(&5)
+                            && (id != 5 || demand.is_empty())
+                            && [4, 6, 7].into_iter().all(|extra| {
+                                demand.len() + 1 + usize::from(id == extra || demand.contains(&extra)) <= 4
+                            })
+                            && (id > 3 || demand.iter().map(|&x| request(x).gpus).sum::<u32>() + request(id).gpus <= 2);
+                        let found = room.allocate("oak", &request(id));
+                        assert_eq!(found.is_some(), fits, "demand={demand:?} request={id}");
+                        if let Some(ids) = found {
+                            assert_eq!(ids.len(), request(id).gpus as usize);
+                            assert!(ids.iter().all(|id| unused.contains(id)));
+                        }
                     }
                 }
             }
@@ -231,7 +260,30 @@ fn only_matching_and_available_gpus_may_reach_a_job() {
     let mut free = capacity.free();
     free.hold(&request, &[0]);
     assert_eq!(free.allocate("oak", &request), Some(vec![2]));
-    assert!(!free.permits(&request, &[0]));
+    assert!(!free.clone().permits(&request, &[0]));
+
+    // Hold the remaining matching GPU without blocking the other model.
+    free.reserve(&Request { gpus: 2, ..request.clone() });
+    assert_eq!(free.allocate("oak", &request), None);
+    assert_eq!(free.allocate("oak", &Request { gpus: 1, ..Default::default() }), Some(vec![5]));
+}
+
+#[test]
+fn an_exclusive_reservation_leaves_no_room_for_other_jobs() {
+    let mut free = Capacity {
+        cpus: 4,
+        ram_gb: 8,
+        scratch_gb: Some(5),
+        devices: [(1, Gpu { model: "L4".into(), memory_mib: 23000 })].into(),
+        enforced: true,
+        ..Default::default()
+    }
+    .free();
+    free.reserve(&Request { exclusive: true, ..Default::default() });
+    assert!(!free.exclusive);
+    assert!(free.left.enforced && free.left.devices.is_empty());
+    assert_eq!((free.left.cpus, free.left.ram_gb, free.left.scratch_gb), (0, 0, Some(0)));
+    assert!(free.allocate("oak", &Request::default()).is_none());
 }
 
 #[test]

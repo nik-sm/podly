@@ -143,7 +143,7 @@ podly cluster submit --cpus 2 --ram-gb 6 --time-limit 30m --wait \
 
 `--dry-run` checks files, permissions, dependencies and worker offers without uploading or reserving resources. A **matching** worker could run the job when idle. An **available** worker has room now. The preview explains why a match must wait (`unavailable_workers` in JSON).
 
-Check the state in `podly cluster workers` even when resources are free. **Exclusive** means one assigned job has the worker to itself. **Reserved** means the scheduler is holding back later jobs for a ready job that has waited 30 seconds. Both can apply at once. Another matching worker may still take the job first.
+In `podly cluster workers`, **exclusive** means one assigned job has the worker to itself. **Reserved** means the worker sets aside resources for one ready job that has waited 30 seconds. Later jobs can use the remaining capacity. For example, a CPU build can run while a graphics job waits for a GPU.
 
 - `--worker NAME` selects one worker. Repeat `--tag TAG` to require several tags. `--exclusive` runs the job alone.
 - `--gpus 1 --gpu-model L4 --gpu-memory-gb 20` requests one GPU with at least 20 GB. A mismatch shows each worker's models and memory per GPU in MiB. Use the full model name. Matching ignores case and accepts names without the NVIDIA prefix.

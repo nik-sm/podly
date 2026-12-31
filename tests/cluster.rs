@@ -4044,6 +4044,50 @@ fn preview_distinguishes_in_use_resources_from_a_worker_that_cannot_match() {
 }
 
 #[test]
+#[ignore = "waits for the scheduler's 30-second grace period"]
+fn a_reserved_worker_advertises_and_grants_the_same_spare_capacity() {
+    use podly::cluster::{
+        placement::{Capacity, GRACE, Gpu},
+        serve::{Request, Sync, call},
+    };
+    let mut lab = Lab::new();
+    lab.fake_default_image();
+    lab.serve("s1", "");
+    lab.join("s1", "oak");
+    let gpu = ["cluster", "submit", "--force", "--gpus", "1", "--cmd", "true"];
+    lab.run("s1", &gpu);
+    let protected = lab.run("s1", &gpu);
+    let mut worker = serde_json::from_slice(&fs::read(lab.path("oak/cluster/client/server.json")).unwrap()).unwrap();
+    let mut report = |number| {
+        let capacity = Capacity {
+            cpus: 4,
+            ram_gb: 16,
+            devices: [(0, Gpu { model: "L4".into(), memory_mib: 23000 })].into(),
+            ..Default::default()
+        };
+        let sync = Sync { sequence: (1, number), capacity: Some(capacity), ..Default::default() };
+        call(&mut worker, &Request::Sync(sync), &[]).unwrap();
+    };
+    report(1);
+    sleep(GRACE);
+    report(2);
+    let json = |args: &[&str]| -> serde_json::Value {
+        serde_json::from_str(&lab.run("s1", &[args, &["--json"]].concat())).unwrap()
+    };
+    let workers = json(&["cluster", "workers"]);
+    assert_eq!(workers[0]["reserved_for"], protected);
+    assert_eq!(workers[0]["free"]["resources"]["cpus"], 2);
+    let preview = |cpus| json(&["cluster", "submit", "--dry-run", "--cpus", cpus, "--cmd", "true"]);
+    assert_eq!(preview("3")["unavailable_workers"][0]["reserved_for"], protected);
+    assert_eq!(preview("2")["available_workers"][0], "oak");
+    let build = lab.run("s1", &["cluster", "submit", "--cpus", "2", "--cmd", "true"]);
+    report(3);
+    assert_eq!(json(&["cluster", "status", &build])["state"], "starting");
+    assert_eq!(json(&["cluster", "status", &protected])["state"], "queued");
+    assert!(preview("1")["available_workers"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn job_status_and_wait_timeout_show_only_the_current_download() {
     use podly::cluster::{
         placement::Capacity,

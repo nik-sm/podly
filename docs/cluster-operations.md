@@ -178,7 +178,7 @@ The ticks on the CPU and RAM bars and the edge markers (`›` and `‹`) on the 
 
 **Podly free / offered** shows unreserved capacity divided by the worker's offer. For example, `2/8 CPU` means jobs have reserved six of the eight CPUs offered to Podly. The host CPU chart can still show low usage while those jobs wait for I/O.
 
-An **exclusive** assignment blocks all other jobs on that worker. After a ready job waits 30 seconds for capacity, the scheduler can mark one suitable worker **reserved** and hold back later jobs there. Existing jobs continue. Another worker can still take the waiting job first. A worker can show both states. A sandbox sees the reservation even when the waiting job belongs to another project.
+An **exclusive** assignment blocks all other jobs on that worker. A **reserved** worker sets aside resources for one ready job that has waited 30 seconds. Free counts exclude those resources. Later jobs can use the remainder. Another worker can still take the waiting job first. Both states can apply at once. A sandbox sees the reservation even when the waiting job belongs to another project.
 
 Worker and job details show progress for incoming images, inputs and outgoing results. During a transfer, the worker estimates time remaining from the average payload rate for the current transfer. Short transfers may finish before a rate appears. Paused transfers and offline workers have no estimate.
 

@@ -855,7 +855,7 @@ impl<'a> Preview<'a> {
                 }
                 Some(_) => {
                     info.matching_workers.push(name.clone());
-                    if !worker.reserved && worker.free.as_ref().is_some_and(|f| f.allocate(name, resources).is_some()) {
+                    if worker.free.as_ref().is_some_and(|f| f.allocate(name, resources).is_some()) {
                         info.available_workers.push(name.clone());
                     } else {
                         info.unavailable_workers.push(Unavailable::new(&worker, resources));
@@ -938,7 +938,7 @@ impl<'a> Preview<'a> {
 }
 
 #[test]
-fn a_reservation_blocks_later_jobs_even_when_the_waiting_job_id_is_hidden() {
+fn previews_use_remaining_capacity_even_when_the_waiting_job_id_is_hidden() {
     use crate::cluster::placement::Capacity;
     let capacity = Capacity { cpus: 2, ram_gb: 8, ..Default::default() };
     let request = Default::default();
@@ -952,6 +952,9 @@ fn a_reservation_blocks_later_jobs_even_when_the_waiting_job_id_is_hidden() {
         ..Default::default()
     };
     let preview = |w| Preview::new(&request, &Default::default(), vec![w]);
+    worker.free.as_mut().unwrap().reserve(&request);
+    assert_eq!(preview(worker.clone()).available_workers, ["oak"]);
+    worker.free.as_mut().unwrap().hold(&request, &[]);
     let hidden = preview(worker.clone());
     assert_eq!(hidden.matching_workers, ["oak"]);
     assert!(hidden.available_workers.is_empty() && hidden.mismatches.is_empty() && hidden.problem().is_none());

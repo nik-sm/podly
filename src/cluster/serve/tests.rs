@@ -408,6 +408,65 @@ fn only_one_worker_holds_capacity_for_an_older_job() {
 }
 
 #[test]
+fn a_busy_gpu_leaves_room_for_independent_builds() -> Result<()> {
+    use crate::cluster::placement::{GRACE, Gpu, Request as Resources};
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path());
+    let oak = member(&service, "oak", Role::Machine);
+    let elm = member(&service, "elm", Role::Machine);
+    let report = || {
+        let mut report = sync(24);
+        let capacity = report.capacity.as_mut().unwrap();
+        capacity.ram_gb = 48;
+        capacity.scratch_gb = Some(10);
+        capacity.devices.insert(0, Gpu { model: "L4".into(), memory_mib: 23000 });
+        report
+    };
+    let add = |id, cpus, ram_gb, scratch_gb, gpus, workspace| {
+        let mut spec = Spec {
+            resources: Resources { cpus, ram_gb, scratch_gb, gpus, ..Default::default() },
+            ..Default::default()
+        };
+        if workspace {
+            spec.incremental =
+                Some(crate::cluster::workspace::Workspace { name: "game".into(), worktree: "tree".into() });
+            spec.input = Some(Content { hash: "a".repeat(64), size: 1 });
+        }
+        let mut server = service.server.lock();
+        let origin = server.id().to_owned();
+        server.submit(&origin, id, &serde_json::to_string(&spec)?)
+    };
+    add("render", 8, 4, 1, 1, false)?;
+    add("next", 2, 8, 2, 1, true)?;
+    add("later", 2, 8, 2, 1, false)?;
+    let mut render = work(&service, &oak, report()).0.remove(0);
+    for id in ["next", "later"] {
+        service.waiting.lock().get_mut(id).unwrap().since = Instant::now().checked_sub(GRACE);
+    }
+    add("same-workspace", 1, 4, 1, 0, true)?;
+    add("first", 8, 16, 3, 0, false)?;
+    // Six CPUs, 20 GB of RAM and 4 GB of scratch remain for later jobs.
+    add("too-wide", 7, 1, 1, 0, false)?;
+    add("too-much-ram", 2, 21, 1, 0, false)?;
+    add("too-much-scratch", 2, 1, 5, 0, false)?;
+    add("second", 5, 16, 3, 0, false)?;
+    for _ in 0..2 {
+        assert_eq!(ids(&work(&service, &oak, report()).0), ["render", "first", "second"]);
+        assert!(work(&service, &elm, sync(1)).0.is_empty());
+        let workers = service.worker_list(&service.server.lock())?;
+        let worker = workers.iter().find(|w| w.name == "oak").unwrap();
+        assert_eq!(worker.reserved_for.as_deref(), Some("next"));
+        let room = &worker.free.as_ref().unwrap().left;
+        assert_eq!((room.cpus, room.ram_gb, room.scratch_gb), (1, 4, Some(1)));
+    }
+    render.end = Some(End::exited(0));
+    let jobs = work(&service, &oak, Sync { news: vec![render], ..report() }).0;
+    assert_eq!(jobs.iter().find(|j| j.id == "next").unwrap().devices, [0]);
+    assert!(!ids(&jobs).contains(&"same-workspace"));
+    Ok(())
+}
+
+#[test]
 fn a_job_holds_back_only_a_worker_that_could_run_it() {
     let dir = tempfile::tempdir().unwrap();
     let service = service(dir.path());
@@ -438,7 +497,7 @@ fn a_job_holds_back_only_a_worker_that_could_run_it() {
     assert_eq!(ids(&work(&service, &oak, sync(2)).0), ["on-oak", "small"]);
     assert_eq!((holds("pinned"), holds("huge")), (None, None));
 
-    // Oak would drain for this one, but it stops reporting. Elm takes over.
+    // Oak stops reporting. Elm takes over the reservation.
     service.server.lock().cancel("pinned").unwrap();
     add("wide", 2, None);
     work(&service, &oak, sync(2));
@@ -460,6 +519,13 @@ fn a_job_holds_back_only_a_worker_that_could_run_it() {
     service.workers.lock().get_mut("oak").unwrap().last = Instant::now().checked_sub(ONLINE).unwrap();
     work(&service, &elm, sync(2));
     assert_eq!(holds("wide").as_deref(), Some("elm"));
+
+    // Oak can still start the job first. Elm's spare CPU is immediately free.
+    assert!(ids(&work(&service, &oak, sync(4)).0).contains(&"wide"));
+    let workers = service.worker_list(&service.server.lock()).unwrap();
+    let elm = workers.iter().find(|w| w.name == "elm").unwrap();
+    assert!(!elm.reserved);
+    assert_eq!(elm.free.as_ref().unwrap().left.cpus, 1);
 }
 
 #[test]
