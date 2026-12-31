@@ -46,6 +46,7 @@ fastrand = "2.5"
 parking_lot = "0.12"
 
 [lints.rust]
+warnings = "deny"
 unsafe_code = "warn"
 unused = "warn"
 unused_must_use = { level = "deny", priority = 1 }

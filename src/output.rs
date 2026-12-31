@@ -112,12 +112,14 @@ pub(crate) fn print_table<const N: usize>(headers: [&str; N], rows: &[[String; N
     print!("{}", table(headers, rows, screen().map_or(usize::MAX, |(columns, _)| columns)));
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn counted(n: impl Display + PartialEq + From<u8>, unit: &str) -> String {
     let suffix = if n == 1.into() { "" } else { "s" };
     format!("{n} {unit}{suffix}")
 }
 
 /// A size for people, such as `1.2 GB`.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn bytes(count: u64) -> String {
     if count == 1 {
         return "1 byte".into();

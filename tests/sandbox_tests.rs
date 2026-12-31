@@ -431,11 +431,14 @@ fn info_and_noninteractive_launch_report_a_removed_settings_folder() {
 #[test]
 fn removed_settings_need_approval_from_every_folder_below_them() {
     let ctx = TestCtx::new();
-    let repo = ctx.project("repo");
+    let repo = ctx.project("repo").canonicalize().unwrap();
     fs::create_dir(repo.join(".git")).unwrap();
     let package = repo.join("package");
     let deep = package.join("src/deep");
     fs::create_dir_all(&deep).unwrap();
+    // The path into the checkout can include a symlink, as in macOS /var.
+    let linked = ctx.tmp.path().join("linked");
+    std::os::unix::fs::symlink(&deep, &linked).unwrap();
     fs::create_dir(package.join(".podly")).unwrap();
     let hosts = |dir: &Path, name: &str| fs::write(dir.join(".podly/allowlist.txt"), name).unwrap();
     hosts(&repo, "repo.example\n");
@@ -449,7 +452,7 @@ fn removed_settings_need_approval_from_every_folder_below_them() {
 
     // The settings of the repository would silently take over here.
     fs::rename(package.join(".podly"), package.join("saved")).unwrap();
-    for dir in [&package, &deep] {
+    for dir in [&package, &deep, &linked] {
         assert_error(ctx.untrusted(dir, &run), "repeat with --trust");
         let loc = WorkspaceLocation::locate(dir);
         assert_eq!(loc.ws, repo);
@@ -463,7 +466,7 @@ fn removed_settings_need_approval_from_every_folder_below_them() {
 
     // Without any settings left, each folder is a project of its own.
     fs::rename(repo.join(".podly"), repo.join("saved")).unwrap();
-    assert_eq!(WorkspaceLocation::locate(&deep).ws, deep);
+    assert_eq!(WorkspaceLocation::locate(&linked).ws, deep);
     assert_error(ctx.untrusted(&deep, &run), "repeat with --trust");
     ctx.untrusted(&deep, &trusted).unwrap();
     ctx.untrusted(&deep, &run).unwrap();
