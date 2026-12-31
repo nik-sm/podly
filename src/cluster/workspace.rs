@@ -567,8 +567,24 @@ fn refresh_sources_and_keep_private_build_products() -> Result<()> {
     let same = old.join("worktree/same");
     let changed = new.join("worktree/changed");
     let inode = same.metadata()?.ino();
+    // A job that edited its sources may have left stale products, even
+    // when the next submission replaces the file it edited.
+    let saved = old.join("worktree/changed");
+    let mode = saved.metadata()?.permissions();
+    fs::set_permissions(&saved, fs::Permissions::from_mode(0o755))?;
+    assert_eq!(merge_sources(&old, before, &new, after)?, Reuse::SourcesChanged);
+    fs::set_permissions(&saved, mode)?;
+    fs::write(&saved, new.to_str().unwrap())?;
+    assert_eq!(merge_sources(&old, before, &new, after)?, Reuse::SourcesChanged);
+    fs::write(&saved, old.to_str().unwrap())?;
     let old_link = old.join("worktree/link");
+    fs::remove_file(&old_link)?;
+    symlink("changed", &old_link)?;
+    assert_eq!(merge_sources(&old, before, &new, after)?, Reuse::SourcesChanged);
+    fs::remove_file(&old_link)?;
+    symlink("same", &old_link)?;
     let link_inode = old_link.symlink_metadata()?.ino();
+
     fs::write(old.join("worktree/product"), "built")?;
     fs::write(old.join("worktree/added"), "obsolete")?;
     let mut external = after.clone();
