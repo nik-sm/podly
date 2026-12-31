@@ -388,7 +388,7 @@ fn a_folder_has_one_user_and_remembers_everything() -> Result<()> {
     server.submit(&id, "brisk-fern-4x2", "")?;
     assert!(server.grant("a", "worker")? && !server.grant("b", "worker")?);
     let error = Server::open(&path).err().unwrap();
-    assert!(format!("{error:#}").contains("already running"), "{error:#}");
+    assert!(format!("{error:#}").contains("another Podly process has the database open"), "{error:#}");
     let before = server.store().jobs()?;
     drop(server);
     let (server, _) = Server::open(&path)?;
@@ -552,7 +552,10 @@ fn an_invitation_lets_machines_join_for_a_while() -> Result<()> {
     assert_eq!(server.admit(&secret, "1", "oak")?, oak);
     assert_eq!(server.admit(&secret, "1", "oak")?, oak, "the first answer may have been lost");
     assert_eq!(server.admit(&secret, "2", "elm")?.name, "elm", "one invitation is enough for all machines");
-    assert!(format!("{:#}", server.admit(&secret, "3", "oak").unwrap_err()).contains("already a machine called oak"));
+    assert!(
+        format!("{:#}", server.admit(&secret, "3", "oak").unwrap_err())
+            .contains("worker name oak is already registered")
+    );
     assert!(server.admit(&secret, "3", "").is_err() && server.admit(&secret, "3", "a\nb").is_err());
     server.was(&oak, "0")?;
     assert_eq!(server.names()?, [("0", "oak"), ("1", "oak"), ("2", "elm")].map(|(a, b)| (a.into(), b.into())));
@@ -730,7 +733,7 @@ fn an_unassigned_job_from_another_server_requires_explicit_replacement() -> Resu
 }
 
 #[test]
-fn overview_keeps_all_running_and_bounds_queue_and_history_within_each_project() -> Result<()> {
+fn overview_pages_the_whole_queue_and_bounds_history_within_each_project() -> Result<()> {
     let mut server = server(memory(), 0);
     for project in ["first", "second"] {
         let spec = container::Spec { project: project.into(), ..Default::default() };
@@ -747,19 +750,26 @@ fn overview_keeps_all_running_and_bounds_queue_and_history_within_each_project()
         }
     }
     let ids = |jobs: Vec<Job>| jobs.into_iter().map(|job| job.id).collect::<Vec<_>>();
-    let all = ids(server.overview(None)?);
-    assert_eq!(all.len(), 36);
-    assert_eq!(&all[26..], (0..10).map(|n| format!("second-{n}")).collect::<Vec<_>>());
-    let first = (12..35).chain(0..10).map(|n| format!("first-{n}")).collect::<Vec<_>>();
-    assert_eq!(ids(server.overview(Some("first"))?), first);
+    let (page, cursor) = server.overview(None, 0)?;
+    assert_eq!(page.len(), 50);
+    let (rest, end) = server.overview(None, cursor)?;
+    assert_eq!(end, cursor);
+    let all = ids([page, rest].concat());
+    let mut expected = (12..50).map(|n| format!("first-{n}")).collect::<Vec<_>>();
+    expected.extend((0..10).chain(12..50).map(|n| format!("second-{n}")));
+    assert_eq!(all, expected);
+    let first = (0..10).chain(12..50).map(|n| format!("first-{n}")).collect::<Vec<_>>();
+    assert_eq!(ids(server.overview(Some("first"), 0)?.0), first);
     assert_eq!(server.store.project_changes(0, Some("first"))?.0.len(), 50);
 
     let spec = container::Spec { project: "first".into(), ..Default::default() };
     server.replace(SERVERS[0], "replacement", "first-15", &spec)?;
     server.cancel("first-12")?; // The worker still holds the grant.
-    let current = ids(server.overview(Some("first"))?);
-    assert_eq!(&current[..5], ["first-12", "first-13", "first-14", "replacement", "first-16"]);
-    assert_eq!(current[23], "first-15");
+    let current = ids(server.overview(Some("first"), 0)?.0);
+    assert_eq!(current[0], "first-0");
+    assert!(!current.contains(&"first-9".to_string()));
+    assert!(current.contains(&"first-15".to_string()));
+    assert_eq!(current.last().unwrap(), "replacement");
     server.grant("replacement", "worker")?;
     let granted = server.granted(&["worker".into()])?;
     assert!(granted[0].canceled);
@@ -821,7 +831,7 @@ fn recovered_workspaces_are_occupied_until_the_original_build_ends() -> Result<(
     old.end = Some(End::test(Outcome::Succeeded));
     s.learn(&[old], &ids)?;
     assert!(s.assign_build(&next, "current", vec![], &key, &mut Default::default())?);
-    assert_eq!(s.reuse("new")?, None);
+    assert!(matches!(s.reuse("new")?, workspace::Previous::Fresh(_)));
     Ok(())
 }
 
@@ -845,7 +855,9 @@ fn recovered_consumers_cannot_hold_files_and_replayed_reports_preserve_history()
     assert!(s.store.changes(seen)?.0.is_empty());
     first.spec = String::new();
     s.store.put(&first)?;
-    assert_eq!(s.overview(None)?.last().unwrap().id, "first");
+    let mut query = s.store.0.prepare("SELECT job FROM finished ORDER BY rowid")?;
+    let finished = query.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+    assert_eq!(finished, ["first", "second"]);
     Ok(())
 }
 
@@ -1072,7 +1084,14 @@ fn programs_read_the_cause_and_people_read_the_message() -> Result<()> {
     assert_eq!(End::exited(0).outcome, Outcome::Succeeded);
     assert_eq!(End::exited(7), End::failed(Cause::Exited(7), "exit code 7"));
     assert_eq!(Cause::Exited(7).name(), "exited");
-    let causes = [Cause::Canceled, Cause::TimedOut, Cause::MissingOutput, Cause::MissingDependency, Cause::Other];
+    let causes = [
+        Cause::Canceled,
+        Cause::Replaced,
+        Cause::TimedOut,
+        Cause::MissingOutput,
+        Cause::MissingDependency,
+        Cause::Other,
+    ];
     for cause in causes {
         // The status shows the same names that the database contains.
         assert_eq!(serde_json::to_string(&cause)?, format!("\"{}\"", cause.name()));

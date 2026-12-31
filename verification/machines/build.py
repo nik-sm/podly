@@ -54,7 +54,7 @@ image_id=$(podly cluster build --image game game)
 test "$image_id" = "$(podly cluster build --image second game)"
 podly cluster build --target export --output type=local,dest=./artifacts game
 test "$(cat artifacts/test)" = hello
-podly cluster submit --force --id test-build@"$(cat /run/podly-cluster/server)" --image "$image_id" --image-entrypoint
+podly cluster submit --force --id test-build@"$(cat /run/podly-cluster/server)" --image "$image_id" --entrypoint default
 END
 """)
     print(oak.do("cd project && podly tmp --offline --cluster -- bash run", seconds=100), flush=True)
@@ -115,7 +115,7 @@ podly tmp --offline --cluster -- bash -eu again""", seconds=100)
     assert images("--dry-run") == [old]
     assert images("--yes") == [old]
     assert not images("--yes")
-    code, text = host.ask(f"cd project && podly cluster submit --image {old} --image-entrypoint", user="dev")
+    code, text = host.ask(f"cd project && podly cluster submit --image {old} --entrypoint default", user="dev")
     assert code == 1 and "unknown image" in text, text
 
     # Run the README sandbox session and the job examples in fresh projects.

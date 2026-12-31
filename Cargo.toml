@@ -30,11 +30,16 @@ walkdir = "2.5"
 
 # Only the cluster needs these.
 [target.'cfg(target_os = "linux")'.dependencies]
+anstyle-parse = "1.0"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 parking_lot = "0.12"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
 rustix = { version = "1", features = ["fs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+spake2 = { version = "0.4", features = ["std"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["pty"] }
 
 [dev-dependencies]
 fastrand = "2.5"

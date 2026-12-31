@@ -15,6 +15,9 @@ const OTHER_WORDS: &[(&str, &[&str])] = &[
     ("describe", &["podly info"]),
     ("inspect", &["podly info"]),
     ("show", &["podly info"]),
+    ("cluster describe", &["podly cluster status ID"]),
+    ("cluster inspect", &["podly cluster status ID"]),
+    ("cluster show", &["podly cluster status ID"]),
     ("exec", &["podly run -- CMD", "podly cluster submit"]),
     ("list", &["podly ls", "podly cluster status"]),
     ("ls", &["podly cluster status"]),
@@ -68,9 +71,6 @@ fn quoted(commands: &[String]) -> String {
     commands.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(" or ")
 }
 
-pub(crate) const SCRIPT_ARGS: &str =
-    "to pass arguments to a script, use `--input ./build.sh --entrypoint /job/input/build.sh -- --test`";
-
 /// A better message than Clap's, if there is one.
 pub fn explain(error: &Error, args: impl Iterator<Item = OsString>) -> Option<String> {
     if !error.use_stderr() || error.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
@@ -99,7 +99,7 @@ pub fn explain(error: &Error, args: impl Iterator<Item = OsString>) -> Option<St
             let similar = strings(error, ContextKind::SuggestedSubcommand);
             better = similar.iter().map(|name| format!("{prefix} {name}")).collect();
         }
-        let problem = format!("there is no `{prefix} {word}`");
+        let problem = format!("unknown command `{prefix} {word}`");
         return Some(match &better[..] {
             [] => format!("{problem}. See `{prefix} --help`"),
             better => format!("{problem}. Did you mean {}?", quoted(better)),
@@ -111,6 +111,9 @@ pub fn explain(error: &Error, args: impl Iterator<Item = OsString>) -> Option<St
     // Arguments may include secrets in -e or in the command itself.
     let group = args.first()?.as_str();
     if group == "cluster" && matches!(args.get(1)?.as_str(), "submit" | "resubmit") {
+        if strings(error, ContextKind::InvalidArg) == ["--image-entrypoint"] {
+            return Some("use `--entrypoint default` for the image's entrypoint".into());
+        }
         // Ask Clap which positional arguments preceded the error. An option
         // such as --input can also take a script path.
         let parsed = Cli::command().no_binary_name(true).ignore_errors(true).try_get_matches_from(&args).ok()?;
@@ -119,7 +122,9 @@ pub fn explain(error: &Error, args: impl Iterator<Item = OsString>) -> Option<St
             return None;
         }
         let usage = if command == "submit" { "submit" } else { "resubmit ID" };
-        let hint = format!("{SCRIPT_ARGS}. For a shell command, use `podly cluster {usage} --cmd 'COMMAND [ARGS...]'`");
+        let hint = format!(
+            "put script arguments after -- as in `./build.sh -- --test`. For Bash, use `podly cluster {usage} --cmd 'COMMAND [ARGS...]'`"
+        );
         return Some(match error.get(ContextKind::SuggestedArg) {
             Some(ContextValue::String(option)) => format!("{hint}. Did you mean the Podly option `{option}`?"),
             _ => hint,

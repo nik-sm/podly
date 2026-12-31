@@ -40,7 +40,7 @@ impl FromStr for After {
                 ensure!(relative(file), "name a path relative to output/ for --after");
                 ensure!(
                     name.is_none_or(|n| relative(n) && !n.contains('/')),
-                    "the new input name must be a single name"
+                    "--after requires a single input name after the colon, without directory components"
                 );
                 (Some(file.to_owned()), name.map(str::to_owned))
             }
@@ -149,7 +149,7 @@ impl Pending {
         match self {
             Self::Blocked(id) => Some(format!("blocked by {id}")),
             Self::Removed(id) => {
-                Some(format!("blocked by {id} because its worker was removed. Resubmit {id} to continue"))
+                Some(format!("blocked by {id}. The assigned worker was removed. Resubmit {id} to continue"))
             }
             Self::Preferred(_) | Self::Waiting(_) | Self::Unmatched { .. } => None,
         }
@@ -273,7 +273,7 @@ impl Server {
     }
 
     pub fn sources(&self, id: &str) -> Result<Vec<(String, Content)>> {
-        let job = self.store.get(id)?.context("unknown job")?;
+        let job = self.store.get(id)?.with_context(|| format!("unknown job {id}"))?;
         let spec: Spec = serde_json::from_str(&job.spec)?;
         spec.after
             .iter()
@@ -304,7 +304,7 @@ impl Server {
             }
             for (index, dep) in serde_json::from_str::<Spec>(&job.spec)?.after.iter().enumerate() {
                 if dep.target().is_some() && self.producer(&job, index, &dep.job)? == *id {
-                    anyhow::bail!("job {} still needs files of {id}", job.id)
+                    anyhow::bail!("job {} still needs output files from job {id}", job.id)
                 }
             }
         }
@@ -323,7 +323,7 @@ impl Server {
         };
         ensure!(eligible, "cannot replace a running or successful job");
         ensure!(!old.project.is_empty() || !old.spec.is_empty(), "the original project is unknown for {replaces}");
-        ensure!(spec.project == old.project, "run resubmit from the same project as job {replaces}");
+        ensure!(spec.project == old.project, "run podly cluster resubmit from the same project as job {replaces}");
         self.pending(&spec.after, Some(replaces))?;
         Ok(old)
     }
@@ -332,7 +332,7 @@ impl Server {
     /// A grant competing with this request takes the same server lock.
     pub fn replace(&mut self, server: &str, id: &str, replaces: &str, spec: &Spec) -> Result<()> {
         check_id(id)?;
-        ensure!(server == self.id, "job belongs to another server");
+        ensure!(server == self.id, "job {id} belongs to another server");
         let encoded = serde_json::to_string(spec)?;
         if self.store.get(id)?.is_some() {
             return self.submit(server, id, &encoded);
@@ -352,7 +352,7 @@ impl Server {
         };
         self.store.together(|store| {
             if queued {
-                old.end = Some(super::End::not_started(super::Cause::Other, "replaced"));
+                old.end = Some(super::End::not_started(super::Cause::Replaced, "replaced"));
                 store.put(&old)?;
             } else if old.end.is_none() {
                 // A recovered queue entry can predate the assignment. Keep
@@ -371,20 +371,25 @@ impl Server {
         })
     }
 
-    /// Keep the default view independent of the number of finished jobs.
-    pub fn overview(&self, project: Option<&str>) -> Result<Vec<Job>> {
-        let select =
-            |clause: &str| self.store.select(&format!("WHERE (?1 IS NULL OR project=?1) AND {clause}"), [project]);
-        let mut jobs = select(r#""end" IS NULL AND worker IS NOT NULL ORDER BY rowid"#)?;
-        jobs.extend(select(
-            r#""end" IS NULL AND worker IS NULL ORDER BY
-            coalesce((SELECT place FROM replacements WHERE new=jobs.id),rowid) LIMIT 20"#,
-        )?);
-        jobs.extend(self.store.select(
-            "JOIN finished f ON jobs.id=f.job WHERE (?1 IS NULL OR project=?1) ORDER BY f.rowid DESC LIMIT 10",
-            [project],
-        )?);
-        Ok(jobs)
+    /// Page by submission number. A grant or cancellation changes the display
+    /// order, but must never move an unseen job behind the cursor.
+    pub fn overview(&self, project: Option<&str>, after: i64) -> Result<(Vec<Job>, i64)> {
+        let mut jobs = self.store.select(
+            r#"WHERE jobs.rowid > ?2 AND jobs.id IN (
+                SELECT id FROM jobs WHERE "end" IS NULL AND rowid > ?2 AND (?1 IS NULL OR project=?1)
+                UNION ALL SELECT job FROM (
+                    SELECT f.job FROM finished f JOIN jobs j ON j.id=f.job
+                    WHERE (?1 IS NULL OR j.project=?1) ORDER BY f.rowid DESC LIMIT 10
+                )
+            ) ORDER BY jobs.rowid LIMIT 51"#,
+            rusqlite::params![project, after],
+        )?;
+        let mut next = after;
+        if super::store::page(&mut jobs) {
+            let last = jobs.last().context("missing last job on a full page")?;
+            next = self.store.0.query_row("SELECT rowid FROM jobs WHERE id=?", [&last.id], |r| r.get(0))?;
+        }
+        Ok((jobs, next))
     }
 
     pub fn queue(&self) -> Result<Vec<Job>> {

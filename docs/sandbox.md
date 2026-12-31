@@ -41,6 +41,10 @@ No other host folders are mounted, apart from the [agent state](#7-settings-for-
 
 The sandbox keeps running after `exit`. To keep a program running too, start it in `tmux` and detach with Ctrl-b d.
 
+`podly run` re-enters the running sandbox unchanged. It warns about changed settings. To apply edits, run `podly stop` then `podly run` with your usual options. Re-entry never approves edits, even with `--trust`.
+
+`podly info` on the host shows the running settings. When stopped, it shows the project configuration. In JSON, `restart_required` indicates pending changes and `unapproved` lists project files that still need review. Inside a sandbox, `podly info` reports its cluster access.
+
 ```sh
 podly run -- tmux            # start a program, then press Ctrl-b d
 podly run -- tmux attach     # reattach
@@ -128,7 +132,7 @@ docs.rs                      # one host
 
 The default allowlist is `~/.config/podly/allowlist.txt`. It initially contains the hosts that Claude and Codex need. An empty list blocks everything.
 If a project has a `.podly/allowlist.txt`, podly uses that file instead of the default.
-Manual edits to either file apply at the next `podly run`.
+Manual edits to either file take effect after a restart. To revoke access immediately, stop the sandbox. `podly allow` adds only the requested hosts to the running sandbox.
 
 **To disable the network,** use `--offline`. `podly tmp` also accepts exceptions.
 
@@ -165,7 +169,7 @@ Then run `podly stop` and `podly run` to use the new image. An agent can edit `.
 
 **Project settings need your approval** whenever files are added, edited or removed. An agent can make these changes. Podly stores a copy of the approved settings in `~/.local/state/podly/approved/` and uses only that copy.
 If approved settings disappear, for example on a branch without `.podly/`, Podly asks before using other settings. The same applies in every subfolder of the project.
-In scripts, review the files first, then pass `--trust`.
+In scripts, review the files before passing `--trust` to start a sandbox or build an image without a prompt.
 
 ```sh
 podly info                   # list unapproved changes

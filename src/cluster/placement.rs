@@ -25,7 +25,7 @@ pub struct Request {
     /// Number of whole GPUs to reserve. A worker uses --gpus to select indices.
     #[arg(long, default_value_t=Request::default().gpus)]
     pub gpus: u32,
-    /// Require a GPU model, for example L4
+    /// Match the full model from podly cluster workers --json (case-insensitive, NVIDIA prefix optional)
     #[arg(long)]
     pub gpu_model: Option<String>,
     /// Minimum memory in GB on each GPU
@@ -96,7 +96,7 @@ pub struct Free {
     #[serde(rename = "resources")]
     pub(super) left: Capacity,
     busy: bool,
-    exclusive: bool,
+    pub(super) exclusive: bool,
 }
 
 pub(super) fn available<'a>(capacity: &Capacity, held: impl IntoIterator<Item = &'a super::Job>) -> Result<Free> {

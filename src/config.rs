@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     assets::{GLOBAL_DEFAULTS, PROJECT_TEMPLATES},
@@ -140,13 +140,13 @@ impl WorkspaceLocation {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VolumeEntry {
     pub name: String,
     pub dest: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedSettings {
     pub image: String,
     pub recipe_dir: Option<PathBuf>,
@@ -154,11 +154,13 @@ pub struct ResolvedSettings {
     pub allow_file: PathBuf,
     pub env_file: PathBuf,
     pub volumes: Vec<VolumeEntry>,
+    #[serde(skip)]
     pub history_path: PathBuf,
     pub all_opts: Vec<String>,
     pub policy: Vec<String>,
     pub offline: bool,
     pub uses_proxy: bool,
+    #[serde(skip)]
     pub notices: Vec<String>,
 }
 

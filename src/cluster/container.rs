@@ -30,12 +30,13 @@ use super::{
     Cause, End, Gone, Job, Message, Outcome, Permit,
     files::{Content, Files, Tree, remove_all},
     volume::Volume,
+    workspace::{Previous, Reuse},
 };
 
 /// How much of its output a job can save, for each of the two streams.
 pub(super) const LONGEST_OUTPUT: usize = 64 << 20;
 
-/// What a client asks for. It never becomes part of a command.
+/// What a client asks for. Shell command text travels as file contents.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
@@ -98,7 +99,7 @@ pub struct Containers {
 
 /// A job that is ready to start, with its lock.
 pub struct Prepared {
-    pub(super) incremental: Option<bool>,
+    pub(super) incremental: Option<Reuse>,
     timeout: Option<u32>,
     lock: File,
     args: Vec<String>,
@@ -149,19 +150,19 @@ impl Containers {
     /// Write the files of a job. Do this before the worker accepts it, so that
     /// a full disk costs nothing.
     pub fn prepare(&self, job: &Job, input: Option<(&Files, &Tree)>) -> Result<Prepared> {
-        self.prepare_build(job, input, None)
+        self.prepare_build(job, input, Previous::Fresh(Reuse::NoMatchingBuild))
     }
 
-    pub fn prepare_build(&self, job: &Job, input: Option<(&Files, &Tree)>, prior: Option<&str>) -> Result<Prepared> {
-        let spec: Spec = serde_json::from_str(&job.spec).context("cannot understand the job")?;
+    pub fn prepare_build(&self, job: &Job, input: Option<(&Files, &Tree)>, prior: Previous) -> Result<Prepared> {
+        let spec: Spec = serde_json::from_str(&job.spec).context("invalid job specification")?;
         let folder = self.job(&job.id);
         // Left by a worker that ended before it accepted the job.
         remove_all(&folder)?;
         fs::create_dir_all(folder.join("files"))?;
-        let mut reused = false;
+        let mut incremental = None;
         if let Some((files, tree)) = input {
             files.unpack(tree, &folder.join("files"))?;
-            reused = super::workspace::restore(&folder, job, &spec, tree, files, prior)?;
+            incremental = super::workspace::restore(&folder, job, &spec, tree, files, prior)?;
         }
         spec.runtime.check()?;
         fs::create_dir_all(folder.join("files/input"))?;
@@ -170,20 +171,12 @@ impl Containers {
         } else {
             None
         };
-        let mut guard = volume.map(|v| v.prepare(&job.id, &job.server)).transpose()?.unwrap_or_default();
-        for (key, value) in &spec.env {
-            check_variable(key)?;
-            guard.push_str(&format!("export {key}='{}'\n", value.replace('\'', "'\\''")));
+        if let Some(volume) = volume {
+            volume.prepare(&job.id, &job.server)?;
         }
-        let script = if spec.bash {
-            if !spec.command_file {
-                fs::write(folder.join("files/command"), &spec.script)?;
-            }
-            "command -v bash >/dev/null || { echo 'This job needs Bash in the image for --cmd or standard input.' >&2; exit 127; }\nexec bash -euo pipefail /job/command"
-        } else {
-            &spec.script
-        };
-        fs::write(folder.join("files/script"), guard + script)?;
+        if spec.runtime.direct.is_none() && !spec.command_file {
+            fs::write(folder.join("files/command"), &spec.script)?;
+        }
         fs::create_dir(folder.join("files/output"))?;
         let mut lock = File::options().create_new(true).read(true).write(true).open(folder.join("lock"))?;
         lock.lock()?;
@@ -197,8 +190,9 @@ impl Containers {
         if let Some(runtime) = self.oci_runtime {
             options.push(format!("--runtime={runtime}"));
         }
-        if spec.incremental.is_some() {
-            options.push(format!("--env=PODLY_INCREMENTAL={}", if reused { "reused" } else { "fresh" }));
+        if let Some(reuse) = incremental {
+            let state = if reuse == Reuse::Reused { "reused" } else { "fresh" };
+            options.push(format!("--env=PODLY_INCREMENTAL={state}"));
         }
         if self.enforced {
             options.extend([format!("--cpus={}", r.cpus), format!("--memory={}", u64::from(r.ram_gb) * 1_000_000_000)]);
@@ -208,19 +202,16 @@ impl Containers {
         }
         options.extend(spec.runtime.options(&folder, volume, &job.id)?);
         let image = spec.image.as_deref().map(super::images::hash).transpose()?.unwrap_or(&self.image);
-        let mut args = run_args(&job.id, &folder, image, volume, spec.runtime.direct.as_ref())?;
-        // Shell jobs export overrides in /job/script. A direct program gets
-        // its environment from Podman, with exactly one value for HOME.
-        if spec.runtime.direct.is_none() || !spec.env.contains_key("HOME") {
+        let mut args = run_args(&job.id, &folder, image, volume, &spec)?;
+        if !spec.env.contains_key("HOME") {
             options.push("--env=HOME=/job".into());
         }
-        if spec.runtime.direct.is_some() {
-            for (key, value) in &spec.env {
-                options.push(format!("--env={key}={value}"));
-            }
+        for (key, value) in &spec.env {
+            check_variable(key)?;
+            options.push(format!("--env={key}={value}"));
         }
         args.splice(1..1, options);
-        Ok(Prepared { lock, args, timeout: spec.timeout, incremental: spec.incremental.is_some().then_some(reused) })
+        Ok(Prepared { lock, args, timeout: spec.timeout, incremental })
     }
 
     /// Start a job, and use up the permit. Whatever goes wrong from here on,
@@ -266,7 +257,10 @@ impl Containers {
         match exists.status.code() {
             Some(1) => {}
             Some(0) => return Ok(None),
-            _ => bail!("Podman cannot tell: {}", String::from_utf8_lossy(&exists.stderr).trim()),
+            _ => bail!(
+                "Podman could not check whether the container for job {id} still exists: {}",
+                String::from_utf8_lossy(&exists.stderr).trim()
+            ),
         }
         // The job can chmod its bind mount. Restore access before checking
         // required files, saving the workspace or packing the results.
@@ -296,15 +290,17 @@ impl Containers {
     /// Run a tiny job, to see whether Podman does on this machine what this
     /// file expects. A new version of Podman or the kernel could change that.
     pub fn check(&self, devices: impl Iterator<Item = u32>) -> Result<()> {
-        self.probe(None).with_context(|| {
-            format!("worker isolation check failed with runtime {}", self.oci_runtime.unwrap_or("default"))
-        })?;
+        let runtime = self.oci_runtime.unwrap_or("Podman default");
+        self.probe(None).with_context(|| format!("worker isolation check failed (runtime: {runtime})"))?;
         for id in devices {
             self.probe(Some(id)).with_context(|| {
+                let advice = match self.oci_runtime {
+                    Some("runc") => "Check the NVIDIA driver and CDI configuration.",
+                    _ => "If nvidia-cdi-hook failed on a read-only filesystem, repeat the worker options with --runtime runc or upgrade crun to 1.26 or later.",
+                };
                 format!(
-                    "GPU {id} failed the read-only container check. Check NVIDIA CDI and the OCI runtime. \
-                 If nvidia-cdi-hook fails, try --runtime runc or use crun 1.26 or later. \
-                 Use --gpus none to start without GPUs"
+                    "GPU {id} failed the read-only container check (runtime: {runtime}). {advice} \
+                     Use --gpus none to start without GPUs"
                 )
             })?;
         }
@@ -342,7 +338,7 @@ impl Containers {
                 break gone.end;
             }
             if self.overdue(&job)? {
-                self.stop(&id, &End::failed(Cause::Other, "Podman does not return"))?.wait()?;
+                self.stop(&id, &End::failed(Cause::Other, "Podman startup check timed out"))?.wait()?;
             }
         };
         helper.wait()?;
@@ -419,18 +415,18 @@ impl End {
 
 fn recorded_end(folder: &Path) -> Result<End> {
     let result = match fs::read_to_string(folder.join("result")) {
-        Ok(text) => serde_json::from_str::<End>(&text).context("damaged result"),
-        Err(_) => Ok(End::failed(Cause::Other, "the machine or its Podman stopped")),
+        Ok(text) => serde_json::from_str::<End>(&text).context("invalid job result record"),
+        Err(_) => Ok(End::failed(Cause::Other, "the worker could not read the job exit record")),
     };
     let Ok(stopped) = fs::read_to_string(folder.join("stopped")) else { return result };
-    let stopped = serde_json::from_str::<End>(&stopped).context("damaged stop request")?;
+    let stopped = serde_json::from_str::<End>(&stopped).context("invalid job stop record")?;
     Ok(match result {
         Ok(end) => end.then(stopped),
         Err(_) => stopped,
     })
 }
 
-pub(super) const LATE: &str = "stopped at its time limit";
+pub(super) const LATE: &str = "job reached the time limit";
 
 /// The first reason counts, and none if the job ended just in time.
 pub(super) fn note_stop(folder: &Path, why: &End) -> Result<()> {
@@ -458,15 +454,12 @@ impl Stream {
 
 /// Scripts reach the container as files. Direct arguments come after the
 /// image, where Podman cannot interpret them as its own options.
-fn run_args(
-    id: &str,
-    folder: &Path,
-    image: &str,
-    volume: Option<&Volume>,
-    direct: Option<&super::runtime::Direct>,
-) -> Result<Vec<String>> {
+fn run_args(id: &str, folder: &Path, image: &str, volume: Option<&Volume>, spec: &Spec) -> Result<Vec<String>> {
     let owner = fs::metadata(folder)?;
-    let folder = folder.to_str().filter(|path| !path.contains(':')).context("the worker's folder has an odd name")?;
+    let folder = folder
+        .to_str()
+        .filter(|path| !path.contains(':'))
+        .context("worker job directory path must be UTF-8 and cannot contain a colon")?;
     ensure!(!image.starts_with('-'), "invalid image");
     let mut args: Vec<_> = [
         "run",
@@ -495,14 +488,17 @@ fn run_args(
     if let Some(volume) = volume {
         args.extend(volume.mounts(id));
     }
-    if let Some(command) = direct {
+    if let Some(command) = &spec.runtime.direct {
         if let Some(path) = &command.program {
             args.push(format!("--entrypoint={}", serde_json::to_string(&[path])?));
         }
         args.push(image.into());
         args.extend(command.args.iter().cloned());
+    } else if spec.bash {
+        args.extend(["--entrypoint=bash", image, "-euo", "pipefail", "/job/command"].map(String::from));
     } else {
-        args.extend(["--entrypoint=sh".into(), image.into(), "/job/script".into()]);
+        // The worker probe and scripts already queued by an older client use sh.
+        args.extend(["--entrypoint=sh", image, "/job/command"].map(String::from));
     }
     Ok(args)
 }
@@ -563,8 +559,8 @@ fn run(folder: &Path, args: &[String], stop: &AtomicBool) -> Result<End> {
         .stderr(Stdio::piped())
         .spawn()
         .context("cannot run Podman")?;
-    let out = podman.stdout.take().context("no output")?;
-    let err = podman.stderr.take().context("no output")?;
+    let out = podman.stdout.take().context("missing Podman stdout pipe")?;
+    let err = podman.stderr.take().context("missing Podman stderr pipe")?;
     // Both end only when no process of Podman has them open any more.
     let saved = thread::scope(|scope| {
         let out = scope.spawn(|| save(out, &folder.join(Stream::Stdout.file()), LONGEST_OUTPUT));
@@ -758,7 +754,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let folder = dir.path().join("brisk-fern-1");
         fs::create_dir(&folder)?;
-        let args = run_args("brisk-fern-1", &folder, "image", None, None)?;
+        let spec = Spec { bash: true, script: "--privileged".into(), ..Default::default() };
+        let args = run_args("brisk-fern-1", &folder, "image", None, &spec)?;
         for needed in [
             "--network=none",
             "--read-only",
@@ -768,12 +765,13 @@ mod tests {
         ] {
             assert!(args.iter().any(|arg| arg == needed), "{needed}");
         }
-        assert!(args.ends_with(&["image".into(), "/job/script".into()]));
+        assert!(args.ends_with(&["--entrypoint=bash", "image", "-euo", "pipefail", "/job/command"].map(String::from)));
+        assert!(!args.iter().any(|arg| arg == "--privileged"));
         assert_eq!(args.iter().filter(|arg| arg.contains("brisk-fern-1")).count(), 2, "its name and its folder");
-        assert!(run_args("a", &folder, "--privileged", None, None).is_err());
+        assert!(run_args("a", &folder, "--privileged", None, &spec).is_err());
         let odd = dir.path().join("a:b");
         fs::create_dir(&odd)?;
-        assert!(run_args("a", &odd, "image", None, None).is_err(), "Podman would read this as two folders");
+        assert!(run_args("a", &odd, "image", None, &spec).is_err(), "Podman would read this as two folders");
         Ok(())
     }
 }

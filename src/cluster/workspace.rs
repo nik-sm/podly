@@ -12,7 +12,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Job, Outcome, Server,
+    Cause, End, Job, Outcome, Server,
     after::Pending,
     container::Spec,
     digest,
@@ -24,6 +24,39 @@ use super::{
 pub struct Workspace {
     pub name: String,
     pub worktree: String,
+}
+
+/// A grant can name a local snapshot or explain why this build starts clean.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Previous {
+    Build(String),
+    Fresh(Reuse),
+}
+
+/// What the worker actually used at the start of this job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reuse {
+    Reused,
+    NoMatchingBuild,
+    PreviousCanceled,
+    PreviousTimedOut,
+    PreviousExit(i32),
+    PreviousInterrupted,
+    Unavailable,
+    ImageChanged,
+    InputsChanged,
+    SourcesChanged,
+    SourceCheckFailed,
+}
+
+impl End {
+    /// The build tool can resume after a normal exit. Podman reserves 125..=127
+    /// for launch errors, and higher codes can mean the process was killed.
+    pub(super) fn keeps_workspace(&self) -> bool {
+        self.outcome == Outcome::Succeeded
+            || matches!((self.outcome, self.cause), (Outcome::Failed, Cause::Exited(1..=124) | Cause::MissingOutput))
+    }
 }
 
 impl Spec {
@@ -93,21 +126,37 @@ impl ActiveBuilds {
 
 impl Server {
     pub fn previous_build(&self, key: &str) -> Result<Option<Job>> {
-        let id: Option<String> =
-            self.store.0.query_row("SELECT job FROM workspaces WHERE key=?", [key], |r| r.get(0)).optional()?;
+        let id: Option<String> = self
+            .store
+            .0
+            .query_row("SELECT job FROM workspaces WHERE key=? ORDER BY rowid DESC LIMIT 1", [key], |r| r.get(0))
+            .optional()?;
         match id {
             Some(id) => self.store.get(&id),
             None => Ok(None),
         }
     }
 
-    pub fn reuse(&self, job: &str) -> Result<Option<String>> {
-        Ok(self
+    pub fn reuse(&self, job: &str) -> Result<Previous> {
+        let prior: Option<String> = self
             .store
             .0
             .query_row("SELECT previous FROM workspaces WHERE job=?", [job], |r| r.get(0))
             .optional()?
-            .flatten())
+            .flatten();
+        let Some(id) = prior else { return Ok(Previous::Fresh(Reuse::NoMatchingBuild)) };
+        let Some(end) = self.store.get(&id)?.and_then(|job| job.end) else {
+            return Ok(Previous::Fresh(Reuse::Unavailable));
+        };
+        if end.keeps_workspace() {
+            return Ok(Previous::Build(id));
+        }
+        Ok(Previous::Fresh(match end.cause {
+            Cause::Canceled => Reuse::PreviousCanceled,
+            Cause::TimedOut => Reuse::PreviousTimedOut,
+            Cause::Exited(code) => Reuse::PreviousExit(code),
+            _ => Reuse::PreviousInterrupted,
+        }))
     }
 
     /// A lost worker can still finish its own job. It cannot write to the
@@ -125,16 +174,16 @@ impl Server {
         if occupied.contains_key(key) {
             return Ok(false);
         }
-        let reuse = self
-            .previous_build(key)?
-            .filter(|p| {
-                p.worker.as_deref() == Some(worker)
-                    && p.end.as_ref().is_some_and(|end| end.outcome == Outcome::Succeeded)
-            })
-            .map(|p| p.id);
+        let reuse: Option<String> = self
+            .store
+            .0
+            .query_row("SELECT job FROM workspaces WHERE key=? AND worker=?", [key, worker], |r| r.get(0))
+            .optional()?;
         self.store.together(|store| {
             store.put(&record)?;
-            store.0.execute("INSERT OR REPLACE INTO workspaces VALUES (?,?,?)", params![key, job.id, reuse])?;
+            store
+                .0
+                .execute("INSERT OR REPLACE INTO workspaces VALUES (?,?,?,?)", params![key, worker, job.id, reuse])?;
             Ok(())
         })?;
         occupied.insert(key.to_owned(), job.id.clone());
@@ -248,8 +297,15 @@ fn disk_pressure_reclaims_the_oldest_idle_build_first() -> Result<()> {
 
 /// Start from a freshly unpacked source tree. Keep generated paths only
 /// from a confirmed previous job. Never follow a link in the old tree.
-pub fn restore(folder: &Path, job: &Job, spec: &Spec, tree: &Tree, files: &Files, prior: Option<&str>) -> Result<bool> {
-    let Some(key) = spec.workspace()? else { return Ok(false) };
+pub fn restore(
+    folder: &Path,
+    job: &Job,
+    spec: &Spec,
+    tree: &Tree,
+    files: &Files,
+    prior: Previous,
+) -> Result<Option<Reuse>> {
+    let Some(key) = spec.workspace()? else { return Ok(None) };
     let saved = cache(folder, &key)?;
     let current = Snapshot {
         job: job.id.clone(),
@@ -259,25 +315,26 @@ pub fn restore(folder: &Path, job: &Job, spec: &Spec, tree: &Tree, files: &Files
         sources: tree.clone(),
     };
     let root = folder.join("files");
-    let mut reused = false;
+    let mut reuse = match prior {
+        Previous::Fresh(reason) => reason,
+        Previous::Build(_) => Reuse::Unavailable,
+    };
     let previous = folder.join("previous");
-    if let Some(expected) = prior
+    if let Previous::Build(expected) = prior
         && take(&saved, &previous)?
     {
-        let merge = || -> Result<()> {
+        let merge = || -> Result<Reuse> {
             let old: Snapshot = serde_json::from_slice(&fs::read(previous.join("snapshot"))?)?;
-            ensure!(
-                old.job == expected
-                    && old.image == current.image
-                    && old.server == current.server
-                    && old.boot == current.boot,
-                "different workspace"
-            );
-            merge_sources(&previous, &old.sources, &root, tree)
+            if old.job != expected || old.server != current.server || old.boot != current.boot {
+                return Ok(Reuse::Unavailable);
+            }
+            if old.image != current.image {
+                return Ok(Reuse::ImageChanged);
+            }
+            Ok(merge_sources(&previous, &old.sources, &root, tree).unwrap_or(Reuse::SourceCheckFailed))
         };
-        if merge().is_ok() {
-            reused = true;
-        } else {
+        reuse = merge().unwrap_or(Reuse::Unavailable);
+        if matches!(reuse, Reuse::SourceCheckFailed | Reuse::SourcesChanged) {
             // A partial merge must never become the next build.
             remove_all(&root)?;
             fs::create_dir(&root)?;
@@ -286,23 +343,24 @@ pub fn restore(folder: &Path, job: &Job, spec: &Spec, tree: &Tree, files: &Files
         remove_all(&previous)?;
     }
     fs::write(folder.join("snapshot"), serde_json::to_vec(&current)?)?;
-    Ok(reused)
+    Ok(Some(reuse))
 }
 
-fn merge_sources(old: &Path, before: &Tree, new: &Path, after: &Tree) -> Result<()> {
+fn merge_sources(old: &Path, before: &Tree, new: &Path, after: &Tree) -> Result<Reuse> {
     let worktree = |p: &str| p == "worktree" || p.starts_with("worktree/");
     // A different external input may invalidate an arbitrary generated file.
-    ensure!(
-        before.0.iter().filter(|(p, _)| !worktree(p)).eq(after.0.iter().filter(|(p, _)| !worktree(p))),
-        "changed inputs"
-    );
+    if !before.0.iter().filter(|(p, _)| !worktree(p)).eq(after.0.iter().filter(|(p, _)| !worktree(p))) {
+        return Ok(Reuse::InputsChanged);
+    }
     for (name, entry) in before.0.iter().filter(|(p, _)| worktree(p)) {
         let from = old.join(name);
-        let meta = from.symlink_metadata()?;
+        let Some(meta) = if_present(from.symlink_metadata())? else { return Ok(Reuse::SourcesChanged) };
         let same = after.0.get(name) == Some(entry);
         match entry {
             Entry::Folder => {
-                ensure!(meta.is_dir(), "source folder replaced");
+                if !meta.is_dir() {
+                    return Ok(Reuse::SourcesChanged);
+                }
                 if same {
                     for item in fs::read_dir(&from)? {
                         let item = item?;
@@ -315,25 +373,28 @@ fn merge_sources(old: &Path, before: &Tree, new: &Path, after: &Tree) -> Result<
                 }
             }
             Entry::File { content, run } => {
-                ensure!(
-                    meta.is_file() && (meta.mode() & 0o111 != 0) == *run && Files::matches(&from, content)?,
-                    "previous job modified a source file"
-                );
+                if !meta.is_file() || (meta.mode() & 0o111 != 0) != *run || !Files::matches(&from, content)? {
+                    return Ok(Reuse::SourcesChanged);
+                }
                 if same {
                     let target = new.join(name);
-                    ensure!(meta.mode() == target.symlink_metadata()?.mode(), "source permissions changed");
+                    if meta.mode() != target.symlink_metadata()?.mode() {
+                        return Ok(Reuse::SourcesChanged);
+                    }
                     fs::rename(from, target)?;
                 }
             }
             Entry::Link(to) => {
-                ensure!(meta.is_symlink() && fs::read_link(&from)? == Path::new(to), "source link replaced");
+                if !meta.is_symlink() || fs::read_link(&from)? != Path::new(to) {
+                    return Ok(Reuse::SourcesChanged);
+                }
                 if same {
                     fs::rename(from, new.join(name))?;
                 }
             }
         }
     }
-    Ok(())
+    Ok(Reuse::Reused)
 }
 
 /// Called only after the worker knows no process can write the job files.
@@ -356,8 +417,23 @@ pub fn save(folder: &Path, spec: &Spec) -> Result<()> {
 }
 
 #[test]
-fn only_the_last_success_on_the_same_worker_is_reusable() -> Result<()> {
-    use super::{End, Role};
+fn keep_ordinary_exits_but_discard_interrupted_builds() {
+    for code in [0, 1, 101, 124] {
+        assert!(End::exited(code).keeps_workspace());
+    }
+    assert!(End::failed(Cause::MissingOutput, "").keeps_workspace());
+    for code in [125, 126, 127, 137, 143, 255] {
+        assert!(!End::exited(code).keeps_workspace());
+    }
+    for cause in [Cause::Canceled, Cause::TimedOut, Cause::MissingDependency, Cause::Other] {
+        assert!(!End::failed(cause, "").keeps_workspace());
+    }
+    assert!(!End::canceled().keeps_workspace());
+}
+
+#[test]
+fn only_the_latest_eligible_build_on_the_same_worker_is_reusable() -> Result<()> {
+    use super::Role;
     let root = tempfile::tempdir()?;
     let db = root.path().join("server");
     let (mut server, _) = Server::open(&db)?;
@@ -384,28 +460,38 @@ fn only_the_last_success_on_the_same_worker_is_reusable() -> Result<()> {
     assert_eq!(builds.pending(&server, &Spec::default(), Some(key), &[])?, Some(Pending::Waiting(jobs[0].id.clone())));
     assert!(!server.assign_build(&jobs[1], "b", vec![], key, &mut builds)?);
     assert_eq!(server.previous_build(key)?.unwrap().devices, [2]);
-    assert!(server.reuse(&jobs[0].id)?.is_none());
+    assert_eq!(server.reuse(&jobs[0].id)?, Previous::Fresh(Reuse::NoMatchingBuild));
     assert!(!server.assign_build(&jobs[0], "b", vec![], "other", &mut Default::default())?);
+    // Upgrade a live grant from the single-worker history schema.
+    server.store.0.execute_batch(
+        "ALTER TABLE workspaces RENAME TO recent;
+        CREATE TABLE workspaces (key TEXT PRIMARY KEY,job TEXT UNIQUE NOT NULL,previous TEXT) STRICT;
+        INSERT INTO workspaces SELECT key,job,previous FROM recent;
+        DROP TABLE recent;",
+    )?;
     drop(server);
     let (mut server, _) = Server::open(&db)?;
     assert!(!server.assign_build(&jobs[1], "b", vec![], key, &mut Default::default())?);
-    for (n, worker, outcome, next, reuse) in [
-        (0, "a", Outcome::Succeeded, "a", true),
-        (1, "a", Outcome::Failed, "a", false),
-        (2, "a", Outcome::Succeeded, "b", false),
-        (3, "b", Outcome::Failed, "a", false),
+    for (n, worker, end, next, reuse) in [
+        (0, "a", End::exited(0), "a", Ok(0)),
+        (1, "a", End::failed(Cause::TimedOut, ""), "a", Err(Reuse::PreviousTimedOut)),
+        (2, "a", End::exited(101), "b", Err(Reuse::NoMatchingBuild)),
+        (3, "b", End::exited(0), "a", Ok(2)),
     ] {
         let mut job = server.previous_build(key)?.unwrap();
         assert_eq!(job.id, jobs[n].id);
         assert_eq!(job.worker.as_deref(), Some(worker));
-        job.end = Some(End::test(outcome));
+        job.end = Some(end);
         server.learn(&[job], &[worker.to_owned()])?;
         assert!(server.assign_build(&jobs[n + 1], next, vec![], key, &mut Default::default())?);
-        assert_eq!(server.reuse(&jobs[n + 1].id)?, reuse.then(|| jobs[n].id.clone()));
+        assert_eq!(
+            server.reuse(&jobs[n + 1].id)?,
+            reuse.map_or_else(Previous::Fresh, |i: usize| Previous::Build(jobs[i].id.clone()))
+        );
     }
     server.remove("oak")?;
     assert!(server.assign_build(&jobs[5], "b", vec![], key, &mut Default::default())?);
-    assert!(server.reuse(&jobs[5].id)?.is_none());
+    assert_eq!(server.reuse(&jobs[5].id)?, Previous::Build(jobs[3].id.clone()));
     // The original worker returns with no journal entry for its old grant.
     let mut newer = server.previous_build(key)?.unwrap();
     newer.end = Some(End::test(Outcome::Succeeded));
@@ -415,6 +501,36 @@ fn only_the_last_success_on_the_same_worker_is_reusable() -> Result<()> {
     assert!(!server.assign_build(&jobs[6], "b", vec![], key, &mut Default::default())?);
     assert!(server.cancel(&jobs[6].id)?);
     assert!(!server.assign_build(&jobs[6], "b", vec![], "other", &mut Default::default())?);
+    Ok(())
+}
+
+#[test]
+fn an_interruption_explains_the_next_cold_build() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (mut server, _) = Server::open(&dir.path().join("db"))?;
+    let id = server.id().to_owned();
+    for (n, (end, expected)) in [
+        (End::failed(Cause::Canceled, ""), Reuse::PreviousCanceled),
+        (End::exited(127), Reuse::PreviousExit(127)),
+        (End::failed(Cause::Other, ""), Reuse::PreviousInterrupted),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let build = format!("build{n}");
+        let next = format!("next{n}");
+        let spec = serde_json::to_string(&Spec::default())?;
+        server.submit(&id, &build, &spec)?;
+        server.submit(&id, &next, &spec)?;
+        let first = server.store.get(&build)?.unwrap();
+        let second = server.store.get(&next)?.unwrap();
+        assert!(server.assign_build(&first, "a", vec![], &build, &mut Default::default())?);
+        let mut first = server.store.get(&build)?.unwrap();
+        first.end = Some(end);
+        server.learn(&[first], &["a".into()])?;
+        assert!(server.assign_build(&second, "a", vec![], &build, &mut Default::default())?);
+        assert_eq!(server.reuse(&next)?, Previous::Fresh(expected));
+    }
     Ok(())
 }
 
@@ -452,16 +568,16 @@ fn refresh_sources_and_keep_private_build_products() -> Result<()> {
     fs::write(old.join("worktree/added"), "obsolete")?;
     let mut external = after.clone();
     external.0.insert("input".into(), Entry::Folder);
-    assert!(merge_sources(&old, before, &new, &external).is_err());
+    assert_eq!(merge_sources(&old, before, &new, &external)?, Reuse::InputsChanged);
     fs::set_permissions(&same, fs::Permissions::from_mode(0o755))?;
-    assert!(merge_sources(&old, before, &new, after).is_err());
+    assert_eq!(merge_sources(&old, before, &new, after)?, Reuse::SourcesChanged);
     fs::rename(new.join("worktree/link"), &old_link)?;
     fs::set_permissions(&same, fs::Permissions::from_mode(0o444))?;
-    assert!(merge_sources(&old, before, &new, after).unwrap_err().to_string().contains("permissions"));
+    assert_eq!(merge_sources(&old, before, &new, after)?, Reuse::SourcesChanged);
     fs::set_permissions(&same, new.join("worktree/same").metadata()?.permissions())?;
     fs::rename(new.join("worktree/product"), old.join("worktree/product"))?;
     fs::rename(new.join("worktree/link"), &old_link)?;
-    merge_sources(&old, before, &new, after)?;
+    assert_eq!(merge_sources(&old, before, &new, after)?, Reuse::Reused);
     assert_eq!(new.join("worktree/same").metadata()?.ino(), inode);
     assert_eq!(new.join("worktree/link").symlink_metadata()?.ino(), link_inode);
     assert_eq!(fs::read_to_string(changed)?, new.to_str().unwrap());
@@ -498,7 +614,8 @@ fn a_snapshot_has_one_owner_and_cannot_alias_returned_files() -> Result<()> {
     let dir = folder.join("files");
     fs::create_dir_all(&dir)?;
     files.unpack(&tree, &dir)?;
-    assert!(!restore(&folder, &job, &spec, &tree, &files, None)?);
+    assert_eq!(restore(&folder, &job, &Spec::default(), &tree, &files, Previous::Fresh(Reuse::NoMatchingBuild))?, None);
+    assert_eq!(restore(&folder, &job, &spec, &tree, &files, Previous::Build("id".into()))?, Some(Reuse::Unavailable));
     for case in ["success", "image", "server", "job", "boot", "missing"] {
         let file = dir.join("worktree/file");
         fs::write(&file, case)?;
@@ -524,11 +641,17 @@ fn a_snapshot_has_one_owner_and_cannot_alias_returned_files() -> Result<()> {
             job.server = "new".into();
         }
         let expected = match case {
-            "job" => Some("other"),
-            "missing" => None,
-            _ => Some("id"),
+            "job" => Previous::Build("other".into()),
+            "missing" => Previous::Fresh(Reuse::NoMatchingBuild),
+            _ => Previous::Build("id".into()),
         };
-        assert_eq!(restore(&folder, &job, &spec, &tree, &files, expected)?, case == "success", "{case}");
+        let reason = match case {
+            "success" => Reuse::Reused,
+            "image" => Reuse::ImageChanged,
+            "missing" => Reuse::NoMatchingBuild,
+            _ => Reuse::Unavailable,
+        };
+        assert_eq!(restore(&folder, &job, &spec, &tree, &files, expected)?, Some(reason), "{case}");
         assert_eq!(file.exists(), case == "success");
     }
     Ok(())

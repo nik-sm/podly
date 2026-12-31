@@ -358,7 +358,7 @@ fn project_settings_need_approval_on_this_host() {
 }
 
 #[test]
-fn removing_project_settings_requires_approval_before_reloading_the_proxy() {
+fn reentry_keeps_the_original_policy_and_only_a_new_start_can_approve_edits() {
     let ctx = TestCtx::new();
     let proj = ctx.project("project");
     fs::create_dir(proj.join(".git")).unwrap();
@@ -376,17 +376,24 @@ fn removing_project_settings_requires_approval_before_reloading_the_proxy() {
 
     fs::rename(&dir, &saved).unwrap();
     let before = ctx.runner.logs().len();
-    assert_error(ctx.untrusted(&proj, &run), "repeat with --trust");
+    ctx.untrusted(&proj, &run).unwrap();
+    ctx.untrusted(&proj, &approve).unwrap();
+    assert!(!trust::unapproved(&ctx.paths, &WorkspaceLocation::locate(&proj)).unwrap().is_empty());
     assert_eq!(policy(), original);
     assert!(!ctx.runner.logs()[before..].iter().any(|line| line.starts_with("podman rm ")));
     fs::rename(&saved, &dir).unwrap();
     ctx.untrusted(&proj, &run).unwrap();
 
     fs::rename(&dir, &saved).unwrap();
+    ctx.untrusted(&proj, &["stop"]).unwrap();
+    assert_error(ctx.untrusted(&proj, &run), "repeat with --trust");
     ctx.untrusted(&proj, &approve).unwrap();
     ctx.untrusted(&proj, &run).unwrap();
     assert!(policy().contains("global.example") && !policy().contains("local.example"));
     fs::rename(&saved, &dir).unwrap();
+    ctx.untrusted(&proj, &run).unwrap();
+    assert!(policy().contains("global.example"));
+    ctx.untrusted(&proj, &["stop"]).unwrap();
     assert_error(ctx.untrusted(&proj, &run), "repeat with --trust");
     ctx.untrusted(&proj, &approve).unwrap();
     assert_eq!(policy(), original);
@@ -478,6 +485,12 @@ fn settings_written_by_podly_need_no_extra_approval() {
     // Only the saved host is approved, not what an agent adds to the file.
     let file = proj.join(".podly/allowlist.txt");
     fs::write(&file, fs::read_to_string(&file).unwrap() + ".evil.example\n").unwrap();
+    ctx.untrusted(&proj, &["allow", "only.example", "--save"]).unwrap();
+    ctx.untrusted(&proj, &["run", "--", "true"]).unwrap();
+    let session = ctx.paths.state_dir.join("sessions").join(WorkspaceLocation::locate(&proj).name);
+    let active = fs::read_to_string(session.join("squid/allowlist.txt")).unwrap();
+    assert!(active.contains("only.example") && !active.contains(".evil.example"));
+    ctx.untrusted(&proj, &["stop"]).unwrap();
     assert_error(ctx.untrusted(&proj, &["run", "--", "true"]), "repeat with --trust");
     // Init must not approve files that were already there.
     let planted = ctx.dir("planted");
@@ -614,6 +627,70 @@ fn repeated_run_uses_the_same_persistent_sandbox() {
     for arg in ["first", "second", "third"] {
         assert!(logs.iter().any(|s| s.starts_with("podman exec ") && s.ends_with(&format!("echo {arg}"))), "{logs:?}");
     }
+}
+
+#[test]
+fn reentry_warns_about_changes_since_launch_without_approving_or_applying_them() {
+    use std::process::Command;
+    let ctx = TestCtx::new();
+    let project = ctx.project("demo");
+    let dir = project.join(".podly");
+    fs::write(dir.join("env.txt"), "MODE=original\n").unwrap();
+    ctx.cli(&project, &["run", "--offline", "--", "true"]).unwrap();
+    let loc = WorkspaceLocation::locate(&project);
+    let name = format!("podly-{}", loc.name);
+    let bin = ctx.dir("bin");
+    write_program(
+        &bin.join("podman"),
+        r#"#!/bin/sh
+case "$1 $2" in
+    "version "*) echo 5.0.0 ;;
+    "container inspect") printf '%s\n' "$INSPECT" ;;
+    "exec "*) ;;
+    *) exit 1 ;;
+esac
+"#,
+    );
+    let run = |args: &[&str]| {
+        let inspect = ctx.runner.output(&["container", "inspect", "-f", "{{json .}}", &name]).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_podly"))
+            .env_clear()
+            .env("HOME", ctx.tmp.path())
+            .env("INSPECT", inspect.stdout)
+            .env("PATH", &bin)
+            .envs(&ctx.env.env)
+            .current_dir(&project)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out
+    };
+    let info = || -> Value { serde_json::from_slice(&run(&["info", "--json"]).stdout).unwrap() };
+    assert_eq!(info()["restart_required"], false);
+    fs::write(dir.join("volumes.txt"), "cache:/cache\n").unwrap();
+    for args in [&["run", "--", "true"][..], &["run", "--trust", "--", "true"]] {
+        let out = run(args);
+        let warning = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            warning.contains("settings changed") && warning.contains("podly stop") && warning.contains("podly run"),
+            "{warning}"
+        );
+    }
+    let shown = info();
+    assert_eq!(shown["status"], "running");
+    assert_eq!(shown["restart_required"], true);
+    assert_eq!(shown["unapproved"][0], "volumes.txt (new)");
+    assert!(shown["volumes"].as_array().unwrap().is_empty());
+
+    // Another command can approve the files without restarting this sandbox.
+    ctx.cli(&project, &["tmp", "--offline", "--", "true"]).unwrap();
+    assert!(info()["unapproved"].as_array().unwrap().is_empty());
+    assert_eq!(info()["restart_required"], true);
+    ctx.untrusted(&project, &["stop"]).unwrap();
+    ctx.untrusted(&project, &["run", "--offline", "--", "true"]).unwrap();
+    assert_eq!(info()["restart_required"], false);
+    assert_eq!(info()["volumes"][0]["dest"], "/cache");
 }
 
 #[test]
@@ -758,7 +835,7 @@ fn an_emptied_allowlist_allows_nothing() {
 }
 
 #[test]
-fn workspace_discovery_and_live_allowlist_reload() {
+fn workspace_discovery_and_explicit_network_changes() {
     let ctx = TestCtx::new();
     let proj = ctx.project("my project");
     let sub = proj.join("sub");
@@ -783,7 +860,7 @@ fn workspace_discovery_and_live_allowlist_reload() {
     fs::create_dir(inner_repo.join(".podly")).unwrap();
     assert_eq!(WorkspaceLocation::locate(&inner_repo).cws, before);
 
-    // `allow` changes the running sandbox and nothing else; project edits reload
+    // Only explicitly requested hosts are added to the running sandbox.
     assert_error(ctx.cli(&sub, &["allow", "first.example"]), "no sandbox runs for this folder");
     ctx.cli(&sub, &["run", "--", "true"]).unwrap();
     let before = ctx.runner.logs().len();
@@ -791,20 +868,23 @@ fn workspace_discovery_and_live_allowlist_reload() {
     ctx.cli(&sub, &["allow", "second.example"]).unwrap();
     assert!(!ctx.runner.logs()[before..].iter().any(|l| l.starts_with("podman exec ")));
 
-    // Project allowlist.txt stays untouched; editing it reloads proxy on next entry
     assert_eq!(fs::read_to_string(proj.join(".podly/allowlist.txt")).unwrap(), "local.example\n");
     fs::write(proj.join(".podly/allowlist.txt"), "edited.example\n").unwrap();
-    ctx.cli(&sub, &["run", "--", "true"]).unwrap();
+    fs::write(proj.join(".podly/volumes.txt"), "invalid").unwrap();
+    ctx.untrusted(&sub, &["run", "--", "true"]).unwrap();
+    ctx.untrusted(&sub, &["allow", "third.example"]).unwrap();
     let policy_path = ctx.paths.state_dir.join("sessions").join(&sub_loc.name).join("squid/allowlist.txt");
     let policy = fs::read_to_string(&policy_path).unwrap();
-    for host in ["first.example", "second.example", "edited.example"] {
+    for host in ["first.example", "second.example", "third.example", "local.example"] {
         assert!(policy.contains(host), "missing {host} in {policy}");
     }
-    assert!(!policy.contains("local.example"));
+    assert!(!policy.contains("edited.example"));
+    assert_eq!(trust::unapproved(&ctx.paths, &sub_loc).unwrap().len(), 2);
     assert!(ctx.runner.logs()[before..].iter().any(|s| s.contains("_net:ip=10.89.0.2")));
 
     // Stopping clears temporary hosts; offline sandbox refuses adding hosts
     stop_sandbox(ctx.runner.as_ref(), &ctx.paths, &sub, None).unwrap();
+    fs::remove_file(proj.join(".podly/volumes.txt")).unwrap();
     ctx.cli(&sub, &["run", "--offline", "--", "true"]).unwrap();
     assert_error(ctx.cli(&sub, &["allow", "example.org"]), "started offline");
     assert!(Cli::try_parse_from(["podly", "run", "--allow", "example.org"]).is_err());
@@ -836,13 +916,38 @@ fn save_only_requested_hosts_to_the_active_allowlist() {
     let session = ctx.paths.state_dir.join("sessions").join(WorkspaceLocation::locate(&sub).name);
     let policy = fs::read_to_string(session.join("squid/allowlist.txt")).unwrap();
     assert!(policy.contains("temp.example"));
-    assert!(!policy.contains("new.example"));
+    assert!(policy.contains("new.example"));
 
+    ctx.cli(&sub, &["stop"]).unwrap();
+    ctx.cli(&sub, &["run", "--", "true"]).unwrap();
+    assert_eq!(fs::read_to_string(session.join("squid/allowlist.txt")).unwrap(), "keep.example\n.invalid\n");
     ctx.cli(&sub, &["stop"]).unwrap();
     fs::remove_file(&local).unwrap();
     ctx.cli(&sub, &["allow", "global.example", "--save"]).unwrap();
     assert_eq!(fs::read_to_string(&global).unwrap(), format!("{original}global.example\n"));
     assert!(!local.exists());
+}
+
+#[test]
+fn allow_uses_the_running_policy_even_after_host_settings_change() {
+    let ctx = TestCtx::new();
+    let root = ctx.dir("project");
+    let global = ctx.paths.config_dir.join("allowlist.txt");
+    fs::write(&global, "first.example\n").unwrap();
+    ctx.untrusted(&root, &["run", "--", "true"]).unwrap();
+    let session = ctx.paths.state_dir.join("sessions").join(WorkspaceLocation::locate(&root).name);
+    let policy = || fs::read_to_string(session.join("squid/allowlist.txt")).unwrap();
+    fs::write(&global, "later.example\n").unwrap();
+    fs::write(ctx.paths.config_dir.join("podman-options.txt"), "--security-opt=label=disable\n").unwrap();
+    let before = ctx.runner.logs().len();
+    ctx.untrusted(&root, &["run", "--", "true"]).unwrap();
+    assert_eq!(policy(), "first.example\n.invalid\n");
+    ctx.untrusted(&root, &["allow", "now.example", "--save"]).unwrap();
+    assert_eq!(policy(), "first.example\nnow.example\n.invalid\n");
+    assert!(!ctx.runner.logs()[before..].iter().any(|l| l.contains("label=disable")));
+    ctx.untrusted(&root, &["stop"]).unwrap();
+    ctx.untrusted(&root, &["run", "--", "true"]).unwrap();
+    assert_eq!(policy(), "later.example\nnow.example\n.invalid\n");
 }
 
 #[test]
@@ -918,6 +1023,34 @@ fn signaled_podman_cannot_confirm_absence() {
     let out = run(&["run", "--offline", "--", "true"]);
     assert!(!out.status.success(), "{out:?}");
     assert!(String::from_utf8_lossy(&out.stderr).contains("signal"), "{out:?}");
+}
+
+#[test]
+fn an_older_sandbox_requires_an_explicit_stop_before_relaunch() {
+    let ctx = TestCtx::new();
+    let project = ctx.dir("demo");
+    let names = podly::sandbox::SessionNames::new(&ctx.paths.state_dir, &WorkspaceLocation::locate(&project).name);
+    ctx.cli(&project, &["run"]).unwrap();
+    let options = names.session_dir.join("options.json");
+    let mut old: Value = serde_json::from_slice(&fs::read(&options).unwrap()).unwrap();
+    let identity = old.as_object_mut().unwrap().remove("workspace").unwrap();
+    old["sources"][project.to_str().unwrap()] = identity;
+    fs::write(&options, old.to_string()).unwrap();
+    for args in [&["run"][..], &["allow", "example.org"], &["info"]] {
+        let error = ctx.cli(&project, args).unwrap_err().to_string();
+        assert!(error.contains("older Podly version") && error.contains("`podly stop`"), "{error}");
+    }
+    #[cfg(target_os = "linux")]
+    assert_error(ctx.cli(&project, &["run", "--cluster"]), "`podly run --cluster`");
+    assert!(ctx.runner.running(&names.agent));
+    assert_eq!(fs::read_to_string(&options).unwrap(), old.to_string());
+    ctx.cli(&project, &["stop"]).unwrap();
+    assert!(!ctx.runner.running(&names.agent));
+    ctx.cli(&project, &["run"]).unwrap();
+    ctx.cli(&project, &["run"]).unwrap();
+
+    fs::write(&options, "{}").unwrap();
+    assert_error(ctx.cli(&project, &["run"]), "invalid sandbox settings");
 }
 
 #[test]
@@ -1130,7 +1263,7 @@ fn a_worker_of_an_older_podly_is_left_alone() {
     let labels = BTreeMap::from([("podly.kind".into(), "worker".into())]);
     ctx.runner.state.lock().containers.insert("podly-worker.oak".into(), Container { labels, mounts: vec![] });
     for command in ["stop", "attach"] {
-        assert_error(ctx.run(&[command, "podly-worker.oak"]), "a worker of an older podly");
+        assert_error(ctx.run(&[command, "podly-worker.oak"]), "a worker from an older Podly version");
     }
     assert!(!ctx.runner.logs().iter().any(|line| line.starts_with("podman rm ")));
 }

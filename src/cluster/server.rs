@@ -92,7 +92,18 @@ CREATE TRIGGER IF NOT EXISTS finish_insert AFTER INSERT ON jobs
 WHEN NEW.\"end\" IS NOT NULL BEGIN
     INSERT OR IGNORE INTO finished(job,at) VALUES(NEW.id,unixepoch());
 END;
-CREATE TABLE IF NOT EXISTS workspaces (key TEXT PRIMARY KEY,job TEXT UNIQUE NOT NULL,previous TEXT) STRICT;
+CREATE TABLE IF NOT EXISTS workspaces (
+    key TEXT NOT NULL, worker TEXT NOT NULL, job TEXT UNIQUE NOT NULL, previous TEXT, PRIMARY KEY(key,worker)
+) STRICT;
+CREATE TABLE IF NOT EXISTS job_times (job TEXT PRIMARY KEY, submitted INTEGER NOT NULL, assigned INTEGER) STRICT;
+CREATE TRIGGER IF NOT EXISTS submission AFTER INSERT ON jobs
+WHEN NEW.worker IS NULL AND NEW.\"end\" IS NULL AND NEW.spec<>'' BEGIN
+    INSERT INTO job_times VALUES(NEW.id,unixepoch(),NULL);
+END;
+CREATE TRIGGER IF NOT EXISTS assignment AFTER UPDATE OF worker ON jobs
+WHEN OLD.worker IS NULL AND NEW.worker IS NOT NULL BEGIN
+    UPDATE job_times SET assigned=unixepoch() WHERE job=NEW.id;
+END;
 CREATE TABLE IF NOT EXISTS images (id TEXT PRIMARY KEY, description TEXT NOT NULL, published INTEGER NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS project_images (project TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(project,id)) STRICT;
 CREATE TABLE IF NOT EXISTS image_names (project TEXT NOT NULL,name TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(project,name)) STRICT;
@@ -106,7 +117,7 @@ CREATE TABLE IF NOT EXISTS invitations (secret TEXT PRIMARY KEY, until INTEGER N
 const ADMIN_NAME: &str = "local";
 
 /// Long enough to walk to the other machines.
-const INVITATION_SECS: i64 = 600;
+pub(super) const INVITATION_SECS: u32 = 600;
 
 pub struct Server {
     pub(super) store: Store,
@@ -117,13 +128,32 @@ pub struct Server {
 impl Server {
     /// A new folder is a new server, also if it takes over from another one.
     pub fn open(path: &Path) -> Result<(Self, Key)> {
-        let store = Store::open(path)?;
-        store.0.execute_batch(SCHEMA)?;
+        let mut store = Store::open(path)?;
+        // Earlier servers remembered only one grant per workspace.
+        if store.0.table_exists(None, "workspaces")?
+            && !store.0.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspaces') WHERE name='worker')",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            let tx = store.0.transaction()?;
+            tx.execute_batch("ALTER TABLE workspaces RENAME TO old_workspaces")?;
+            tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(
+                "INSERT INTO workspaces SELECT w.key,j.worker,w.job,w.previous
+                FROM old_workspaces w JOIN jobs j ON j.id=w.job;
+                DROP TABLE old_workspaces;",
+            )?;
+            tx.commit()?;
+        } else {
+            store.0.execute_batch(SCHEMA)?;
+        }
         let saved = || store.0.query_row("SELECT key FROM server", [], |row| row.get::<_, Vec<u8>>(0)).optional();
         if saved()?.is_none() {
             store.0.execute("INSERT INTO server (key) VALUES (?)", [Key::generate()?])?;
         }
-        let key = Key::load(&saved()?.context("server without a key")?)?;
+        let key = Key::load(&saved()?.context("server database has no key")?)?;
         Ok((Self { store, id: key.id.clone() }, key))
     }
 
@@ -140,7 +170,9 @@ impl Server {
     pub(super) fn remembers(&self) -> Result<()> {
         let forgot: Option<String> = self.store.0.query_row("SELECT forgot FROM server", [], |row| row.get(0))?;
         match forgot {
-            Some(id) => bail!("this server forgot what it did with job {id}. {OLD_COPY}. Set up a new server"),
+            Some(id) => bail!(
+                "a worker reported job {id}, but the server has no matching job or assignment record. {OLD_COPY}. Set up a new server"
+            ),
             None => Ok(()),
         }
     }
@@ -160,7 +192,7 @@ impl Server {
     /// it sends the same request again, however late.
     pub fn submit(&mut self, server: &str, id: &str, spec: &str) -> Result<()> {
         check_id(id)?;
-        ensure!(server == self.id, "job {id} was submitted to another server and may have run there");
+        ensure!(server == self.id, "job {id} belongs to another server and may already have run");
         let job = Job {
             project: serde_json::from_str::<Spec>(spec).map(|s| s.project).unwrap_or_default(),
             producers: vec![],
@@ -175,7 +207,10 @@ impl Server {
         match self.store.get(id)? {
             None => self.store.put(&job),
             Some(old) => {
-                ensure!(old.server == job.server && old.spec == job.spec, "there is another job {id}");
+                ensure!(
+                    old.server == job.server && old.spec == job.spec,
+                    "job ID {id} already belongs to a different submission"
+                );
                 Ok(())
             }
         }
@@ -311,7 +346,7 @@ impl Server {
 
     /// Write down that the results of a job are here. The first list counts.
     pub fn deliver(&mut self, results: &Results) -> Result<()> {
-        ensure!(self.is_over(&results.job)?, "job {} is not over", results.job);
+        ensure!(self.is_over(&results.job)?, "job {} has not finished", results.job);
         let Results { job, list, files, bytes, report } = results;
         let list = list.as_ref().map(serde_json::to_string).transpose()?;
         let row = params![job, list, i64::try_from(*files)?, i64::try_from(*bytes)?, serde_json::to_string(report)?];
@@ -372,11 +407,9 @@ impl Server {
 
     /// Nobody needs the files of a job any more. Its record stays.
     pub fn clean(&mut self, job: &str, logs: bool) -> Result<()> {
-        let end = self
-            .store
-            .get(job)?
-            .and_then(|j| j.end)
-            .with_context(|| format!("job {job} is not over. Cancel it first"))?;
+        let end = self.store.get(job)?.and_then(|j| j.end).with_context(|| {
+            format!("job {job} has not finished. Wait for completion or cancel the job before cleanup")
+        })?;
         // Only a missing manifest gets a new diagnostic. The first delivery
         // keeps its recorded counts and any warnings after deletion.
         let report = if end.outcome == super::Outcome::NotStarted {
@@ -401,7 +434,7 @@ impl Server {
     }
 
     fn is_over(&self, job: &str) -> Result<bool> {
-        Ok(self.store.get(job)?.with_context(|| format!("there is no job {job}"))?.end.is_some())
+        Ok(self.store.get(job)?.with_context(|| format!("unknown job {job}"))?.end.is_some())
     }
 
     /// Live input and output manifests for one job or the whole server.
@@ -431,7 +464,7 @@ impl Server {
     /// Let machines join for a while. Returns the secret that they need.
     pub fn invite(&mut self) -> Result<String> {
         let secret = super::secret()?.split_off(32);
-        let until = now()? + INVITATION_SECS;
+        let until = now()? + i64::from(INVITATION_SECS);
         self.store.0.execute("DELETE FROM invitations WHERE until < ?", [now()?])?;
         self.store.0.execute("INSERT INTO invitations VALUES (?, ?)", params![digest(secret.as_bytes()), until])?;
         Ok(secret)
@@ -442,7 +475,10 @@ impl Server {
         let sql = "SELECT EXISTS (SELECT 1 FROM invitations WHERE secret = ? AND until >= ?)";
         let invited: bool =
             self.store.0.query_row(sql, params![digest(secret.as_bytes()), now()?], |row| row.get(0))?;
-        ensure!(invited, "this invitation is wrong or too old. Ask for a new one");
+        ensure!(
+            invited,
+            "invalid or expired invitation. Run `podly cluster invite` on the server for a new invitation"
+        );
         ensure!(
             name != ADMIN_NAME,
             "{name} is reserved for the server administrator. Use --name NAME to choose another worker name"
@@ -457,7 +493,7 @@ impl Server {
         }
         let taken = "SELECT EXISTS (SELECT 1 FROM members WHERE name = ?)";
         let taken: bool = self.store.0.query_row(taken, [name], |row| row.get(0))?;
-        ensure!(!taken, "there is already a machine called {name}. Choose another name, or remove the old one");
+        ensure!(!taken, "worker name {name} is already registered. Choose a different name with --name");
         self.store.0.execute("INSERT INTO members VALUES (?, ?, ?)", params![id, name, to_text(role)?])?;
         self.member(id)?.context("member was not saved")
     }
@@ -487,7 +523,7 @@ impl Server {
                     |row| row.get(0),
                 )
                 .optional()?
-                .with_context(|| format!("there is no machine called {name}"))?;
+                .with_context(|| format!("unknown worker {name}"))?;
             store.0.execute(
                 "INSERT OR IGNORE INTO invalidated
                  SELECT id FROM jobs WHERE worker=?1 OR worker IN (SELECT id FROM former_ids WHERE current_id=?1)
@@ -545,7 +581,11 @@ fn to_text(role: Role) -> Result<String> {
 }
 
 fn now() -> Result<i64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH).context("the clock is wrong")?.as_secs().try_into()?)
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system time precedes the Unix epoch")?
+        .as_secs()
+        .try_into()?)
 }
 
 #[test]

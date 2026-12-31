@@ -2,10 +2,11 @@
 \* A command has exited. Logs can still be in transit. The worker owns
 \* the result until the server commits the manifest and acknowledges it.
 CONSTANT Fault
-VARIABLES entry, local, logs, directory, packed, stored, worker, cleaned, eof, orphan, owner
+VARIABLES entry, local, logs, directory, packed, stored, worker, cleaned, eof, orphan, owner, poll
 delivery == <<logs,directory,packed,stored,worker,cleaned,eof,orphan,owner>>
-vars == <<entry, local, delivery>>
+vars == <<entry, local, delivery, poll>>
 Init ==
+    /\ poll = "look"
     /\ entry = "absent"
     /\ local = "dirty" /\ logs = FALSE /\ directory \in {"empty","unreadable","file","invalid"}
     /\ packed = "none" /\ stored = "none" /\ worker = TRUE
@@ -83,7 +84,18 @@ Transfer ==
     /\ local \in {"finished","unsafe","missingFile","missingLog"}
     /\ Membership \/ FinishLogs \/ RestoreAccess \/ Pack \/ Deliver \/ Acknowledge \/ Clean \/ Follow \/ Retry
     /\ UNCHANGED <<entry, local>>
-Spec == Init /\ [][Sync \/ Finish \/ PowerCut \/ Damage \/ Storage \/ Transfer]_vars
+\* wait --any first looks up each job, then asks for the first eligible
+\* completion. A removed worker can return between those two reads.
+\* Cleanup keeps a final delivery report, including for an interrupted upload.
+Eligible == stored # "none" \/ cleaned # "no" \/ owner = "removed"
+WaitAny ==
+    /\ UNCHANGED <<entry,local,delivery>>
+    /\ \/ poll = "look" /\ Eligible /\ poll' = "select"
+       \/ poll = "select" /\ poll' = IF Eligible THEN "done"
+                                     ELSE IF Fault = "rejoin" THEN "error" ELSE "look"
+CanWait == poll # "error"
+Next == WaitAny \/ ((Sync \/ Finish \/ PowerCut \/ Damage \/ Storage \/ Transfer) /\ UNCHANGED poll)
+Spec == Init /\ [][Next]_vars
 Safe == /\ local # "lost"
         /\ (eof => logs /\ local # "missingLog") /\ ~orphan /\ cleaned # "unsafe"
         /\ (local \in {"missingFile","missingLog"} => stored \in {"none","incomplete"})

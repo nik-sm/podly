@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Run on two Linux machines with rootless Podman. The server prints a secret.
-# Paste the secret at the worker prompt. Do not put the invitation in a log.
+# Run on two Linux machines with rootless Podman. Keep the invitation private.
 set -euo pipefail
 bin=$(realpath "$0")
 bin=$(realpath "${PODLY_BIN:-$(dirname "$bin")/podly}")
@@ -52,6 +51,7 @@ if [[ -t 0 ]]; then
     stty -echo
 fi
 if [[ "$role" == worker ]]; then
+    echo "Enter the server as HOST:${PODLY_TEST_PORT:-17312}, then the code."
     cluster join --name probe --no-start
     "$bin" worker start --cpus 2 --ram-gb 8 "$@" >test.log 2>&1 &
     pid=$!
@@ -74,7 +74,7 @@ podman image exists "$image" || podman pull "$image"
 "$bin" cluster init --image "$image" --listen "$listen:${PODLY_TEST_PORT:-17312}" >test.log 2>&1 &
 pid=$!
 wait_for 20 cluster status
-echo "Copy the following invitation to the worker. Keep the invitation private."
+echo "Keep this worker code private."
 cluster invite
 online() { cluster workers | grep -q online; }
 wait_for 600 online

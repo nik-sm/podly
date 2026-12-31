@@ -1,7 +1,7 @@
 //! A job records the digest of an OCI image config. The config includes the
 //! digests of all unpacked layers. Only Podman interprets the layer contents.
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     os::unix::fs::MetadataExt,
     path::Path,
@@ -199,9 +199,9 @@ pub fn prepare(
         return Ok(());
     }
     let Reply::Image(image) = call(server, &Request::Image { id: id.to_string() }, &[])?.0 else {
-        bail!("unexpected answer")
+        bail!("unexpected server response to image download request")
     };
-    ensure!(image.id() == id, "wrong image for this job");
+    ensure!(image.id() == id, "server returned a different image than the job requested");
     let wanted = files.missing(image.contents()?.iter())?;
     progress.lock().live.fetched_image = true;
     super::transfer::receive(files, server, wanted, canceled, progress, true)?;
@@ -248,7 +248,19 @@ pub fn make_room(ours: &Path, used: &HashSet<String>, full: impl Fn() -> Result<
     Ok(())
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PublishedImages {
+    pub default: String,
+    pub images: BTreeMap<String, String>,
+}
+
 impl Server {
+    pub fn published_images(&self, project: &str, default: &str) -> Result<PublishedImages> {
+        let mut query = self.store.0.prepare("SELECT name,id FROM image_names WHERE project=?")?;
+        let images = query.query_map([project], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
+        Ok(PublishedImages { default: default.into(), images })
+    }
+
     pub fn register_image(&mut self, project: &str, label: Option<&str>, image: &Image) -> Result<()> {
         let text = serde_json::to_string(image)?;
         self.store.together(|store| {
@@ -279,7 +291,7 @@ impl Server {
             )?;
             ensure!(
                 known || label == default,
-                "unknown image ID {label}. Check the project or omit --image to use the cluster default"
+                "unknown image ID {label}. Check podly cluster images or omit --image to use the cluster default"
             );
             return Ok(label.into());
         }
@@ -289,7 +301,7 @@ impl Server {
             .query_row("SELECT id FROM image_names WHERE project=? AND name=?", [project, label], |r| r.get(0))
             .optional()?
             .with_context(|| {
-                format!("unknown image {label}. In a Podly cluster sandbox for this project, run podly cluster build --image {label} DIR. Omit --image to use the cluster default")
+                format!("unknown image {label}. List images with podly cluster images. In a Podly cluster sandbox, run podly cluster build --image {label} DIR. Omit --image to use the cluster default")
             })
     }
 

@@ -1,19 +1,24 @@
-Run podly cluster join once on this worker. Paste the invitation from the
-server. The worker starts in the foreground unless you use --no-start or
---install-services. Use --save to keep worker settings.
+Run podly cluster join HOST once on this worker. Enter the code printed by
+podly cluster invite on the server. The worker starts in the foreground
+unless you use --no-start or --install-services. Use --save to keep settings.
 
   podly worker start                   Start the service or a foreground worker
   podly worker start --cpus 2 --save   Offer two CPUs and save the settings
   podly worker start --runtime runc    Use runc for one foreground run
+  podly worker cache                   Show cached files and idle workspaces
+  podly worker cache --clear           Clear the cache on a stopped worker
   podly worker doctor --json           Check saved settings and connectivity
   podly worker stop --drain --wait     Finish assigned jobs and stop
   podly worker stop                    Cancel assigned jobs and stop
 
-Add --wait to wait for delivery and server confirmation. A server outage
-can delay confirmation. Stop never starts a worker.
+With --wait, podly worker stop waits for result delivery, server confirmation
+and worker exit. The worker needs a server connection to confirm the stop.
+The stop command never starts a worker.
 
-A terminal interrupt leaves running jobs alone. The next start resumes
-supervision. Use --no-enforce-resource-limits when the host cannot enforce
-CPU and memory limits. Jobs can then exceed their reservations. Use
---enforce-resource-limits to require limits again. Use --reset to start from
-defaults. Add --save to keep any of these changes.
+Ctrl-C stops the foreground worker. Running jobs continue.
+Run podly worker start to resume supervision.
+
+If the host cannot enforce CPU and memory limits, --no-enforce-resource-limits
+allows jobs to exceed their reservations. Use --enforce-resource-limits to
+restore enforcement. Use --reset to start from defaults. Add --save to keep
+the new settings.

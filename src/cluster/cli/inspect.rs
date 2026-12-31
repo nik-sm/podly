@@ -1,8 +1,26 @@
 //! Inspect the server's current records. Waiting never modifies the job.
 use super::*;
-use crate::cluster::after::{After, Pending};
+use crate::{
+    cluster::after::{After, Pending},
+    output::format_duration,
+};
 
 impl crate::cluster::placement::Capacity {
+    fn gpu_offer(&self) -> String {
+        if self.devices.is_empty() {
+            return "no GPUs".into();
+        }
+        let mut counts = std::collections::BTreeMap::new();
+        for gpu in self.devices.values() {
+            *counts.entry((&gpu.model, gpu.memory_mib)).or_insert(0usize) += 1;
+        }
+        counts
+            .into_iter()
+            .map(|((model, mib), count)| format!("{count} × {} ({mib} MiB)", crate::output::plain(model)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     pub(super) fn display_tags(&self) -> String {
         self.tags
             .iter()
@@ -15,6 +33,19 @@ impl crate::cluster::placement::Capacity {
             })
             .collect::<Vec<_>>()
             .join(", ")
+    }
+}
+
+impl crate::cluster::placement::Request {
+    fn gpu_request(&self) -> String {
+        let mut text = counted(self.gpus, "GPU");
+        if let Some(model) = &self.gpu_model {
+            text.push_str(&format!(" matching {model:?}"));
+        }
+        if let Some(gb) = self.gpu_memory_gb {
+            text.push_str(&format!(" with at least {gb} GB per GPU"));
+        }
+        text
     }
 }
 
@@ -51,6 +82,103 @@ fn dependency(requested: &After, resolved: &After) -> String {
     }
 }
 
+#[derive(Serialize)]
+pub(super) struct StatsLine {
+    preparation_ms: Option<u64>,
+    execution_ms: Option<u64>,
+    delivery_ms: Option<u64>,
+    pub(super) inputs: Option<InputTotals>,
+}
+
+#[derive(Serialize)]
+pub(super) struct InputTotals {
+    pub(super) bytes: u64,
+    pub(super) unique_bytes: u64,
+    pub(super) downloaded_bytes: u64,
+    pub(super) cached_bytes: u64,
+}
+
+impl From<&crate::cluster::metrics::JobStats> for StatsLine {
+    fn from(stats: &crate::cluster::metrics::JobStats) -> Self {
+        let prep = stats.preparation.as_ref();
+        Self {
+            preparation_ms: prep.map(|p| p.elapsed_ms),
+            execution_ms: stats.execution_ms,
+            delivery_ms: stats.delivery_ms,
+            inputs: prep.map(|p| InputTotals {
+                bytes: p.input_bytes,
+                unique_bytes: p.unique_bytes,
+                downloaded_bytes: p.downloaded,
+                cached_bytes: p.unique_bytes.saturating_sub(p.downloaded),
+            }),
+        }
+    }
+}
+
+impl StatsLine {
+    pub(super) fn timings(&self) -> Vec<(&'static str, String)> {
+        let mut rows = Vec::new();
+        for (label, time) in
+            [("Preparation", self.preparation_ms), ("Execution", self.execution_ms), ("Delivery", self.delivery_ms)]
+        {
+            if let Some(ms) = time {
+                let time = match ms {
+                    0 => "<1 ms".into(),
+                    1..1000 => format!("{ms} ms"),
+                    1000..60000 => format!("{:.2}s", ms as f64 / 1000.0),
+                    _ => format_duration(ms / 1000),
+                };
+                rows.push((label, time));
+            }
+        }
+        rows
+    }
+
+    fn show(&self) {
+        if let Some(p) = &self.inputs
+            && p.bytes > 0
+        {
+            println!(
+                "Inputs {} total, {} unique, {} downloaded, {} cached",
+                size(p.bytes),
+                size(p.unique_bytes),
+                size(p.downloaded_bytes),
+                size(p.cached_bytes)
+            );
+        }
+        let times = self.timings().into_iter().map(|(name, time)| format!("{name} {time}")).collect::<Vec<_>>();
+        if !times.is_empty() {
+            println!("{}", times.join("   "));
+        }
+    }
+}
+
+impl Incoming {
+    pub(super) fn label(&self) -> &'static str {
+        if self.image { "Receiving image" } else { "Receiving inputs" }
+    }
+}
+
+pub(super) fn transfer(done: u64, total: u64, rate: Option<u64>) -> String {
+    let mut text = String::new();
+    let progress = size(done);
+    let amount = size(total);
+    if total == 0 {
+        text.push_str("pending");
+    } else if done < total && progress == amount {
+        text.push_str(&format!("{} remaining of {amount}", size(total - done)));
+    } else {
+        text.push_str(&format!("{progress} / {amount}"));
+    }
+    if done < total
+        && let Some(rate) = rate.filter(|&n| n > 0)
+    {
+        let left = format_duration((total - done).div_ceil(rate));
+        text.push_str(&format!("   {}/s   ~{left} left", size(rate)));
+    }
+    text
+}
+
 impl Line {
     pub(super) fn error(id: &str, message: String) -> Self {
         Self { id: id.into(), state: "error", error: Some(message), ..Default::default() }
@@ -63,6 +191,9 @@ impl Line {
                 self.reason = "waiting for the original worker to reconnect".into();
             }
             self.invalidated = info.invalidated;
+            self.submitted_at = info.submitted_at;
+            self.assigned_at = info.assigned_at;
+            (self.queue_position, self.queue_size) = info.queue.unzip();
             self.finished_at = info.finished_at;
             self.replaced_by = info.replaced_by;
             self.resolved_after = info.resolved_after;
@@ -73,11 +204,27 @@ impl Line {
         if self.invalidated { "worker removed. This job cannot satisfy --after" } else { "" }
     }
 
+    /// Short views omit the separate "Replaced by" row.
+    pub(super) fn compact_reason(&self) -> Message {
+        match (self.cause, &self.replaced_by) {
+            (Some(Cause::Replaced), Some(id)) => format!("replaced by {id}").into(),
+            _ => self.reason.clone(),
+        }
+    }
+
     /// Keep labels separate so the dashboard can align and wrap the values.
     pub(super) fn detail_rows(&self) -> Result<Vec<(&'static str, String)>> {
         let Some(spec) = &self.details else { return Ok(Vec::new()) };
         let r = &spec.resources;
         let mut rows = Vec::new();
+        if let (Some(position), Some(total)) = (self.queue_position, self.queue_size) {
+            rows.push(("Queue", format!("{position} of {total}")));
+        }
+        if let (Some(start), Some(end)) = (self.submitted_at, self.assigned_at)
+            && let Ok(seconds) = u64::try_from(end.saturating_sub(start))
+        {
+            rows.push(("Time in queue", format_duration(seconds)));
+        }
         if let Some(worker) = &r.worker {
             rows.push(("Required worker", worker.clone()));
         }
@@ -96,8 +243,32 @@ impl Line {
         if let Some(image) = &spec.image {
             rows.push(("Image", image.clone()));
         }
+        for mount in &spec.runtime.mounts {
+            rows.push(("Mount", mount.clone()));
+        }
         if let Some(build) = &spec.incremental {
             rows.push(("Workspace", build.name.clone()));
+            if let Some(reuse) = self.workspace_reuse {
+                use crate::cluster::workspace::Reuse;
+                let exit;
+                let text = match reuse {
+                    Reuse::PreviousCanceled => "fresh (previous build canceled)",
+                    Reuse::PreviousTimedOut => "fresh (previous build timed out)",
+                    Reuse::PreviousInterrupted => "fresh (previous build interrupted)",
+                    Reuse::PreviousExit(code) => {
+                        exit = format!("fresh (previous build exited with code {code})");
+                        &exit
+                    }
+                    Reuse::Reused => "reused",
+                    Reuse::NoMatchingBuild => "fresh (no previous build recorded on this worker)",
+                    Reuse::Unavailable => "fresh (saved workspace unavailable)",
+                    Reuse::ImageChanged => "fresh (image changed)",
+                    Reuse::InputsChanged => "fresh (inputs outside the worktree changed)",
+                    Reuse::SourcesChanged => "fresh (saved sources changed during the previous build)",
+                    Reuse::SourceCheckFailed => "fresh (could not restore saved sources)",
+                };
+                rows.push(("Reuse", text.into()));
+            }
         }
         if let Some(old) = &spec.replaces {
             rows.push(("Replaces", old.clone()));
@@ -127,7 +298,8 @@ impl Line {
         };
         match pending {
             Some(Pending::Preferred(worker)) => {
-                self.reason = format!("waiting up to 30 seconds for the previous build on {worker}").into();
+                let seconds = crate::cluster::placement::GRACE.as_secs();
+                self.reason = format!("waiting up to {seconds} seconds for {worker} to reuse its build cache").into();
             }
             Some(Pending::Waiting(by)) => {
                 self.state = "waiting";
@@ -150,7 +322,11 @@ impl Line {
                 let Some(spec) = &self.details else { return };
                 let mut reason: String =
                     if let Some(w) = workers.iter().find(|w| w.online && w.reserved_for.as_ref() == Some(&self.id)) {
-                        format!("reserving capacity on {}", w.name)
+                        if spec.resources.worker.is_some() {
+                            format!("reserving capacity on {}", w.name)
+                        } else {
+                            format!("reserving capacity on {}. Another matching worker may start the job first", w.name)
+                        }
                     } else {
                         "waiting for capacity or earlier jobs".into()
                     };
@@ -170,8 +346,11 @@ impl Line {
     }
 
     fn code(&self) -> Option<i32> {
+        if self.results.as_ref().is_some_and(|r| r.delivery.is_none() && r.state != "lost") {
+            return None;
+        }
         match self.state {
-            "succeeded" => Some(0),
+            "succeeded" => Some(i32::from(self.results.as_ref()?.delivery != Some(Delivery::Complete))),
             "failed" if self.cause != Some(Cause::Canceled) => Some(1),
             "failed" | "not started" | "lost" => Some(2),
             _ => None,
@@ -181,7 +360,9 @@ impl Line {
 
 impl Client {
     pub(super) fn workers(&mut self) -> Result<Vec<Worker>> {
-        let Reply::Workers(workers) = self.ask(&Request::Workers)?.0 else { bail!("unexpected answer") };
+        let Reply::Workers(workers) = self.ask(&Request::Workers)?.0 else {
+            bail!("unexpected server response to worker list request")
+        };
         Ok(workers)
     }
 
@@ -193,9 +374,9 @@ impl Client {
         let Reply::List { jobs, results, workers, names, mut pending, mut history, .. } =
             self.read_until(Request::Look { job: id.into() }, deadline)?.0
         else {
-            bail!("unexpected answer")
+            bail!("unexpected server response to job status request")
         };
-        let job = jobs.into_iter().next().context("unknown job")?;
+        let job = jobs.into_iter().next().with_context(|| format!("unknown job {id}"))?;
         let result = results.into_iter().next();
         let line = self.describe(job, result.clone(), &workers, &names, &mut pending, &mut history);
         Ok((line, result))
@@ -242,21 +423,23 @@ impl Client {
                 let winner = self.read_until(Request::First(jobs.clone()), deadline);
                 let id = match winner {
                     Ok((Reply::First(Some(id)), _)) => id,
-                    // Lost jobs have no recorded completion.
-                    Ok((Reply::First(None), _)) => lines
-                        .iter()
-                        .filter(|l| l.state == "lost")
-                        .map(|l| l.id.clone())
-                        .min()
-                        .context("missing completion")?,
+                    Ok((Reply::First(None), _)) => {
+                        // Lost jobs have no recorded completion. If only the results
+                        // were lost, their worker rejoined between the two reads.
+                        let Some(lost) = lines.iter().filter(|l| l.state == "lost").map(|l| &l.id).min() else {
+                            continue;
+                        };
+                        lost.clone()
+                    }
                     Err(_) if expired() => break 124,
                     Err(e) => {
                         eprintln!("podly: {e:#}");
                         break 3;
                     }
-                    _ => bail!("unexpected answer"),
+                    _ => bail!("unexpected server response to completion query"),
                 };
-                let winner = lines.iter_mut().find(|l| l.id == id).context("unknown completion")?;
+                let winner =
+                    lines.iter_mut().find(|l| l.id == id).context("server returned an unrequested job ID for --any")?;
                 if winner.code().is_none() {
                     *winner = match self.lookup_until(&id, deadline) {
                         Ok((line, _)) => line,
@@ -268,7 +451,8 @@ impl Client {
                     };
                     winner.details = None;
                 }
-                let code = winner.code().context("job has no outcome")?;
+                // A rejoin can also make the selected delivery pending again.
+                let Some(code) = winner.code() else { continue };
                 for line in &mut lines {
                     line.selected = Some(line.id == id);
                 }
@@ -288,7 +472,7 @@ impl Client {
             thread::sleep(deadline.map_or(pause, |end| end.saturating_duration_since(Instant::now()).min(pause)));
         };
         if code == 124 && !json {
-            eprintln!("Wait timed out. The jobs are unchanged.");
+            eprintln!("Wait timed out. Podly did not cancel any jobs.");
         }
         if !quiet {
             print_lines(&lines, !any && jobs.len() == 1, json)?;
@@ -373,7 +557,11 @@ pub(super) fn print_lines(lines: &[Line], single: bool, json: bool) -> Result<()
         .map(|line| {
             let details = [
                 if line.selected == Some(true) { "selected".into() } else { Message::default() },
-                line.error.clone().map_or_else(|| line.reason.clone(), Message::from),
+                match &line.error {
+                    Some(error) => error.clone().into(),
+                    None if single && line.details.is_some() => line.reason.clone(),
+                    None => line.compact_reason(),
+                },
                 line.warning().into(),
                 line.results.as_ref().map(ResultsLine::text).unwrap_or_default().into(),
             ];
@@ -385,8 +573,14 @@ pub(super) fn print_lines(lines: &[Line], single: bool, json: bool) -> Result<()
         .collect();
     print_table(["JOB", "NAME", "STATE", "WORKER", "DETAILS"], &rows);
     if single && let Some(line) = lines.first() {
+        if let Some(m) = &line.incoming {
+            println!("{} {}", m.label(), transfer(m.received, m.bytes, m.bytes_per_sec));
+        }
         if let Some(spec) = &line.details {
             println!("{}", spec.request_text());
+            if let Some(stats) = &line.stats {
+                stats.show();
+            }
         }
         for (label, value) in line.detail_rows()? {
             println!("{label} {}", crate::output::plain(value));
@@ -396,8 +590,30 @@ pub(super) fn print_lines(lines: &[Line], single: bool, json: bool) -> Result<()
 }
 
 impl Worker {
-    pub(super) fn online_state(&self) -> &str {
-        if self.capacity.is_none() && self.stats.state == "ready" { "recovering" } else { &self.stats.state }
+    fn exclusive(&self) -> bool {
+        self.free.as_ref().is_some_and(|f| f.exclusive)
+    }
+
+    pub(super) fn display_state(&self, accepting: &'static str) -> &str {
+        if self.last_seen_secs.is_none() {
+            return "registered";
+        }
+        if !self.online {
+            return "offline";
+        }
+        if self.capacity.is_none() {
+            return match self.stats.state.as_str() {
+                "ready" => "recovering",
+                "" => "not accepting jobs",
+                state => state,
+            };
+        }
+        match (self.exclusive(), self.reserved) {
+            (true, true) => "exclusive + reserved",
+            (true, false) => "exclusive",
+            (false, true) => "reserved",
+            (false, false) => accepting,
+        }
     }
 }
 
@@ -409,16 +625,7 @@ pub(super) fn print_workers(workers: Vec<Worker>, json: bool) -> Result<()> {
     let rows: Vec<_> = workers
         .into_iter()
         .map(|worker| {
-            let status = if worker.last_seen_secs.is_none() {
-                "registered"
-            } else if !worker.online {
-                "offline"
-            } else if worker.capacity.is_none() {
-                worker.online_state()
-            } else {
-                "online"
-            }
-            .to_owned();
+            let status = worker.display_state("online").to_owned();
             let (cpus, ram, scratch, gpus, limits, tags) = match (worker.capacity, worker.free) {
                 (Some(c), Some(f)) => (
                     format!("{}/{}", f.left.cpus, c.cpus),
@@ -441,6 +648,69 @@ pub(super) fn print_workers(workers: Vec<Worker>, json: bool) -> Result<()> {
 }
 
 #[test]
+fn wait_any_polls_again_if_a_worker_rejoins_during_selection() -> Result<()> {
+    use crate::cluster::{End, link::Caller};
+
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("server"), "server")?;
+    let listener = std::os::unix::net::UnixListener::bind(dir.path().join("socket"))?;
+    let server = thread::spawn(move || -> Result<()> {
+        let job = Job {
+            id: "job".into(),
+            server: "server".into(),
+            worker: Some("oak".into()),
+            end: Some(End::exited(0)),
+            canceled: false,
+            spec: String::new(),
+            project: String::new(),
+            producers: vec![],
+            devices: vec![],
+        };
+        for delivered in [false, true] {
+            let mut caller = Caller::local(listener.accept()?.0)?;
+            assert!(matches!(caller.request::<Request>(true)?.0, Request::Look { .. }));
+            let mut results = vec![];
+            if delivered {
+                results.push(Results {
+                    job: job.id.clone(),
+                    list: Some(Content { hash: "0".repeat(64), size: 0 }),
+                    files: 0,
+                    bytes: 0,
+                    report: Report::default(),
+                });
+            }
+            caller.answer(
+                &Reply::List {
+                    jobs: vec![job.clone()],
+                    results,
+                    seen: 0,
+                    workers: vec![],
+                    names: vec![],
+                    pending: HashMap::new(),
+                    history: HashMap::new(),
+                },
+                &[],
+            )?;
+            // Initially oak was removed. It rejoins before First, then delivers.
+            let mut caller = Caller::local(listener.accept()?.0)?;
+            assert!(matches!(caller.request::<Request>(true)?.0, Request::First(_)));
+            caller.answer(&Reply::First(delivered.then(|| job.id.clone())), &[])?;
+        }
+        Ok(())
+    });
+    let mut client = Client::sandbox(dir.path())?;
+    assert_eq!(client.wait(vec!["job".into()], true, Some(5), true, false)?, 0);
+    server.join().unwrap()
+}
+
+#[test]
+fn preferred_worker_explains_the_wait_for_a_warm_build() {
+    let mut line = Line { state: "queued", ..Default::default() };
+    line.explain(Some(Pending::Preferred("oak".into())), &[]);
+    assert_eq!(line.reason.to_string(), "waiting up to 30 seconds for oak to reuse its build cache");
+}
+
+#[test]
 fn raw_tail_works_with_and_without_a_final_newline() {
     for bytes in [&b"a\nb\n\xff\n"[..], b"a\nb\n\xff"] {
         assert_eq!(last_lines(bytes, 0), b"");
@@ -449,10 +719,81 @@ fn raw_tail_works_with_and_without_a_final_newline() {
     }
 }
 
+/// A matching worker can take this request once capacity becomes available.
+#[derive(Serialize)]
+struct Unavailable {
+    worker: String,
+    reasons: Vec<Busy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reserved_for: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Busy {
+    Exclusive,
+    Reserved,
+    NeedsIdle,
+    Cpus,
+    Ram,
+    Scratch,
+    Gpus,
+    NoReport,
+}
+
+impl Unavailable {
+    fn new(worker: &Worker, request: &crate::cluster::placement::Request) -> Self {
+        let mut reasons = Vec::new();
+        if worker.exclusive() {
+            reasons.push(Busy::Exclusive);
+        }
+        if worker.reserved {
+            reasons.push(Busy::Reserved);
+        }
+        if reasons.is_empty() {
+            reasons.push(match worker.free.as_ref().map(|f| &f.left) {
+                None => Busy::NoReport,
+                Some(_) if request.exclusive => Busy::NeedsIdle,
+                Some(c) if c.cpus < request.cpus => Busy::Cpus,
+                Some(c) if c.ram_gb < request.ram_gb => Busy::Ram,
+                Some(c) if c.scratch_gb.is_some_and(|gb| gb < request.scratch_gb) => Busy::Scratch,
+                Some(_) => Busy::Gpus,
+            });
+        }
+        Self { worker: worker.name.clone(), reasons, reserved_for: worker.reserved_for.clone() }
+    }
+
+    fn explanation(&self) -> String {
+        let mut reasons = self
+            .reasons
+            .iter()
+            .map(|reason| match reason {
+                Busy::Exclusive => "exclusive job assigned",
+                Busy::Reserved => "reserved for an earlier job",
+                Busy::NeedsIdle => "--exclusive needs an idle worker",
+                Busy::Cpus => "not enough free CPUs",
+                Busy::Ram => "not enough free RAM",
+                Busy::Scratch => "not enough free scratch space",
+                Busy::Gpus => "not enough free matching GPUs",
+                Busy::NoReport => "free capacity unknown",
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Some(id) = &self.reserved_for {
+            reasons.push_str(&format!(" ({id})"));
+        }
+        format!("{}: {reasons}", self.worker)
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct Preview<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) error: Option<String>,
+    pub(super) image: Option<String>,
+    pub(super) image_bytes: Option<u64>,
+    pub(super) dependency_bytes: Option<u64>,
+    pub(super) mounts: Vec<String>,
     pub(super) pending: Option<Pending>,
     pub(super) after: Vec<After>,
     pub(super) resolved_after: Vec<After>,
@@ -463,6 +804,7 @@ pub(super) struct Preview<'a> {
     online: bool,
     matching_workers: Vec<String>,
     available_workers: Vec<String>,
+    unavailable_workers: Vec<Unavailable>,
     mismatches: Vec<String>,
 }
 
@@ -474,6 +816,10 @@ impl<'a> Preview<'a> {
     ) -> Self {
         let mut info = Self {
             pending: None,
+            image: None,
+            image_bytes: None,
+            dependency_bytes: None,
+            mounts: Vec::new(),
             after: Vec::new(),
             resolved_after: Vec::new(),
             error: None,
@@ -483,6 +829,7 @@ impl<'a> Preview<'a> {
             online: workers.iter().any(|w| w.online),
             matching_workers: vec![],
             available_workers: vec![],
+            unavailable_workers: vec![],
             mismatches: vec![],
         };
         for worker in workers {
@@ -490,26 +837,28 @@ impl<'a> Preview<'a> {
             let reason = match &worker.capacity {
                 _ if worker.last_seen_secs.is_none() => "registered, no report since server startup".into(),
                 _ if !worker.online => "offline".to_owned(),
-                None => "not accepting jobs".into(),
+                None => crate::output::plain(worker.display_state("online")),
                 Some(c) if !worker.matches(resources) => {
                     if resources.worker.as_ref().is_some_and(|wanted| wanted != name) {
                         "different worker requested".into()
                     } else if let Some(tag) = resources.tags.iter().find(|t| !c.tags.contains(*t)) {
                         format!("missing tag {tag}")
                     } else if c.cpus < resources.cpus {
-                        format!("offers {}, need {}", counted(c.cpus, "CPU"), resources.cpus)
+                        format!("offers {}, job requires {}", counted(c.cpus, "CPU"), resources.cpus)
                     } else if c.ram_gb < resources.ram_gb {
-                        format!("offers {} GB RAM, need {}", c.ram_gb, resources.ram_gb)
+                        format!("offers {} GB RAM, job requires {} GB", c.ram_gb, resources.ram_gb)
                     } else if c.scratch_gb.is_some_and(|gb| gb < resources.scratch_gb) {
                         "insufficient scratch space".into()
                     } else {
-                        "insufficient matching GPUs".into()
+                        format!("offers {}, job requires {}", c.gpu_offer(), resources.gpu_request())
                     }
                 }
                 Some(_) => {
                     info.matching_workers.push(name.clone());
-                    if !worker.reserved && worker.free.is_some_and(|f| f.allocate(name, resources).is_some()) {
+                    if !worker.reserved && worker.free.as_ref().is_some_and(|f| f.allocate(name, resources).is_some()) {
                         info.available_workers.push(name.clone());
+                    } else {
+                        info.unavailable_workers.push(Unavailable::new(&worker, resources));
                     }
                     continue;
                 }
@@ -541,8 +890,21 @@ impl<'a> Preview<'a> {
                 counted(self.resources.cpus, "CPU"),
                 self.resources.ram_gb,
                 self.resources.scratch_gb,
-                counted(self.resources.gpus, "GPU")
+                self.resources.gpu_request()
             );
+            if let Some(image) = &self.image {
+                println!("Image {image}");
+            }
+            let estimate = |bytes: Option<u64>| bytes.map_or_else(|| "unknown".to_owned(), size);
+            println!(
+                "Estimated downloads before cache savings    Local inputs {}, dependencies {}, image {}",
+                size(self.bytes),
+                estimate(self.dependency_bytes),
+                estimate(self.image_bytes)
+            );
+            for mount in &self.mounts {
+                println!("Mount {}", crate::output::plain(mount));
+            }
             for (requested, resolved) in self.after.iter().zip(&self.resolved_after) {
                 let source = format!("After {}", dependency(requested, resolved));
                 if let Some(name) = requested.target() {
@@ -553,10 +915,10 @@ impl<'a> Preview<'a> {
             }
             match &self.pending {
                 Some(Pending::Blocked(id)) => {
-                    println!("Blocked by job {id}. Resubmit the failed dependency before the job can run.")
+                    println!("Blocked by job {id}. Resubmit {id} to unblock this job.")
                 }
                 Some(Pending::Removed(id)) => {
-                    println!("Blocked by job {id} because its worker was removed. Resubmit {id} to continue.")
+                    println!("Blocked by job {id}. The assigned worker was removed. Resubmit {id} to unblock this job.")
                 }
                 Some(Pending::Waiting(id)) => println!("Waiting for job {id}."),
                 _ => {}
@@ -564,10 +926,44 @@ impl<'a> Preview<'a> {
             let names = |workers: &[String]| if workers.is_empty() { "none".into() } else { workers.join(", ") };
             println!("Matching workers: {}", names(&self.matching_workers));
             println!("Available workers: {}", names(&self.available_workers));
+            for worker in &self.unavailable_workers {
+                println!("{}", crate::output::plain(worker.explanation()));
+            }
             for reason in &self.mismatches {
                 println!("{reason}");
             }
         }
         Ok(())
     }
+}
+
+#[test]
+fn a_reservation_blocks_later_jobs_even_when_the_waiting_job_id_is_hidden() {
+    use crate::cluster::placement::Capacity;
+    let capacity = Capacity { cpus: 2, ram_gb: 8, ..Default::default() };
+    let request = Default::default();
+    let mut worker = Worker {
+        name: "oak".into(),
+        online: true,
+        last_seen_secs: Some(0),
+        free: Some(capacity.free()),
+        capacity: Some(capacity),
+        reserved: true,
+        ..Default::default()
+    };
+    let preview = |w| Preview::new(&request, &Default::default(), vec![w]);
+    let hidden = preview(worker.clone());
+    assert_eq!(hidden.matching_workers, ["oak"]);
+    assert!(hidden.available_workers.is_empty() && hidden.mismatches.is_empty() && hidden.problem().is_none());
+    assert_eq!(hidden.unavailable_workers[0].explanation(), "oak: reserved for an earlier job");
+    let json = serde_json::to_value(&hidden).unwrap();
+    assert!(json["unavailable_workers"][0].get("reserved_for").is_none());
+
+    worker.reserved_for = Some("build".into());
+    worker.free.as_mut().unwrap().hold(&crate::cluster::placement::Request { exclusive: true, ..request.clone() }, &[]);
+    let both = preview(worker);
+    assert!(both.unavailable_workers[0].explanation().contains("build"));
+    let json = serde_json::to_value(&both).unwrap();
+    assert_eq!(json["unavailable_workers"][0]["reserved_for"], "build");
+    assert_eq!(json["unavailable_workers"][0]["reasons"], serde_json::to_value(["exclusive", "reserved"]).unwrap());
 }

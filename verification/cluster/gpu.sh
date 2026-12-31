@@ -67,7 +67,8 @@ echo "PASS worker startup and doctor with GPU 0"
 # Keep enough CPU and memory for two concurrent jobs. Only the GPU is scarce.
 request=(--ram-gb 1 --gpus 1 --gpu-model "$model" --gpu-memory-gb "$gb")
 cluster submit --dry-run "${request[@]}" --cmd true
-if cluster submit --dry-run --gpus 2 --cmd true >preview 2>&1 || ! grep -q 'No online worker matches' preview; then
+if cluster submit --dry-run --gpus 2 --cmd true >preview 2>&1 ||
+    ! grep -Fq -- "$model" preview || ! grep -Fq -- "$memory MiB" preview; then
     cat preview >&2
     echo "Expected the worker to reject a two-GPU request." >&2
     exit 1

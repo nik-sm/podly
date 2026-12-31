@@ -15,7 +15,7 @@ fn main() -> ExitCode {
         #[cfg(not(target_os = "linux"))]
         Err(_) if std::env::args_os().nth(1).is_some_and(|arg| arg == "worker" || arg == "cluster") => {
             error(
-                "workers and cluster commands need Linux. Run them there, for example with ssh HOST podly cluster status",
+                "worker and cluster commands require Linux. Run `ssh HOST podly cluster status` to check a Linux server",
             );
             return ExitCode::from(2);
         }

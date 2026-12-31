@@ -9,14 +9,12 @@ use super::{
     *,
 };
 use crate::{
-    cluster::{
-        metrics::JobStats,
-        serve::{FILE_PAGE, FileKind, FilePage},
-    },
+    cluster::serve::{FILE_PAGE, FileKind, FilePage},
     output::{format_duration, plain, screen},
 };
 
 mod charts;
+mod text;
 mod view;
 
 use charts::History;
@@ -63,23 +61,40 @@ enum Details {
     #[default]
     None,
     Settings(Vec<Field>),
-    Lines(Vec<String>),
+    Log(String),
     Files(FilePage),
     Error(String),
 }
 
 fn space((free, total): (u64, u64)) -> String {
-    format!("{} free of {}", size(free), size(total))
+    let used = total.saturating_sub(free);
+    let (mut scale, mut unit) = (1.0, "B");
+    for next in ["KB", "MB", "GB", "TB", "PB", "EB"] {
+        if (total as f64) < 999.5 * scale {
+            break;
+        }
+        scale *= 1000.0;
+        unit = next;
+    }
+    let amount = |bytes: u64| {
+        let n = bytes as f64 / scale;
+        if bytes > 0 && n < 0.1 {
+            return size(bytes);
+        }
+        let digits = usize::from(scale > 1.0 && n > 0.0 && n < 9.95);
+        format!("{n:.digits$}")
+    };
+    format!("{} / {} {unit} used", amount(used), amount(total))
 }
 
 fn server_data(client: &mut Client, view: View) -> Result<Data> {
     let Reply::Storage { free, total, image, shared } = client.ask(&Request::Storage)?.0 else {
-        bail!("unexpected answer")
+        bail!("unexpected server response to storage query")
     };
     let Reply::List { jobs, results, workers, names, mut pending, mut history, seen, .. } =
         client.ask(&Request::Page { skip: view.page })?.0
     else {
-        bail!("unexpected answer")
+        bail!("unexpected server response to dashboard page request")
     };
     let volume = if shared.is_some() {
         workers
@@ -87,9 +102,9 @@ fn server_data(client: &mut Client, view: View) -> Result<Data> {
             .filter(|w| w.online && w.stats.state == "ready")
             .find_map(|w| w.stats.load.shared)
             .map(space)
-            .unwrap_or_else(|| "no reading".into())
+            .unwrap_or_else(|| "no sample".into())
     } else {
-        "off".into()
+        "disabled".into()
     };
     let storage = Some(Storage { server: space((free, total)), shared: volume, image: short(&image) });
     let mut lines = Vec::new();
@@ -99,8 +114,7 @@ fn server_data(client: &mut Client, view: View) -> Result<Data> {
     }
     let mut data = Data { next: usize::try_from(seen)?, storage, workers, jobs: lines, details: Details::None, view };
     if let Some(Item::Job(id)) = &data.view.opened {
-        data.details =
-            job_view(client, id, &data, &results).unwrap_or_else(|error| Details::Error(format!("{error:#}")));
+        data.details = job_view(client, id, &data).unwrap_or_else(|error| Details::Error(format!("{error:#}")));
     }
     Ok(data)
 }
@@ -110,38 +124,35 @@ fn short(id: &str) -> String {
 }
 
 const TABS: [&str; 5] = ["Job", "stdout", "stderr", "Local inputs", "Results"];
-fn job_view(client: &mut Client, id: &str, data: &Data, results: &[Results]) -> Result<Details> {
+fn job_view(client: &mut Client, id: &str, data: &Data) -> Result<Details> {
     let view = &data.view;
     match view.tab {
         0 => {
             // Use the same snapshot for the job and its transfers. A change
             // in queue order can move the open job off the current page.
-            let show = |job: &Line, result: Option<&Results>| {
-                settings(job, result.map(|r| &r.report.stats), &data.workers).map(Details::Settings)
-            };
+            let show = |job: &Line| settings(job, &data.workers).map(Details::Settings);
             if let Some(job) = data.jobs.iter().find(|j| j.id == id) {
-                return show(job, results.iter().find(|r| r.job == id));
+                return show(job);
             }
-            let (job, result) = client.lookup_until(id, None)?;
-            show(&job, result.as_ref())
+            show(&client.lookup(id)?)
         }
         1 | 2 => {
             let stream = if view.tab == 1 { Stream::Stdout } else { Stream::Stderr };
             let (_, bytes) = client.ask(&Request::LogTail { job: id.into(), stream })?;
-            Ok(Details::Lines(String::from_utf8_lossy(&bytes).lines().map(str::to_owned).collect()))
+            Ok(Details::Log(String::from_utf8_lossy(&bytes).into_owned()))
         }
         _ => {
             let Reply::JobFiles(page) =
                 client.ask(&Request::JobFiles { job: id.into(), output: view.tab == 4, skip: view.files })?.0
             else {
-                bail!("unexpected answer")
+                bail!("unexpected server response to file listing request")
             };
             Ok(page.map(Details::Files).unwrap_or_default())
         }
     }
 }
 
-fn settings(job: &Line, stats: Option<&JobStats>, workers: &[Worker]) -> Result<Vec<Field>> {
+fn settings(job: &Line, workers: &[Worker]) -> Result<Vec<Field>> {
     let mut rows = vec![("State", job.state.into())];
     if let Some(name) = &job.name {
         rows.push(("Name", name.clone()));
@@ -166,7 +177,7 @@ fn settings(job: &Line, stats: Option<&JobStats>, workers: &[Worker]) -> Result<
     if let Some(result) = &job.results {
         rows.push(("Results", format!("{}  {}", result.state, result.text())));
     }
-    if let Some(stats) = stats {
+    if let Some(stats) = &job.stats {
         rows.extend(measurements(stats));
     } else {
         for worker in workers.iter().filter(|w| w.online) {
@@ -180,35 +191,18 @@ fn settings(job: &Line, stats: Option<&JobStats>, workers: &[Worker]) -> Result<
     Ok(rows)
 }
 
-fn measurements(stats: &JobStats) -> Vec<Field> {
-    let mut rows = Vec::new();
-    let prep = stats.preparation.as_ref();
-    for (label, time) in [
-        ("Preparation", prep.map(|p| p.elapsed_ms)),
-        ("Execution", stats.execution_ms),
-        ("Delivery", stats.delivery_ms),
-    ] {
-        if let Some(ms) = time {
-            let time = match ms {
-                0 => "<1 ms".into(),
-                1..1000 => format!("{ms} ms"),
-                1000..60000 => format!("{:.2}s", ms as f64 / 1000.0),
-                _ => format_duration(ms / 1000),
-            };
-            rows.push((label, time));
-        }
-    }
-    if let Some(p) = prep {
-        let mut inputs = size(p.input_bytes);
-        if p.input_bytes != p.unique_bytes {
+fn measurements(stats: &inspect::StatsLine) -> Vec<Field> {
+    let mut rows = stats.timings();
+    if let Some(p) = &stats.inputs {
+        let mut inputs = size(p.bytes);
+        if p.bytes != p.unique_bytes {
             inputs.push_str(&format!("   ·   {} unique", size(p.unique_bytes)));
         }
         rows.push(("Input size", inputs));
         if p.unique_bytes > 0 {
-            let cached = p.unique_bytes.saturating_sub(p.downloaded);
-            let percent = 100.0 * cached as f64 / p.unique_bytes as f64;
-            rows.push(("Downloaded", size(p.downloaded)));
-            rows.push(("Cached", format!("{}   ·   {percent:.1}% of unique input bytes", size(cached))));
+            let percent = 100.0 * p.cached_bytes as f64 / p.unique_bytes as f64;
+            rows.push(("Downloaded", size(p.downloaded_bytes)));
+            rows.push(("Cached", format!("{}   ·   {percent:.1}% of unique input bytes", size(p.cached_bytes))));
         }
     }
     rows
@@ -222,43 +216,17 @@ fn transfers(worker: &Worker, job: Option<&str>) -> Vec<Field> {
             return;
         }
         let mut text = if job.is_none() { format!("{id}   ") } else { String::new() };
-        let progress = size(done);
-        let amount = size(total);
-        if total == 0 {
-            text.push_str("pending");
-        } else if done < total && progress == amount {
-            text.push_str(&format!("{} remaining of {amount}", size(total - done)));
-        } else {
-            text.push_str(&format!("{progress} / {amount}"));
-        }
-        if worker.online
-            && done < total
-            && let Some(rate) = rate.filter(|&n| n > 0)
-        {
-            let left = format_duration((total - done).div_ceil(rate));
-            text.push_str(&format!("   {}/s   ~{left} left", size(rate)));
-        }
+        text.push_str(&inspect::transfer(done, total, if worker.online { rate } else { None }));
         rows.push((label, text));
     };
     for m in &worker.stats.incoming {
-        let label = if m.image { "Receiving image" } else { "Receiving inputs" };
-        add(label, &m.job, m.received, m.bytes, m.bytes_per_sec);
+        add(m.label(), &m.job, m.received, m.bytes, m.bytes_per_sec);
     }
     for m in &worker.moving {
         let label = if m.paused { "Paused results" } else { "Sending results" };
         add(label, &m.job, m.sent, m.bytes, if m.paused { None } else { m.bytes_per_sec });
     }
     rows
-}
-
-fn worker_state(w: &Worker) -> &str {
-    if w.online {
-        w.online_state()
-    } else if w.last_seen_secs.is_some() {
-        "offline"
-    } else {
-        "registered"
-    }
 }
 
 #[derive(Default)]
@@ -292,7 +260,15 @@ impl Ui {
             .collect()
     }
     fn refresh(&mut self, data: Data) {
+        if data.view.page != self.view.page {
+            return;
+        }
         self.history.record(&data.workers, Instant::now());
+        // The workers repeat on every page. Keep moving through the jobs.
+        if self.selected.is_none() && data.view.page != self.data.view.page {
+            let job = if data.view.page > self.data.view.page { data.jobs.first() } else { data.jobs.last() };
+            self.selected = job.map(|j| Item::Job(j.id.clone()));
+        }
         self.data = data;
         let items = self.items();
         if self.selected.as_ref().is_none_or(|it| !items.contains(it)) {
@@ -301,6 +277,9 @@ impl Ui {
         self.error.clear();
     }
     fn key(&mut self, key: Key, height: usize) {
+        if self.view.page != self.data.view.page && key != Key::Top {
+            return;
+        }
         let key = match key {
             Key::Left => Key::BackTab,
             Key::Right => Key::Tab,
@@ -308,11 +287,16 @@ impl Ui {
         };
         let items = self.items();
         let here = items.iter().position(|it| Some(it) == self.selected.as_ref()).unwrap_or_default();
-        let page = height.saturating_sub(4).max(1);
         if self.view.opened.is_some() {
             let page = self.page_height.max(1);
             let files = self.file_page();
-            match key {
+            let offset = self.scroll.min(self.last_offset);
+            let step = match key {
+                Key::HalfDown if offset == self.last_offset => Key::PageDown,
+                Key::HalfUp if offset == 0 => Key::PageUp,
+                _ => key,
+            };
+            match step {
                 Key::Back => {
                     self.view.opened = None;
                     self.scroll = 0;
@@ -329,17 +313,17 @@ impl Ui {
                 }
                 Key::PageUp if files.is_some() && self.view.files != 0 => {
                     self.view.files = self.view.files.saturating_sub(FILE_PAGE);
-                    self.scroll = 0;
+                    self.scroll = if key == Key::HalfUp { usize::MAX } else { 0 };
                 }
                 Key::Top => self.scroll = 0,
                 Key::Bottom => self.scroll = usize::MAX,
-                _ => {
-                    let offset = self.scroll.min(self.last_offset);
-                    self.scroll = motion(key, offset, page);
-                }
+                _ => self.scroll = motion(key, offset, page),
             }
             return;
         }
+        let job = matches!(self.selected, Some(Item::Job(_)));
+        let first = if job && self.view.page > 0 { self.data.workers.len() } else { 0 };
+        let page = if job { self.page_height } else { height.saturating_sub(4) }.max(1);
         match key {
             Key::Open => {
                 self.view.opened = self.selected.clone();
@@ -370,15 +354,19 @@ impl Ui {
                 self.selected = items.first().cloned();
             }
             Key::Bottom => self.selected = items.last().cloned(),
-            Key::PageDown | Key::Down if here + 1 == items.len() && self.data.next > self.view.page => {
+            Key::PageDown | Key::HalfDown | Key::Down if here + 1 == items.len() && self.data.next > self.view.page => {
                 self.previous_pages.push(self.view.page);
                 self.view.page = self.data.next;
                 self.selected = None;
             }
-            Key::PageUp | Key::Up if here == 0 && self.view.page > 0 => {
+            Key::PageUp | Key::HalfUp | Key::Up if here == first && self.view.page > 0 => {
                 self.view.page = self.previous_pages.pop().unwrap_or(0);
+                self.selected = None;
             }
-            _ => self.selected = items.get(motion(key, here, page).min(items.len().saturating_sub(1))).cloned(),
+            _ => {
+                self.selected =
+                    items.get(motion(key, here, page).max(first).min(items.len().saturating_sub(1))).cloned()
+            }
         }
     }
 }
@@ -456,34 +444,76 @@ pub(super) fn run(client: &Client, seconds: u64) -> Result<()> {
 
 #[test]
 fn dashboard_uses_response_offsets_even_when_pages_are_short() {
+    let page = |start, next| Data {
+        view: View { page: start, ..Default::default() },
+        next,
+        workers: vec![Worker { name: "oak".into(), ..Default::default() }],
+        jobs: vec![Line { id: format!("job-{start}"), ..Default::default() }],
+        ..Default::default()
+    };
+    for (down, up) in [(Key::Down, Key::Up), (Key::HalfDown, Key::HalfUp), (Key::PageDown, Key::PageUp)] {
+        let mut ui = Ui::default();
+        ui.refresh(page(0, 1));
+        ui.key(Key::Tab, 30);
+        ui.key(down, 30);
+        assert_eq!(ui.view.page, 1);
+        // A late reply from the previous page must not reset the selection.
+        ui.refresh(page(0, 1));
+        ui.refresh(page(1, 2));
+        assert_eq!(ui.selected, Some(Item::Job("job-1".into())));
+        ui.key(down, 30);
+        ui.refresh(page(2, 2));
+        ui.key(down, 30);
+        assert_eq!(ui.view.page, 2);
+        ui.key(up, 30);
+        assert_eq!(ui.view.page, 1);
+        ui.refresh(page(1, 2));
+        ui.key(up, 30);
+        assert_eq!(ui.view.page, 0);
+    }
+}
+
+#[test]
+fn jobs_move_by_visible_rows_and_keep_focus_across_server_pages() {
+    let page = |start| Data {
+        view: View { page: start, ..Default::default() },
+        next: 50,
+        workers: vec![Worker { name: "oak".into(), ..Default::default() }],
+        jobs: (start..start + 50).map(|i| Line { id: format!("job-{i}"), ..Default::default() }).collect(),
+        ..Default::default()
+    };
     let mut ui = Ui::default();
-    let page = |next| Data { next, jobs: vec![Line { id: "job".into(), ..Default::default() }], ..Default::default() };
-    ui.refresh(page(1));
-    ui.key(Key::PageDown, 20);
-    assert_eq!(ui.view.page, 1);
-    ui.refresh(page(2));
-    ui.key(Key::Down, 20);
-    assert_eq!(ui.view.page, 2);
-    ui.refresh(page(2));
-    ui.key(Key::Down, 20);
-    assert_eq!(ui.view.page, 2);
-    ui.key(Key::PageUp, 20);
-    assert_eq!(ui.view.page, 1);
-    ui.key(Key::Up, 20);
-    assert_eq!(ui.view.page, 0);
+    ui.refresh(page(0));
+    ui.key(Key::Tab, 30);
+    let rows = ui.draw(100, 30);
+    let visible = rows.iter().filter(|line| line.contains("job-")).count();
+    assert!(visible > 1);
+    ui.key(Key::HalfDown, 30);
+    assert_eq!(ui.selected, Some(Item::Job(format!("job-{}", visible.div_ceil(2)))));
+    ui.key(Key::HalfUp, 30);
+    assert_eq!(ui.selected, Some(Item::Job("job-0".into())));
+    ui.key(Key::PageDown, 30);
+    assert_eq!(ui.selected, Some(Item::Job(format!("job-{visible}"))));
+    ui.key(Key::Bottom, 30);
+    ui.key(Key::HalfDown, 30);
+    ui.refresh(page(50));
+    assert_eq!(ui.selected, Some(Item::Job("job-50".into())));
+    ui.key(Key::HalfUp, 30);
+    ui.refresh(page(0));
+    assert_eq!(ui.selected, Some(Item::Job("job-49".into())));
 }
 
 #[test]
 fn dashboard_shows_recovery_until_the_server_accepts_capacity() {
     let mut oak = Worker { name: "oak".into(), online: true, last_seen_secs: Some(0), ..Default::default() };
     oak.stats.state = "draining".into();
-    assert_eq!(worker_state(&oak), "draining");
+    assert_eq!(oak.display_state("ready"), "draining");
     oak.stats.state = "ready".into();
-    assert_eq!(worker_state(&oak), "recovering");
+    assert_eq!(oak.display_state("ready"), "recovering");
     let capacity = crate::cluster::placement::Capacity::default();
     oak.free = Some(capacity.free());
     oak.capacity = Some(capacity);
-    assert_eq!(worker_state(&oak), "ready");
+    assert_eq!(oak.display_state("ready"), "ready");
 }
 
 #[test]
@@ -528,7 +558,7 @@ fn worker_details_distinguish_scratch_reservations_from_disk_space() {
         ui.key(Key::Open, 30);
         let rows = ui.draw(100, 30);
         assert!(rows.iter().any(|r| r.contains("Scratch budget") && r.contains(expected)), "{rows:?}");
-        assert!(rows.iter().any(|r| r.contains("Local disk") && r.contains("3.0 GB free of 10 GB")), "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains("Local disk") && r.contains("7.0 / 10 GB used")), "{rows:?}");
     }
 }
 

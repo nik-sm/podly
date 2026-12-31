@@ -103,6 +103,17 @@ People ==
 Worker == \E j \in Jobs : Start(j) \/ End(j)
 Next == People \/ Worker
 Spec == Init /\ [][Next]_vars
+\* Ignore finished rows, which sort after open jobs in the old offset view.
+\* Between two pages, every still-open job past the boundary must remain
+\* reachable. Job IDs here are immutable submission numbers.
+Open == {j \in Used : state[j] \notin Ended}
+Through(k) == {j \in Open : j <= k}
+Remaining(k) ==
+    IF Fault = "offset"
+    THEN {j \in Open' : Cardinality(Through(j)') > Cardinality(Through(k))}
+    ELSE {j \in Open' : j > k}
+NoSkip == [][\A k \in Open : Open \cap Open' \subseteq Through(k) \cup Remaining(k)]_vars
+
 \* Workers keep going. People owe nothing.
 Fair == Spec /\ \A j \in Jobs : WF_vars(Start(j)) /\ WF_vars(End(j))
 

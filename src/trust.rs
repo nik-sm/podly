@@ -30,7 +30,7 @@ enum Item {
 type Files = BTreeMap<String, Item>;
 
 /// One folder per project, replaced at each approval.
-fn approved(paths: &AppPaths, name: &str) -> PathBuf {
+pub(crate) fn approved(paths: &AppPaths, name: &str) -> PathBuf {
     paths.state_dir.join("approved").join(name)
 }
 
@@ -60,8 +60,34 @@ fn read(dir: &Path) -> Result<Files> {
 
 /// Stable across checkouts, including executable bits and symlink targets.
 pub(crate) fn context_digest(dir: &Path) -> Result<String> {
+    Ok(digest(read(dir)?))
+}
+
+/// Compare with the launch, even if another command has since approved new
+/// settings. The allowlist is compared separately because `allow` can change it.
+pub(crate) fn settings_digest(paths: &AppPaths, loc: &WorkspaceLocation, offline: bool) -> Result<String> {
+    let mut files = match loc.approved.as_ref().or(loc.local_dir.as_ref()) {
+        Some(dir) => {
+            ensure!(!dir.is_symlink(), "{} must be a real directory", dir.display());
+            read(dir)?
+        }
+        None => Files::new(),
+    };
+    if !offline {
+        files.remove("allowlist.txt");
+    }
+    for name in ["podman-options.txt", "env.txt"] {
+        let path = paths.config_dir.join(name);
+        if path.is_file() && !(name == "env.txt" && files.contains_key(name)) {
+            files.insert(format!("/{name}"), Item::File { bytes: fs::read(path)?, executable: false });
+        }
+    }
+    Ok(digest(files))
+}
+
+fn digest(files: Files) -> String {
     let mut hash = Sha256::new();
-    for (name, item) in read(dir)? {
+    for (name, item) in files {
         hash.update(name.as_bytes());
         hash.update([0]);
         match item {
@@ -75,7 +101,7 @@ pub(crate) fn context_digest(dir: &Path) -> Result<String> {
             }
         }
     }
-    Ok(format!("{:x}", hash.finalize()))
+    format!("{:x}", hash.finalize())
 }
 
 /// Replace the approved copy. Interrupted halfway, Podly asks again.
@@ -165,8 +191,13 @@ pub fn check(paths: &AppPaths, env: &dyn HostEnv, loc: &mut WorkspaceLocation, t
                 change.names.iter().map(plain).collect::<Vec<_>>().join("\n  ")
             ));
         }
-        notice("these changes can affect the image, network access and environment. A coding agent may have made them");
-        ensure!(env.confirm("Apply these changes?"), "review the changes, then repeat with --trust to apply them");
+        notice(
+            "An agent can edit .podly/ files. Check the image definition, network access, mounts and environment before approving",
+        );
+        ensure!(
+            env.confirm("Apply the listed .podly/ changes?"),
+            "review the .podly/ changes, then repeat with --trust to approve"
+        );
     }
     for change in &changes {
         write(&change.copy, &change.files)?;

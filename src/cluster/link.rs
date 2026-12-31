@@ -1,4 +1,5 @@
-//! Requests to a server that is known by its public key.
+//! Requests to a server that is known by its public key. Short codes
+//! authenticate that key on a separate TLS connection (see `pairing`).
 //!
 //! A request is one connection: a token that tells the server who asks, a line
 //! of JSON and maybe some bytes. The answer has the same form, without a token.
@@ -34,18 +35,28 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{Membership, digest};
 
+pub(super) mod pairing;
+
 /// Change this with every change that another version would not understand.
 /// Different versions then refuse to talk to each other.
-const PROTOCOL: &[u8] = b"podly/17";
+const PROTOCOL: &[u8] = b"podly/20";
+const PAIRING: &[u8] = b"podly/20/pair";
 /// How much one side sends at once, and how much a stranger may send.
 const LONGEST: u64 = 16 << 20;
 const STRANGER: u64 = 4 << 10;
 /// For the whole request, however slowly the other side talks.
 const PATIENCE: Duration = Duration::from_secs(30);
 
+pub(super) struct Invitation {
+    pub server: String,
+    pub secret: String,
+    pub addresses: String,
+}
+
 /// The key pair of a server.
 pub struct Key {
     key: Arc<CertifiedKey>,
+    pub(super) codes: pairing::Codes,
     /// The digest of the public key.
     pub id: String,
 }
@@ -60,14 +71,21 @@ impl Key {
         let key = any_supported_type(&PrivatePkcs8KeyDer::from(private).into()).context("damaged private key")?;
         let public = key.public_key().context("private key without a public key")?.to_vec();
         let id = digest(&public);
-        Ok(Self { key: Arc::new(CertifiedKey::new(vec![public.into()], key)), id })
+        Ok(Self { key: Arc::new(CertifiedKey::new(vec![public.into()], key)), id, codes: Default::default() })
     }
 }
 
-/// Accepts the server with this ID and no other.
+/// Ordinary requests require a known key. Only a pairing connection
+/// can defer checking the identity until the code authenticates it.
+#[derive(Debug)]
+enum Peer {
+    Pinned(String),
+    Pairing,
+}
+
 #[derive(Debug)]
 struct Only {
-    id: String,
+    peer: Peer,
     crypto: CryptoProvider,
 }
 
@@ -80,8 +98,12 @@ impl ServerCertVerifier for Only {
         _: &[u8],
         _: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        let right = digest(key) == self.id;
-        right.then(ServerCertVerified::assertion).ok_or(CertificateError::ApplicationVerificationFailure.into())
+        if let Peer::Pinned(id) = &self.peer
+            && digest(key) != *id
+        {
+            return Err(CertificateError::ApplicationVerificationFailure.into());
+        }
+        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -168,7 +190,7 @@ struct Message<T> {
 fn send(link: &mut Link, message: &impl Serialize, body: &[u8]) -> Result<()> {
     let mut text = serde_json::to_vec(&Message { message, bytes: body.len() as u64 })?;
     text.push(b'\n');
-    ensure!((text.len() + body.len()) as u64 <= LONGEST, "too much to send at once");
+    ensure!((text.len() + body.len()) as u64 <= LONGEST, "outgoing message exceeds the {LONGEST}-byte limit");
     let stream = link.get_mut();
     stream.write_all(&text)?;
     stream.write_all(body)?;
@@ -177,8 +199,10 @@ fn send(link: &mut Link, message: &impl Serialize, body: &[u8]) -> Result<()> {
 
 fn gone(error: io::Error) -> anyhow::Error {
     match error.kind() {
-        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => anyhow!("the other side went away"),
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => anyhow!("the other side does not answer"),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => {
+            anyhow!("connection closed while reading a Podly message")
+        }
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => anyhow!("timed out waiting for data"),
         _ => error.into(),
     }
 }
@@ -186,18 +210,18 @@ fn gone(error: io::Error) -> anyhow::Error {
 fn line(link: &mut Link, limit: u64) -> Result<Vec<u8>> {
     let mut line = Vec::new();
     link.take(limit).read_until(b'\n', &mut line).map_err(gone)?;
-    ensure!(!line.is_empty(), "the other side went away");
-    ensure!(line.pop() == Some(b'\n'), "the other side sent too much");
+    ensure!(!line.is_empty(), "connection closed while reading a Podly message");
+    ensure!(line.pop() == Some(b'\n'), "missing line terminator within the {limit}-byte limit");
     Ok(line)
 }
 
 fn receive<T: DeserializeOwned>(link: &mut Link, limit: u64) -> Result<(T, Vec<u8>)> {
     let text = line(link, limit)?;
-    let Message { message, bytes } = serde_json::from_slice(&text).context("cannot understand the other side")?;
-    ensure!(bytes <= limit, "the other side wants to send too much");
+    let Message { message, bytes } = serde_json::from_slice(&text).context("invalid Podly message header")?;
+    ensure!(bytes <= limit, "message body exceeds the {limit}-byte limit");
     let mut body = Vec::new();
     link.take(bytes).read_to_end(&mut body).map_err(gone)?;
-    ensure!(body.len() as u64 == bytes, "the other side went away");
+    ensure!(body.len() as u64 == bytes, "connection closed after {} of {bytes} bytes", body.len());
     Ok((message, body))
 }
 
@@ -205,21 +229,26 @@ fn receive<T: DeserializeOwned>(link: &mut Link, limit: u64) -> Result<(T, Vec<u
 fn explain(error: io::Error) -> anyhow::Error {
     let text = match error.get_ref().and_then(|e| e.downcast_ref::<Error>()) {
         Some(Error::AlertReceived(AlertDescription::NoApplicationProtocol) | Error::NoApplicationProtocol) => {
-            "the other side has another version of podly"
+            "incompatible Podly protocol versions. Use the same Podly build on all machines"
         }
-        Some(Error::InvalidCertificate(_)) => "another server answered there",
-        _ => "cannot set up an encrypted connection",
+        Some(Error::InvalidCertificate(_)) => "server identity does not match the expected server ID",
+        _ => "TLS handshake failed",
     };
     anyhow!(error).context(text)
 }
 
 fn connect(target: SocketAddr, server: &str, protocol: &[u8]) -> Result<Link> {
+    Ok(BufReader::new(Box::new(handshake(target, Peer::Pinned(server.into()), protocol)?)))
+}
+
+fn handshake(target: SocketAddr, peer: Peer, protocol: &[u8]) -> Result<StreamOwned<ClientConnection, Timed>> {
+    ensure!(matches!(peer, Peer::Pairing) == (protocol == PAIRING), "wrong protocol for server verification");
     let mut stream = Timed::new(TcpStream::connect_timeout(&target, Duration::from_secs(5))?)?;
     let crypto = default_provider();
     let mut config = ClientConfig::builder_with_provider(Arc::new(crypto.clone()))
         .with_protocol_versions(&[&TLS13])?
         .dangerous() // Only because it replaces the usual check for a certificate.
-        .with_custom_certificate_verifier(Arc::new(Only { id: server.into(), crypto }))
+        .with_custom_certificate_verifier(Arc::new(Only { peer, crypto }))
         .with_no_client_auth();
     config.alpn_protocols = vec![protocol.into()];
     config.resumption = Resumption::disabled();
@@ -227,8 +256,8 @@ fn connect(target: SocketAddr, server: &str, protocol: &[u8]) -> Result<Link> {
     while tls.is_handshaking() {
         tls.complete_io(&mut stream).map_err(explain)?;
     }
-    ensure!(tls.alpn_protocol() == Some(protocol), "the other side is not podly");
-    Ok(BufReader::new(Box::new(StreamOwned::new(tls, stream))))
+    ensure!(tls.alpn_protocol() == Some(protocol), "TLS connection did not negotiate the Podly protocol");
+    Ok(StreamOwned::new(tls, stream))
 }
 
 /// Find the server. The address where it answers comes first from then on, so
@@ -240,7 +269,7 @@ fn reach(member: &mut Membership) -> Result<Link> {
         let targets = match name.to_socket_addrs() {
             Ok(targets) => targets,
             Err(error) => {
-                problems.push(format!("cannot find the address of the server, {name}: {error}"));
+                problems.push(format!("cannot resolve server address {name}: {error}"));
                 continue;
             }
         };
@@ -262,7 +291,7 @@ fn reach(member: &mut Membership) -> Result<Link> {
             }
         }
     }
-    Err(anyhow!("cannot reach the server at {}", problems.join(", ")))
+    Err(anyhow!("cannot reach the server. {}", problems.join(", ")))
 }
 
 /// The request was sent, but the client has no definitive answer.
@@ -284,9 +313,9 @@ pub fn ask<Q: Serialize, R: DeserializeOwned>(
     if member.token.is_empty()
         && let Some(path) = member.addresses.strip_prefix("unix:")
     {
-        let stream =
-            std::os::unix::net::UnixStream::connect(path).context(
-            "cannot reach this project's cluster socket. If the server runs, run podly stop and podly run --cluster on the host",
+        let stream = std::os::unix::net::UnixStream::connect(path).context(
+            "cannot reach the project socket. Check the server. If the socket is stale, \
+             run `podly stop` and `podly run --cluster` on the host",
         )?;
         let mut caller = Caller::local(stream)?;
         caller.answer(request, body)?;
@@ -310,23 +339,27 @@ impl Caller {
         stream.set_write_timeout(Some(PATIENCE))?;
         Ok(Self { link: BufReader::new(Box::new(stream)), token: String::new() })
     }
-    pub fn accept(stream: TcpStream, key: &Key) -> Result<Self> {
+    pub fn accept(stream: TcpStream, key: &Key) -> Result<Option<Self>> {
         let mut stream = Timed::new(stream)?;
         let mut config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
             .with_protocol_versions(&[&TLS13])?
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(key.key.clone())));
-        config.alpn_protocols = vec![PROTOCOL.into()];
+        config.alpn_protocols = vec![PROTOCOL.into(), PAIRING.into()];
         config.session_storage = Arc::new(NoServerSessionStorage {});
         config.send_tls13_tickets = 0;
         let mut tls = ServerConnection::new(Arc::new(config))?;
         while tls.is_handshaking() {
             tls.complete_io(&mut stream).map_err(explain)?;
         }
-        ensure!(tls.alpn_protocol() == Some(PROTOCOL), "the other side is not podly");
+        if tls.alpn_protocol() == Some(PAIRING) {
+            key.codes.pair(StreamOwned::new(tls, stream))?;
+            return Ok(None);
+        }
+        ensure!(tls.alpn_protocol() == Some(PROTOCOL), "TLS connection did not negotiate the Podly protocol");
         let mut link: Link = BufReader::new(Box::new(StreamOwned::new(tls, stream)));
         let token = String::from_utf8(line(&mut link, 200)?)?;
-        Ok(Self { link, token })
+        Ok(Some(Self { link, token }))
     }
 
     /// Read the request. A stranger may only send a short one.
@@ -363,7 +396,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (address, id) = (listener.local_addr().unwrap().to_string(), key.id.clone());
         let server = thread::spawn(move || {
-            let mut caller = Caller::accept(listener.accept()?.0, &key)?;
+            let mut caller = Caller::accept(listener.accept()?.0, &key)?.unwrap();
             let (request, body) = caller.request::<String>(known)?;
             caller.answer(&request, &body)?;
             Ok((caller.token, request))
@@ -407,7 +440,7 @@ mod tests {
         let addresses = "127.0.0.1:1,127.0.0.1:1,podly.invalid:1";
         let mut nowhere = member(addresses, "", "");
         let error = ask::<_, String>(&mut nowhere, &"", &[]).unwrap_err();
-        assert!(format!("{error:#}").contains("cannot find the address of the server, podly.invalid:1"), "{error:#}");
+        assert!(format!("{error:#}").contains("cannot resolve server address podly.invalid:1"), "{error:#}");
         assert_eq!(format!("{error:#}").matches("127.0.0.1:1").count(), 1, "{error:#}");
         assert_eq!(nowhere.addresses, addresses);
     }
@@ -416,7 +449,7 @@ mod tests {
     fn another_server_does_not_see_the_token() {
         let (error, seen) =
             with_server(true, |address, _| try_to_ask(address, &key().id, "token", "", &[]).unwrap_err());
-        assert!(format!("{error:#}").contains("another server answered"), "{error:#}");
+        assert!(format!("{error:#}").contains("server identity does not match"), "{error:#}");
         assert!(seen.is_err());
     }
 
@@ -424,7 +457,7 @@ mod tests {
     fn another_version_says_so() {
         let (error, seen) =
             with_server(true, |address, id| connect(address.parse().unwrap(), id, b"podly/15").err().unwrap());
-        assert!(format!("{error:#}").contains("another version of podly"), "{error:#}");
+        assert!(format!("{error:#}").contains("incompatible Podly protocol versions"), "{error:#}");
         assert!(seen.is_err());
     }
 
@@ -434,13 +467,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (address, id) = (listener.local_addr().unwrap().to_string(), key.id.clone());
         let server = thread::spawn(move || {
-            Caller::accept(listener.accept().unwrap().0, &key).unwrap().request::<String>(true).unwrap();
+            Caller::accept(listener.accept().unwrap().0, &key).unwrap().unwrap().request::<String>(true).unwrap();
         });
         let error = try_to_ask(&address, &id, "", "", &[]).unwrap_err();
         assert!(error.is::<Unanswered>());
-        assert_eq!(format!("{error:#}"), "no reply from the server: the other side went away");
+        assert_eq!(format!("{error:#}"), "no reply from the server: connection closed while reading a Podly message");
         server.join().unwrap();
-        assert_eq!(gone(io::ErrorKind::TimedOut.into()).to_string(), "the other side does not answer");
+        assert_eq!(gone(io::ErrorKind::TimedOut.into()).to_string(), "timed out waiting for data");
     }
 
     #[test]
@@ -451,11 +484,16 @@ mod tests {
         assert!(seen.is_err());
         let long = "x".repeat(5000);
         let (_, seen) = with_server(false, |address, id| try_to_ask(address, id, "", &long, &[]).map(|_| ()));
-        assert!(format!("{:#}", seen.unwrap_err()).contains("too much"));
+        assert!(
+            format!("{:#}", seen.unwrap_err())
+                .contains(&format!("missing line terminator within the {STRANGER}-byte limit"))
+        );
         let (_, seen) = with_server(false, |address, id| try_to_ask(address, id, "", "", long.as_bytes()).map(|_| ()));
-        assert!(format!("{:#}", seen.unwrap_err()).contains("too much"));
+        assert!(
+            format!("{:#}", seen.unwrap_err()).contains(&format!("message body exceeds the {STRANGER}-byte limit"))
+        );
         let (_, seen) = with_server(true, |address, id| try_to_ask(address, id, &long, "", &[]).map(|_| ()));
-        assert!(format!("{:#}", seen.unwrap_err()).contains("too much"));
+        assert!(format!("{:#}", seen.unwrap_err()).contains("missing line terminator within the 200-byte limit"));
     }
 
     #[test]

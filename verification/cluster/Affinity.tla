@@ -1,5 +1,6 @@
 ---------------------------- MODULE Affinity -----------------------------
-\* A ready build has a previous worker and one idle alternative. Expire
+\* A ready build has a previous worker (including after a normal command
+\* failure or missing output) and one idle alternative. Expire
 \* abstracts the whole grace period. A grant ends all placement choices.
 EXTENDS Naturals
 CONSTANT Fault

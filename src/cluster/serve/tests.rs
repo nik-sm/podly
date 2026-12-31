@@ -94,8 +94,31 @@ fn status_matches_the_finish_time_before_and_after_cancellation() -> Result<()> 
             assert_eq!(ids(&jobs), ["job"]);
             assert_eq!(jobs[0].end.is_some(), finished);
             assert_eq!(history["job"].finished_at.is_some(), finished);
+            assert_eq!(history["job"].queue, (!finished).then_some((1, 1)));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn changing_an_earlier_job_does_not_hide_the_next_page_of_the_queue() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = service(dir.path());
+    let admin = member(&service, "operator", Role::Admin);
+    for i in 1..=51 {
+        submit(&service, &format!("job-{i}"));
+    }
+    let page = |skip| -> Result<_> {
+        let Reply::List { jobs, seen, .. } = service.clone().answer(&admin, Request::Overview { skip }, &[])?.0 else {
+            panic!("expected a job list")
+        };
+        Ok((jobs, seen))
+    };
+    let (jobs, seen) = page(0)?;
+    assert_eq!(jobs.len(), 50);
+    service.clone().answer(&admin, Request::Cancel { job: "job-1".into() }, &[])?;
+    let (next, _) = page(seen)?;
+    assert!(ids(&next).contains(&"job-51"), "{:?}", ids(&next));
     Ok(())
 }
 
@@ -144,7 +167,7 @@ fn a_role_allows_some_requests_and_no_others() {
     let text = String::new;
     // The first number says who may send it: 1 any machine, 2 the server's own user.
     let none = || Content { hash: "0".repeat(64), size: 1 };
-    let requests: [(u8, &dyn Fn() -> Request); 22] = [
+    let requests: [(u8, &dyn Fn() -> Request); 24] = [
         (1, &|| Request::Sources { job: "job".into() }),
         (1, &|| Request::Sync(sync(0))),
         (1, &|| Request::Save { job: "job".into(), stream: Stream::Stdout, from: 0 }),
@@ -152,12 +175,14 @@ fn a_role_allows_some_requests_and_no_others() {
         (2, &|| Request::Cancel { job: text() }),
         (3, &|| Request::Overview { skip: 0 }),
         (3, &|| Request::Workers),
+        (3, &|| Request::Images { project: text() }),
         (2, &|| Request::Doctor),
         (3, &|| Request::List { seen: 0 }),
         (3, &|| Request::Read { job: text(), stream: Stream::Stdout, from: 0 }),
         (2, &|| Request::SetLimit { gb: 100 }),
         (2, &|| Request::Access { project: text() }),
-        (2, &|| Request::Invite),
+        (2, &|| Request::Invite { code: false }),
+        (2, &|| Request::Invite { code: true }),
         (2, &|| Request::Remove { name: text() }),
         (3, &|| Request::Join { volume: None, secret: text(), name: text() }),
         (3, &|| Request::First(vec!["job".into()])),
@@ -172,7 +197,7 @@ fn a_role_allows_some_requests_and_no_others() {
         let member = member(&service, &format!("{role:?}"), role);
         for (allowed, request) in &requests {
             let result = service.clone().answer(&member, request(), &[]);
-            let refused = result.is_err_and(|error| error.to_string().contains("only the machine of the server"));
+            let refused = result.is_err_and(|error| error.to_string().contains("run this command on the server host"));
             assert_eq!(refused, allowed & bit == 0, "{role:?} {:?}", request());
         }
     }
@@ -260,7 +285,18 @@ fn a_page_of_large_grants_leaves_room_for_changes_and_the_next_page_progresses()
 
 #[test]
 fn prefer_the_recent_worker_only_while_eligible_and_within_grace() -> Result<()> {
-    for scenario in ["elapsed", "offline", "ineligible", "failed", "image", "available", "removed", "rejoined"] {
+    for scenario in [
+        "elapsed",
+        "offline",
+        "ineligible",
+        "failed",
+        "missing",
+        "interrupted",
+        "image",
+        "available",
+        "removed",
+        "rejoined",
+    ] {
         let dir = tempfile::tempdir()?;
         let service = service(dir.path());
         let oak = member(&service, "oak", Role::Machine);
@@ -286,21 +322,29 @@ fn prefer_the_recent_worker_only_while_eligible_and_within_grace() -> Result<()>
         enqueue("second", &build)?;
         assert!(work(&service, &pine, sync(2)).0.is_empty());
         assert!(service.waiting.lock().is_empty());
-        first.end = Some(End::test(if scenario == "failed" { Outcome::Failed } else { Outcome::Succeeded }));
+        first.end = Some(match scenario {
+            "failed" => End::exited(101),
+            "missing" => End::failed(Cause::MissingOutput, ""),
+            "interrupted" => End::failed(Cause::TimedOut, ""),
+            _ => End::exited(0),
+        });
         service.server.lock().learn(&[first], std::slice::from_ref(&oak.id))?;
         if matches!(scenario, "removed" | "rejoined") {
             service.server.lock().remove("oak")?;
             assert_eq!(member(&service, "oak", Role::Machine), oak);
             if scenario == "rejoined" {
                 assert_eq!(ids(&work(&service, &oak, sync(1)).0), ["second"]);
-                assert!(service.server.lock().reuse("second")?.is_none());
+                assert!(matches!(
+                    service.server.lock().reuse("second")?,
+                    crate::cluster::workspace::Previous::Fresh(_)
+                ));
                 continue;
             }
         }
         if scenario == "offline" {
             service.workers.lock().get_mut("oak").unwrap().last -= ONLINE;
         }
-        if matches!(scenario, "elapsed" | "available") {
+        if matches!(scenario, "elapsed" | "available" | "failed" | "missing") {
             assert!(work(&service, &pine, sync(2)).0.is_empty());
             assert_eq!(service.waiting.lock()["second"].preferred.as_deref(), Some("oak"));
             let preferred = || {
@@ -311,6 +355,14 @@ fn prefer_the_recent_worker_only_while_eligible_and_within_grace() -> Result<()>
                 pending.contains_key("second")
             };
             assert!(preferred());
+            if matches!(scenario, "failed" | "missing") {
+                assert_eq!(ids(&work(&service, &oak, sync(1)).0), ["second"]);
+                assert_eq!(
+                    service.server.lock().reuse("second")?,
+                    crate::cluster::workspace::Previous::Build("first".into())
+                );
+                continue;
+            }
             if scenario == "available" {
                 service.workers.lock().get_mut("oak").unwrap().last -= ONLINE;
                 assert!(!preferred(), "status cannot depend on a new worker report");
@@ -322,7 +374,7 @@ fn prefer_the_recent_worker_only_while_eligible_and_within_grace() -> Result<()>
             assert!(!preferred());
         }
         assert_eq!(ids(&work(&service, &pine, sync(2)).0), ["second"], "{scenario}");
-        assert!(service.server.lock().reuse("second")?.is_none());
+        assert!(matches!(service.server.lock().reuse("second")?, crate::cluster::workspace::Previous::Fresh(_)));
     }
     Ok(())
 }
@@ -393,6 +445,16 @@ fn a_job_holds_back_only_a_worker_that_could_run_it() {
     aged("wide");
     work(&service, &oak, sync(2));
     assert_eq!(holds("wide").as_deref(), Some("oak"));
+    // A project must still see the reservation when it cannot see the waiting job.
+    let other = Member { id: "other".into(), role: Role::Agent, name: "agent".into() };
+    for (reader, visible) in [(&oak, Some("wide")), (&other, None)] {
+        let Reply::Workers(workers) = service.clone().answer(reader, Request::Workers, &[]).unwrap().0 else {
+            panic!("expected worker reports");
+        };
+        let worker = workers.iter().find(|w| w.name == "oak").unwrap();
+        assert!(worker.reserved);
+        assert_eq!(worker.reserved_for.as_deref(), visible);
+    }
     work(&service, &elm, sync(2));
     assert_eq!(holds("wide").as_deref(), Some("oak"));
     service.workers.lock().get_mut("oak").unwrap().last = Instant::now().checked_sub(ONLINE).unwrap();
@@ -527,7 +589,7 @@ fn a_worker_that_stops_asking_is_not_online() {
 }
 
 /// Store some files and their list, as a client or a worker does.
-fn store(service: &Arc<Service>, files: &[(&str, &str)]) -> Content {
+pub(super) fn store(service: &Arc<Service>, files: &[(&str, &str)]) -> Content {
     let dir = tempfile::tempdir().unwrap();
     let mut capture = Capture::default();
     for (name, text) in files {
@@ -559,7 +621,13 @@ fn job_measurements_survive_repeated_delivery_cleanup_and_restart() -> Result<()
     work(&s, &oak, Sync { news, ..sync(0) });
     let list = store(&s, &[("done", "test")]);
     let stats = JobStats {
-        preparation: Some(Preparation { elapsed_ms: 9, input_bytes: 6, unique_bytes: 4, downloaded: 2 }),
+        preparation: Some(Preparation {
+            elapsed_ms: 9,
+            input_bytes: 6,
+            unique_bytes: 4,
+            downloaded: 2,
+            workspace_reuse: None,
+        }),
         execution_ms: Some(1234),
         delivery_ms: Some(50),
     };
@@ -687,7 +755,7 @@ fn files_stay_as_long_as_a_job_needs_them() {
     };
     let (jobs, _) = work(&service, &oak, sync(1));
     let made = store(&service, &[("result", "made")]);
-    assert!(deliver(&oak, &made, "").unwrap_err().to_string().contains("not over"));
+    assert!(deliver(&oak, &made, "").unwrap_err().to_string().contains("has not finished"));
     let over = Job { end: Some(End::test(Outcome::Failed)), ..jobs[0].clone() };
     work(&service, &oak, Sync { news: vec![over], ..sync(0) });
     assert!(deliver(&elm, &made, "").unwrap_err().to_string().contains("another worker"));
@@ -714,7 +782,7 @@ fn files_stay_as_long_as_a_job_needs_them() {
         ask(&admin, Request::Clean { logs: false, dry_run: false, shared: false, job: "b".into() })
             .unwrap_err()
             .to_string()
-            .contains("not over")
+            .contains("has not finished")
     );
     assert_eq!(service.server.lock().lists(Some("a")).unwrap(), HashSet::from([first.clone(), made.clone()]));
     sweep(&[&first, &second, &made]);
@@ -799,6 +867,7 @@ fn cleanup_forgets_only_old_images_that_nobody_needs() -> Result<()> {
         let image = image(&s.files.tree(&list)?)?;
         s.remember(&who.id, image.contents()?.iter())?;
         s.clone().answer(who, Request::Publish { name: name.into(), image: image.clone() }, &[])?;
+        assert_eq!(s.server.lock().image_bytes(Some(image.id()))?, Some((7 + 2 * text.len()) as u64));
         Ok(image.id().to_owned())
     };
     let sql = |s: &Arc<Service>, text: &str| s.server.lock().store.0.execute_batch(text).unwrap();
@@ -821,6 +890,15 @@ fn cleanup_forgets_only_old_images_that_nobody_needs() -> Result<()> {
     let first = build(&s, &game, "app", "first")?;
     let second = build(&s, &game, "app", "second")?;
     assert_eq!(build(&s, &tool, "other", "first")?, first);
+    // The sandbox socket determines the project even if the client requests another one.
+    let names = |who: &Member, project: &str| {
+        let request = Request::Images { project: project.into() };
+        let Reply::Images(list) = s.clone().answer(who, request, &[]).unwrap().0 else { panic!() };
+        list.images
+    };
+    assert_eq!(names(&game, "tool"), [("app".into(), second.clone())].into());
+    assert_eq!(names(&tool, "game"), [("other".into(), first.clone())].into());
+    assert_eq!(names(&admin, "game"), names(&game, ""));
     assert!(clean(&s, &admin, false).is_empty(), "both are new");
     let age = "UPDATE images SET published=published-2000; UPDATE finished SET at=at-2000;";
     sql(&s, age);
@@ -1039,19 +1117,30 @@ fn cleanup_of_an_interrupted_delivery_requires_the_original_owner_to_be_absent()
     work(&s, &oak, Sync { news: vec![job], ..sync(1) });
     s.save(&oak, "lost", Stream::Stdout, 0, b"prefix")?;
     let clean = |preview| s.clean("lost".into(), preview, false, false);
+    let admin = member(&s, "operator", Role::Admin);
+    let first = || -> Result<Option<String>> {
+        let req = Request::First(vec!["lost".into()]);
+        let Reply::First(id) = s.clone().answer(&admin, req, &[])?.0 else { panic!() };
+        Ok(id)
+    };
+    assert_eq!(first()?, None);
     assert!(clean(false).is_err());
     s.server.lock().remove("oak")?;
+    assert_eq!(first()?.as_deref(), Some("lost"));
     assert!(matches!(clean(true)?, Reply::Cleaned { server: true, logs: false, .. }));
     // A proven former credential can resume delivering even before the next report.
     let pine = member(&s, "pine", Role::Machine);
     s.server.lock().was(&pine, &oak.id)?;
+    assert_eq!(first()?, None);
     assert!(clean(false).is_err());
     s.server.lock().remove("pine")?;
     assert!(matches!(clean(false)?, Reply::Cleaned { server: true, logs: false, .. }));
     let tombstone = s.server.lock().results("lost")?.unwrap();
     assert!(tombstone.list.is_none() && tombstone.report.delivery == Delivery::Incomplete);
     assert_eq!(tombstone.report.missing_logs, [Stream::Stdout, Stream::Stderr]);
+    assert!(!tombstone.report.problem.is_empty());
     oak = member(&s, "oak", Role::Machine);
+    assert_eq!(first()?.as_deref(), Some("lost"));
     assert_eq!(s.save(&oak, "lost", Stream::Stdout, 6, b"late")?, LONGEST_OUTPUT as u64);
     assert_eq!(s.read("lost", Stream::Stdout, 0)?, b"prefix");
     let list = store(&s, &[("file", "late")]);

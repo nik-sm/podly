@@ -12,7 +12,9 @@ struct Check {
 pub(super) fn local_server(client: &mut Client, dir: &Path) -> Result<Vec<Worker>> {
     const GUIDANCE: &str = "Run podly cluster doctor on the server or podly worker doctor on a worker";
     ensure!(dir.join("server.db").is_file(), "no local server database. {GUIDANCE}");
-    let Reply::Workers(workers) = client.ask(&Request::Doctor).context(GUIDANCE)?.0 else { bail!("unexpected answer") };
+    let Reply::Workers(workers) = client.ask(&Request::Doctor).context(GUIDANCE)?.0 else {
+        bail!("unexpected server response to server check")
+    };
     Ok(workers)
 }
 
@@ -41,7 +43,7 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
         let workers = if worker { c.workers()? } else { local_server(c, &dir)? };
         let online = workers.iter().filter(|w| w.online).count();
         let accepting = workers.iter().filter(|w| w.online && w.capacity.is_some()).count();
-        Ok(format!("{} reachable, {} in contact, {accepting} accepting jobs", c.0.server, counted(online, "worker")))
+        Ok(format!("server {} reachable, {} online, {accepting} accepting jobs", c.0.server, counted(online, "worker")))
     })();
     let reachable = server.is_ok();
     report("server", server);
@@ -52,7 +54,7 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
                 storage = Some((image.clone(), shared));
                 Ok(image)
             }
-            _ => bail!("unexpected answer"),
+            _ => bail!("unexpected server response to storage query"),
         });
         report("default image", default);
     }
@@ -129,13 +131,14 @@ pub(super) fn run(state: &Path, worker: bool, json: bool) -> Result<i32> {
                     podly: std::env::current_exe()?,
                 };
                 check.check(devices.iter().copied()).context(
-                    "The saved settings failed the worker check. A running worker may use different settings",
+                    "worker check failed with the saved settings. The running worker may use different settings",
                 )?;
-                let limits = if enforced { "with" } else { "without" };
+                let limits = if enforced { "enforced" } else { "disabled" };
                 Ok(format!(
-                    "offline test passed {limits} CPU and RAM limits, {} checked, saved runtime {}",
-                    counted(devices.len(), "GPU"),
-                    offer.runtime().unwrap_or("default")
+                    "offline test passed for saved settings (runtime {}, {}, CPU and RAM limits {limits}). \
+                     See podly cluster workers for live capacity",
+                    offer.runtime().unwrap_or("default"),
+                    counted(devices.len(), "GPU")
                 ))
             })(),
         );

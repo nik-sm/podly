@@ -1,8 +1,10 @@
 # Operate a Podly cluster
 
+For a first installation or to switch from foreground processes to services, follow the [cluster setup runbook](cluster-setup.md).
+
 A trusted operator controls the server and workers. Use the same Podly build and rootless Podman on each Linux machine. Each machine needs a local `PODLY_STATE_DIR`. The default is `~/.local/state/podly`. Podly refuses network filesystems for the databases and worker locks.
 
-If you ran an earlier development build, v0.4.0 refuses the old SQLite databases on both the server and the workers. Use the old build to finish jobs, collect results and stop the cluster. Choose a fresh local `PODLY_STATE_DIR` on each machine, initialize a new server and join each worker again. Never copy the old state into the new directories.
+Before upgrading a development build, finish jobs, collect results and stop the cluster. If Podly reports an incompatible database version, choose a fresh local `PODLY_STATE_DIR` on each machine, initialize a new server and join each worker again. Never copy old state into the new directories.
 
 ## Start in the foreground
 
@@ -13,21 +15,23 @@ podly build
 podly cluster init
 ```
 
-The server listens on TCP port 7312. Allow connections to that port from the workers. Podly uses TLS 1.3. Workers need no incoming Podly port and never connect to one another. The server pins the local `localhost/podly-base` image at startup. The operator can select a different local image with `--image`. Workers fetch missing job images automatically.
+For direct connections, workers need TCP access to port 7312 on the server. If you already have SSH access, you can use an [SSH tunnel](#optional-ssh-tunnel) without opening a Podly port in the firewall. Podly uses TLS 1.3 in both cases. Workers need no incoming Podly port and never connect to one another.
 
-In another server terminal, print an invitation.
+The server pins the local `localhost/podly-base` image at startup. The operator can select a different local image with `--image`. Workers fetch missing job images automatically.
+
+In another server terminal, print a private code.
 
 ```sh
 podly cluster invite
 ```
 
-An invitation contains the server identity, addresses and a secret. Keep the line private. Any number of machines can use the same line for ten minutes.
-
-On each worker, run the next command and paste the invitation once at the prompt.
+On each worker, replace `oak` with the server name or IP address and enter the code when prompted. Include the port if it differs from 7312, e.g. `oak:8000`.
 
 ```sh
-podly cluster join
+podly cluster join oak
 ```
+
+A code looks like `K7PMX-4RTWN`. Lowercase and an omitted hyphen work too. Several workers can use a code for ten minutes. A new code, a server restart or eight failed or abandoned attempts invalidate it.
 
 The worker verifies the server identity, saves a separate credential and starts in the foreground. Use `--no-start` to register a machine for inspection only. New worker settings with `--no-start` require `--save`. The workers list shows `registered` until the server receives a report after startup. A registered worker offers no capacity before the first report. Joined machines can inspect all jobs, logs and results. Only the server and authorized project sandboxes can submit or change jobs.
 
@@ -35,7 +39,7 @@ The worker name defaults to the host name. The server reserves `local` for admin
 
 If registration succeeds and startup fails, correct the reported problem and run `podly worker start` with the desired settings. The worker already has a credential.
 
-For a worker on the server itself, use a second terminal on the server.
+When piped or redirected, `invite` prints a full private invitation including the server addresses. Omit the host on `join`. For a local worker, run this in a second server terminal.
 
 ```sh
 podly cluster invite | podly cluster join --name oak
@@ -43,21 +47,36 @@ podly cluster invite | podly cluster join --name oak
 
 ## Optional SSH tunnel
 
-Use direct TLS when workers can reach port 7312. If the firewall permits only SSH, start the server on loopback. This example uses a server named `oak`.
+Start the server on loopback. Piped invitations will point to `127.0.0.1:7312`. Podly still verifies the server key and encrypts the traffic.
 
 ```sh
 podly cluster init --listen 127.0.0.1:7312
 ```
 
-On each remote worker, open a tunnel to the server. Replace `oak` with the SSH host name. Leave the SSH command running.
+To switch a running cluster, first drain each worker with `podly worker stop --drain --wait` while the old server is reachable. Stop the foreground server with Ctrl-C, then restart with the command above, keeping the same state directory and image. Rejoin each worker, including the server's local worker, with a new invitation to update the saved address. Repeat any unsaved worker options.
+
+Choose the direction that matches your SSH access. Use one tunnel per remote worker.
+
+**From the server to a worker.** If the server can SSH to a worker named `elm`, run this command on the server. It opens the tunnel, passes the invitation on standard input and starts the worker. Both machines need the same Podly build on PATH.
+
+The worker's SSH server must allow remote forwarding and bind the forwarded port to loopback. OpenSSH's default [GatewayPorts](https://man.openbsd.org/sshd_config.5#GatewayPorts) setting keeps the port on loopback. If the setting is `yes`, use the worker-to-server direction below to avoid exposing the forwarded port on all interfaces.
+
+```sh
+podly cluster invite | ssh -T -o ExitOnForwardFailure=yes \
+  -R 127.0.0.1:7312:127.0.0.1:7312 elm 'podly cluster join --name elm'
+```
+
+Leave the terminal open. In a second terminal on the server, check the connection with `podly cluster workers`.
+
+**From a worker to the server.** On the worker, open a tunnel to the server named `oak`. Leave the SSH command running.
 
 ```sh
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:7312:127.0.0.1:7312 oak
 ```
 
-Run `podly cluster invite` on the server. Run `podly cluster join` in another terminal on the worker and paste the new invitation. The invitation points to `127.0.0.1:7312`. SSH forwards that address to the server. Podly still verifies the server key and encrypts the traffic.
+Run `podly cluster invite` on the server. Run `podly cluster join 127.0.0.1` in another terminal on the worker and enter the code.
 
-If SSH disconnects, running jobs can finish. The worker waits to deliver results. Restart the SSH command to restore the connection. Podly services leave tunnel management to the operator.
+If SSH disconnects, running jobs can finish. Result delivery needs the tunnel. Restore the tunnel with `ssh -N` and the same forwarding options. If the worker exited, run `podly worker start` on the worker with the original options. Podly services leave tunnel management to the operator.
 
 ## Set capacity
 
@@ -81,9 +100,28 @@ podly worker start --no-enforce-resource-limits
 
 Use `--enforce-resource-limits` to require CPU and RAM enforcement again. Add `--save` to keep the change. Use `--reset` to ignore all saved options for one run. With `--reset --save`, Podly replaces the saved options with the defaults plus any options on the same command. Stop the worker before changing settings.
 
+## Manage the worker cache
+
+Run these commands on the worker host.
+
+```sh
+podly worker cache                     # show sizes and the saved target
+podly worker stop --drain --wait
+podly worker cache --clear             # optional, while stopped
+podly worker start --cache-gb 100 --save
+```
+
+Podly counts file sizes, including the full length of sparse files. The default target is 10% of the worker filesystem, up to 50 GB. Use `podly worker start --cache-gb 0 --save` to disable retention. The target includes partial downloads and cached image layers. It excludes Podman's image store, active jobs, pending deliveries and shared storage.
+
+The worker trims the cache when no jobs are preparing. Continuous preparations can delay cleanup, even with a zero target. The worker discards idle builds it cannot measure, then removes the oldest files and builds as needed.
+
+Leave room for private job copies and outputs. A 40 GB download can take 80 GB with the job copy. Periodic low-space checks cannot prevent a running job from filling the disk. Use a separate local filesystem for `PODLY_STATE_DIR` to bound its use of host storage.
+
 ## Choose a container runtime and GPUs
 
-Podman uses a program called an **OCI runtime** to start each container. Podly uses Podman’s default runtime unless the operator selects `runc` or `crun` with `--runtime` on `cluster join` or `worker start`. The choice applies only to this worker’s jobs and checks. The worker’s `--image` selects the test image. The server pins each job image.
+Podman uses a program called an **OCI runtime** to start each container. Podly uses Podman’s default runtime unless the operator selects `runc` or `crun` with `--runtime` on `cluster join` or `worker start`. The choice applies only to this worker’s jobs and checks.
+
+The worker’s `--image` selects the startup test image. It must provide `sh`. The server pins each job image. Its [interpreter requirements](jobs.md#scripts-and-files) depend on the job.
 
 Install the selected runtime on the worker. On a registered, stopped worker, save the choice for foreground runs and the installed service.
 
@@ -112,10 +150,10 @@ podly cluster init --install-services
 podly cluster invite
 ```
 
-Install the worker on a different machine and paste the invitation. New settings require `--save`.
+Install the worker on a different machine and enter the code. Replace `oak` with the server name. New settings require `--save`.
 
 ```sh
-podly cluster join --install-services --cpus 2 --ram-gb 8 --save
+podly cluster join oak --install-services --cpus 2 --ram-gb 8 --save
 ```
 
 The systemd user manager starts the services for the current Linux account. Keep the Podly executable at the installation path. Podly explains and requests linger for this account. Linger starts the user service manager at boot and keeps all user services available after logout. If Linux refuses permission, Podly prints the command for the administrator. Foreground mode leaves linger unchanged.
@@ -130,7 +168,17 @@ podly cluster dashboard
 
 Run `podly cluster doctor` on the server. The check requires a local server database and an administrator connection. Run `podly worker doctor` on each worker. The worker check uses the saved worker settings and the worker’s own registration, even on the server machine.
 
-The dashboard needs at least 100 columns and 30 rows. Use Up and Down to select a row and Enter to open it. Left or Shift+Tab selects workers, and Right or Tab selects jobs. Inside a job, the same keys switch to the previous or next tab, wrapping at either end. Press Esc to return to the list and q to quit. Space toggles charts for the selected worker and e toggles all charts. Gaps indicate missing readings.
+The dashboard needs at least 100 columns and 30 rows. Use Up and Down to select a row and Enter to open it. In the jobs list, d and u move down and up half a page. PgDn and PgUp move a full page. Left or Shift+Tab selects workers, and Right or Tab selects jobs. Inside a job, the same keys switch to the previous or next tab, wrapping at either end. Press Esc to return to the list and q to quit. Space toggles charts for the selected worker and e toggles all charts. Gaps indicate missing readings.
+
+**Server disk** shows used and total space on the filesystem holding the server's job data. **Shared volume** shows the same figures for the optional `--shared-data` filesystem, as reported by an online worker. Both figures include files outside Podly. **Default image** is the first 12 characters of the image ID the server pinned for jobs submitted without `--image`.
+
+**Host CPU** and **Host RAM** measure the whole machine, including processes outside Podly. **GPU AVG** averages utilization across the offered GPUs that reported a reading. Each reading includes all processes using that GPU. The overview and worker details show the same charts, including one chart per GPU.
+
+The ticks on the CPU and RAM bars and the edge markers (`›` and `‹`) on the charts show **Podly limits** as a percentage of the host. A worker offering 24 of 32 CPUs has a mark at 75%. The mark stays fixed as jobs start and finish. Host usage can exceed the mark. Older workers that omit host totals show no marks.
+
+**Podly free / offered** shows unreserved capacity divided by the worker's offer. For example, `2/8 CPU` means jobs have reserved six of the eight CPUs offered to Podly. The host CPU chart can still show low usage while those jobs wait for I/O.
+
+An **exclusive** assignment blocks all other jobs on that worker. After a ready job waits 30 seconds for capacity, the scheduler can mark one suitable worker **reserved** and hold back later jobs there. Existing jobs continue. Another worker can still take the waiting job first. A worker can show both states. A sandbox sees the reservation even when the waiting job belongs to another project.
 
 Worker and job details show progress for incoming images, inputs and outgoing results. During a transfer, the worker estimates time remaining from the average payload rate for the current transfer. Short transfers may finish before a rate appears. Paused transfers and offline workers have no estimate.
 
@@ -138,7 +186,9 @@ After delivery, the **Job** tab shows how long the worker spent preparing the jo
 
 **Input size** includes local files and inputs from earlier jobs. **Downloaded** counts file data the worker received, excluding images and manifests. **Cached** shows how much of the unique input data the worker could reuse. Two paths with the same content count twice toward input size and once toward unique bytes.
 
-**Local inputs** and **Results** show sizes by path and totals for all regular files across all pages. Local inputs cover only the files submitted with this job. Use Up and Down to scroll and PgUp and PgDn to change pages on long lists.
+The **stdout** and **stderr** tabs show the last 64 KiB of each stream. They support standard, bright, 256-color and RGB foregrounds and backgrounds, plus bold, dim, italic and underline. The dashboard ignores other terminal commands. Use `NO_COLOR=1 podly cluster dashboard` to disable styling. Press G to follow new output.
+
+**Local inputs** and **Results** show sizes by path and totals for all regular files across all pages. Local inputs cover only the files submitted with this job. Use Up and Down to scroll, d and u for half a screen, and PgDn and PgUp to change file pages.
 
 ```sh
 podly worker stop --drain --wait
@@ -167,7 +217,7 @@ To enable shared storage on an existing cluster, keep each machine’s original 
 
 1. Run `podly worker stop --drain --wait` on each worker while the server is still running. A worker with a different volume setting cannot confirm a drain.
 2. Stop the foreground server with Ctrl-C or run `systemctl --user stop podly-server.service`. Repeat `podly cluster init` with the original `--listen` and `--image` settings and add `--shared-data DIR`. For a service, include `--install-services` again. Podly checks the image before saving the folder. Service installation also checks the unit settings and user service manager. The saved setting remains in effect if the service fails to start.
-3. Run `podly cluster invite` on the server. On each stopped worker, run `podly cluster join --no-start --shared-data DIR` with the local path to the same volume and paste the invitation. Keep the existing registration.
+3. Run `podly cluster invite` on the server. On each stopped worker, run `podly cluster join HOST --no-start --shared-data DIR` with the server name and the local path to the same volume. Enter the code. Keep the existing registration.
 4. Run `podly worker doctor` on each worker. All checks must pass. The `shared volume` check compares the saved volume ID with the server’s and must report the expected path as available. The `worker service` check reports an installed worker as stopped on request.
 5. Run `podly worker start` on each worker. On the server, use `podly cluster workers` to confirm online capacity.
 
@@ -196,7 +246,7 @@ The server pauses uploads when free space falls below the smaller of 5% of disk 
 
 Every rebuild of a job image leaves the previous version on the server. Add `--images` to the same command to remove images that nobody has published or used for that long. Podly keeps every image with a name, the cluster default and the images of unfinished jobs.
 
-A worker below the same threshold deletes cached files, then unused images that Podly fetched, then idle build directories. A worker never removes an image that you built, pulled or tagged. If the space stays low, the worker takes no new jobs.
+A worker checks the same threshold about every ten seconds while offering capacity. It reclaims cached files between preparations, then unused images that Podly fetched and idle build directories. A worker never removes an image that you built, pulled or tagged. If the space stays low, the worker takes no new jobs.
 
 If an upload stops before the server records the result, unreferenced files can remain until a later cleanup sweep finds them more than 24 hours old. Repeating cleanup on already cleaned jobs schedules no sweep.
 
@@ -217,10 +267,10 @@ A removed worker cannot confirm a drain. Interrupt any pending `podly worker sto
 - In the foreground worker terminal, press Ctrl-C. Running jobs continue.
 - For an installed worker, let jobs finish before running `systemctl --user stop podly-worker.service`. Stopping the service can interrupt job helpers.
 
-On the server, run `podly cluster invite`. On the worker, use the original `PODLY_STATE_DIR` and paste the new invitation when prompted. Replace `oak` with an available name.
+On the server, run `podly cluster invite`. On the worker, use the original `PODLY_STATE_DIR` and enter the new code when prompted. Replace `HOST` with the server and `oak` with an available worker name.
 
 ```sh
-podly cluster join --no-start --name oak
+podly cluster join HOST --no-start --name oak
 podly worker start
 ```
 

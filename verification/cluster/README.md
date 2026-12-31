@@ -120,7 +120,7 @@ The cluster check also runs the following models and verifies counterexamples wi
 | [Retire](Retire.tla) | Acknowledged result folders, interrupted deletion and redelivery after a worker restart |
 | [Placement](Placement.tla) | Worker capacity, exclusive GPUs and reservations |
 | [Affinity](Affinity.tla) | Bounded preference for the previous build worker |
-| [Workspace](Workspace.tla) | Serial builds across recovery and reuse after success |
+| [Workspace](Workspace.tla) | Serial builds across recovery and per-worker reuse after normal exits or missing outputs |
 | [Drain](Drain.tla) | Assignments in transit, late reports, refusal without a supervisor, separate termination, result delivery, confirmation and explicit restart |
 | [Volume](Volume.tla) | Shared volume identity, enabling sharing after submission, interrupted preparation and mount changes before launch |
 | [Reclaim](Reclaim.tla) | Cleanup commits, interrupted deletion, log visibility, shared files, cleanup of images during a submission and new uploads after restart |
@@ -139,6 +139,9 @@ The server can assign replacement B while worker Oak is offline. Original job A 
 
 | What can go wrong | Model fault | Rust test in [the process suite](../../tests/cluster.rs) |
 |---|---|---|
+| Changing an earlier job hides an unfinished job on the next page | Depends `offset` | [The queue pagination test](../../src/cluster/serve/tests.rs) |
+| A job leaves an unreadable build that blocks cache eviction | Workspace `scan` | [The cache trimming test](../../src/cluster/work/cache.rs) |
+| A worker rejoins between lookup and selection in `wait --any` | Delivery `rejoin` | [The wait test](../../src/cluster/cli/inspect.rs) |
 | A sandbox mount and the host checkout use separate keys | Workspace `mount` | `host_and_sandbox_builds_share_each_checkout_but_keep_subdirectories_separate` |
 | A returning build no longer has the latest grant and another build starts | Workspace `rejoin`, `journal` | `a_returning_build_blocks_new_grants_even_after_another_worker_finished_a_build` and [the grant tests](../../src/cluster/workspace.rs) |
 | An incomplete journal changes registration before sending details | Workspace `membership` | [The partial recovery test](../../src/cluster/serve/tests.rs) |
@@ -149,7 +152,8 @@ The server can assign replacement B while worker Oak is offline. Original job A 
 | A copied job loses the project identity | Producers `project` | `an_indirect_copy_allows_replacement_only_in_the_original_project` |
 | A removed worker’s success still allows new grants | Membership `bare`, `wait`, `rejoin`, `name` | `removal_blocks_both_kinds_of_dependencies_even_after_rejoin_until_explicit_replacement` |
 | A replacement redirects an assigned consumer, or a delayed report bypasses removal | Membership `retarget`, `late` | [The removal test](../../src/cluster/tests.rs) |
-| A rejoined worker reuses an invalidated build | Workspace `removed` | `private_workspaces_serialize_and_keep_only_successful_builds` |
+| A rejoined worker reuses an invalidated build | Workspace `removed` | `private_workspaces_reuse_failed_builds_and_validate_the_saved_sources` |
+| A canceled or timed-out build leaves files for the next job | Workspace `interrupted` | `interrupted_builds_leave_no_reusable_files` |
 | A log prefix looks complete or grows after cleanup | Delivery `prefix`, `deleted`, `append` | `cleanup_after_worker_removal_is_final_even_if_the_worker_returns` |
 | A power cut loses the only copy of finished output or logs | Delivery `unsynced` | [The virtual machine delivery test](../machines/test.py) |
 | A server acknowledges a file whose name disappears on power loss | Delivery `dedup` | [The directory sync test](../../src/cluster/serve/tests.rs) |

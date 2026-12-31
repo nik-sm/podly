@@ -16,7 +16,7 @@ use serde::Serialize;
 use crate::cluster::cli::{ClusterCommand, WorkerCommand};
 use crate::{
     config::AppPaths,
-    output::{hint, print_json, print_table},
+    output::{hint, notice, print_json, print_table},
     runner::{HostEnv, Podman},
     sandbox::{
         AllowArgs, SandboxLaunchArgs, TmpArgs, allow_hosts, attach_sandbox, build_all_images, describe_sandbox,
@@ -60,7 +60,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum TopCommand {
-    /// List all commands, or one and its subcommands
+    /// List all commands or the subcommands of a specific command
     Commands {
         /// Show only this command, such as `cluster submit`
         #[arg(value_name = "COMMAND")]
@@ -69,11 +69,14 @@ pub enum TopCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Start or re-enter this folder's Podly Sandbox
+    /// Start or re-enter the sandbox for the current folder
+    ///
+    /// Re-entry keeps the running settings. Run podly stop then podly run to apply edits.
+    /// Use podly allow HOST to grant access immediately.
     Run(SandboxLaunchArgs),
     /// Run a disposable sandbox until the command exits
     Tmp(TmpArgs),
-    /// Let this folder's running sandbox reach another site
+    /// Allow the running sandbox to reach additional hosts
     Allow(AllowArgs),
     /// Enter a running sandbox by name from `podly ls`
     Attach {
@@ -83,7 +86,7 @@ pub enum TopCommand {
         #[arg(last = true, value_name = "CMD")]
         cmd: Vec<String>,
     },
-    /// Stop this folder's sandbox, or the one named NAME
+    /// Stop the sandbox for the current folder or a named sandbox
     Stop {
         /// Optional sandbox name (from `podly ls`)
         name: Option<String>,
@@ -96,9 +99,11 @@ pub enum TopCommand {
     },
     /// Create .podly/ templates in the current directory
     Init,
-    /// Show this folder's settings, mounts and blocked hosts
+    /// Show running settings or, when stopped, this project's configuration
+    ///
+    /// Inside a sandbox, show its cluster access. Run podly info on the host for full settings.
     Info {
-        /// Emit resolved settings and sandbox status as JSON
+        /// Print JSON
         #[arg(long)]
         json: bool,
     },
@@ -114,20 +119,29 @@ pub enum TopCommand {
         #[command(subcommand)]
         cmd: ImageCommand,
     },
-    /// Let this machine run jobs
+    /// Start, stop or check the worker on this machine
     #[cfg(target_os = "linux")]
     #[command(after_help = styled(include_str!("../docs/cli/worker.txt")))]
     Worker {
         #[command(subcommand)]
         cmd: WorkerCommand,
     },
-    /// Set up a cluster, submit jobs and follow them
+    /// Set up a cluster, submit jobs and monitor progress
     #[cfg(target_os = "linux")]
     #[command(after_help = styled(include_str!("../docs/cli/cluster.txt")))]
     Cluster {
         #[command(subcommand)]
-        cmd: ClusterCommand,
+        cmd: Cluster,
     },
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Subcommand)]
+pub enum Cluster {
+    /// Print the offline job guide and examples in Markdown
+    Guide,
+    #[command(flatten)]
+    Command(ClusterCommand),
 }
 
 impl TopCommand {
@@ -136,7 +150,9 @@ impl TopCommand {
         match self {
             Self::Commands { .. } | Self::Ls { .. } | Self::Info { .. } => true,
             #[cfg(target_os = "linux")]
-            Self::Cluster { cmd } => cmd.only_prints(),
+            Self::Cluster { cmd: Cluster::Guide } => true,
+            #[cfg(target_os = "linux")]
+            Self::Cluster { cmd: Cluster::Command(cmd) } => cmd.only_prints(),
             _ => false,
         }
     }
@@ -267,7 +283,7 @@ fn list_commands(only: &[String], json: bool) -> Result<()> {
     if !only.is_empty() {
         let name = format!("podly {}", only.trim_start_matches("podly "));
         entries.retain(|e| e.command.strip_prefix(&name).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')));
-        ensure!(!entries.is_empty(), "there is no `{name}`. List all commands with `podly commands`");
+        ensure!(!entries.is_empty(), "unknown command `{name}`. List commands with `podly commands`");
     }
     if json {
         return print_json(&entries);
@@ -281,7 +297,7 @@ fn list_commands(only: &[String], json: bool) -> Result<()> {
         rows.push([entry.command, entry.about]);
     }
     print_table(["COMMAND", "DESCRIPTION"], &rows);
-    println!("\nAppend {} to any command for usage and options.", hint("--help"));
+    println!("\nAdd {} to a command to see usage and options.", hint("--help"));
     Ok(())
 }
 
@@ -294,6 +310,11 @@ pub struct App<'a> {
 }
 
 pub fn dispatch(cli: Cli, runner: Arc<dyn Podman>, env: &dyn HostEnv, cwd: &Path) -> Result<i32> {
+    if matches!(cli.command, Some(TopCommand::Run(_) | TopCommand::Tmp(_)))
+        && env.env_var("PODLY_SANDBOX").as_deref() == Some("1")
+    {
+        notice("Already inside a Podly sandbox. This command targets a nested sandbox.");
+    }
     let r = runner.as_ref();
     let paths = || AppPaths::resolve(env);
     let app = |paths| App { runner: r, env, paths, cwd };
@@ -318,7 +339,11 @@ pub fn dispatch(cli: Cli, runner: Arc<dyn Podman>, env: &dyn HostEnv, cwd: &Path
         #[cfg(target_os = "linux")]
         Some(TopCommand::Worker { cmd }) => crate::cluster::cli::worker(cmd, &paths()?.state_dir)?,
         #[cfg(target_os = "linux")]
-        Some(TopCommand::Cluster { cmd }) => return crate::cluster::cli::cluster(cmd, &paths()?.state_dir, env),
+        Some(TopCommand::Cluster { cmd: Cluster::Guide }) => print!("{}", include_str!("../docs/jobs.md")),
+        #[cfg(target_os = "linux")]
+        Some(TopCommand::Cluster { cmd: Cluster::Command(cmd) }) => {
+            return crate::cluster::cli::cluster(cmd, &paths()?.state_dir, env);
+        }
     }
     Ok(0)
 }

@@ -80,7 +80,7 @@ pub trait Podman: Send + Sync {
     fn check_available(&self) -> Result<()> {
         if !self.available() {
             bail!(
-                "podman not found (Ubuntu: apt install podman; Fedora: dnf install podman; macOS: brew install podman)"
+                "podman not found. Install Podman with `apt install podman` (Ubuntu), `dnf install podman` (Fedora) or `brew install podman` (macOS)"
             );
         }
         let version = self.checked(&["version", "--format", "{{.Client.Version}}"], "`podman version` failed")?;
@@ -94,7 +94,7 @@ pub trait Podman: Send + Sync {
     fn checked(&self, args: &[&str], context: &str) -> Result<CmdOutput> {
         let out = self.output(args)?;
         let fix = if out.stderr.contains("unresolvable CDI devices") {
-            "\nPodman cannot find the GPUs. Describe them once with \
+            "\nPodman cannot resolve the requested devices. For NVIDIA GPUs, generate the CDI configuration with \
              `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`"
         } else {
             ""
@@ -111,7 +111,7 @@ pub trait Podman: Send + Sync {
         if !out.success() {
             let gone = self.output(&["container", "exists", id])?.code == 1;
             ensure!(gone, "{context}: {}", out.reason());
-            notice(format_args!("the container is removed, but Podman could not clean up after it. {}", out.reason()));
+            notice(format_args!("Podman removed container {id} but reported a cleanup error. {}", out.reason()));
         }
         Ok(())
     }

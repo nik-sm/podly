@@ -69,6 +69,15 @@ if [ "${1:-}" != inside ]; then
   mkdir -p "$PODLY_CONFIG_DIR/dotfiles"
   ln -s "$home_probe" "$PODLY_CONFIG_DIR/dotfiles/.host-link" || exit 1
   TERM=podly-test-missing one_off offline --offline
+  # A sandbox mounts over .claude. Check the image itself before any mounts.
+  expect "Claude installed without generated state" podman run --rm --network=none "$@" \
+    --entrypoint /bin/sh localhost/podly-base -ec '
+      test -x /home/dev/.local/bin/claude
+      test ! -e /home/dev/.claude.json
+      test -d /home/dev/.claude
+      entries=$(ls -A /home/dev/.claude)
+      test -z "$entries"
+    '
   expect "warn about absolute dotfile links" grep -F '.host-link is an absolute symlink' "$log"
   rm "$PODLY_CONFIG_DIR/dotfiles/.host-link"
   scenario "2 of 5: saved allowlist with example.com and a private address (podly tmp)"
@@ -91,7 +100,8 @@ if [ "${1:-}" != inside ]; then
   in_sandbox online --trust
   expect "the local environment reaches the sandbox" "$podly_bin" run -- sh -c 'test "$PODLY_SELFTEST_LOCAL" = local'
   expect "an agent can edit the local settings" "$podly_bin" run -- touch .podly/planted
-  expect_fail "but they need approval again" "$podly_bin" run -- true </dev/null
+  expect "re-entry keeps the running settings" "$podly_bin" run -- true </dev/null
+  expect_fail "a new sandbox still needs approval" "$podly_bin" tmp --offline -- true </dev/null
   rm .podly/planted
   expect "the sandbox keeps running" sh -c "podman container inspect -f '{{.State.Running}}' podly-$project | grep -qx true"
   # The project's allowlist replaces the global one; init copied example.com and 192.168.0.1 into it.
@@ -105,10 +115,14 @@ if [ "${1:-}" != inside ]; then
   expect "a second temporary host can be added" "$podly_bin" allow second.example
   expect_fail "temporary hosts stay out of project settings" grep -E 'example.net|second.example' "$allowlist"
   grep -vx example.org "$allowlist" >"$allowlist.new" && mv "$allowlist.new" "$allowlist"
-  in_sandbox removed --trust
+  in_sandbox pending
+  expect "re-entry warns about pending changes" grep -F 'settings changed' "$log"
   expect "other options on the running sandbox are refused, and say so" \
-    sh -c '"$0" run -e FOO=1 -- true </dev/null 2>&1 | grep -q "use .podly stop. first"' "$podly_bin"
+    sh -c '"$0" run -e FOO=1 -- true </dev/null 2>&1 | grep -q "podly stop"' "$podly_bin"
   expect "the sandbox kept running without them" "$podly_bin" run -- sh -c 'test -z "${FOO:-}"' </dev/null
+  expect "stop before applying manual edits" "$podly_bin" stop
+  expect_fail "re-entry did not approve edits" "$podly_bin" run -- true </dev/null
+  in_sandbox removed --trust
   expect "podly stop stops it" sh -c '"$0" stop </dev/null' "$podly_bin"
   expect_fail "nothing of it is left" sh -c "podman ps -aq --filter name=$project | grep -q . ||
     podman network ls -q --filter name=$project | grep -q ."
@@ -184,9 +198,13 @@ case "$1" in
     expect "the allowlist entry added before is still reachable" fetch https://example.org/
     expect "other hosts stay blocked" proxy_denies https://blocked.example/
     ;;
-  removed)    # example.org removed from the project's allowlist, then podly run
-    expect "an allowlist entry removed while the sandbox runs is blocked again" proxy_denies https://example.org/
+  pending)
+    expect "manual edits wait for a restart" fetch https://example.org/
     expect "a temporary host stays until podly stop" fetch https://example.net/
+    ;;
+  removed)
+    expect "restart applies manual removals" proxy_denies https://example.org/
+    expect "restart clears temporary hosts" proxy_denies https://example.net/
     ;;
   narrow)   # --offline --allow example.org:443
     expect "the --allow entry is reachable" fetch https://example.org/

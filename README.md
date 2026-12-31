@@ -39,6 +39,8 @@ A Squid proxy limits network access to allowed hosts. The default list supports 
 
 ## Start a cluster
 
+For a server and two workers that keep running after logout, follow the [cluster setup runbook](docs/cluster-setup.md). It includes a connection test and shows how to join remote workers over SSH. Upgrading from v0.3.0? Read the [migration notes](CHANGELOG.md#v040) first.
+
 On the server, build the default image and start the server in the foreground.
 
 ```sh
@@ -46,7 +48,7 @@ podly build
 podly cluster init
 ```
 
-In another server terminal, run `podly cluster invite`. On each worker, run `podly cluster join` and paste the invitation once. Keep the invitation private. Workers fetch images from the server. Only the server needs an incoming TCP port, normally 7312. Podly uses TLS. The [operator guide](docs/cluster-operations.md) includes an SSH tunnel example, a single-machine setup and optional boot services.
+Run `podly cluster invite` in another server terminal. On each worker, run `podly cluster join HOST` with the server name or IP address and enter the private ten-minute code. Workers fetch images from the server. Only the server needs an incoming TCP port, normally 7312. Podly uses TLS. The [operator guide](docs/cluster-operations.md) includes an SSH tunnel example, a single-machine setup and optional boot services.
 
 Submit from the server or from an agent sandbox that the operator started with `podly run --cluster`.
 
@@ -63,7 +65,7 @@ The worker streams logs and sends results when the job ends. The server keeps fi
 
 Use `podly ls` on the server to find a sandbox started with `podly run --cluster`. From any directory, `podly attach NAME -- podly cluster status` shows a summary of the project’s jobs. The [sandbox guide](docs/sandbox.md#2-leave-and-return) shows how to resume a tmux session over SSH.
 
-- [Run jobs](docs/jobs.md) covers scripts, files, build images, dependencies, incremental builds and cleanup.
+- [Run jobs](docs/jobs.md) covers scripts, files, build images, dependencies, incremental builds and cleanup. Read it offline with `podly cluster guide`.
 - [Operate a cluster](docs/cluster-operations.md) covers worker settings, limits, monitoring, shared storage and recovery.
 - [Cluster design](docs/cluster-design.md) explains scheduling, isolation and failure guarantees.
 

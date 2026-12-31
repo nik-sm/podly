@@ -16,10 +16,10 @@ enum OciRuntime {
 #[derive(Debug, Default, PartialEq, clap::Args, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Offer {
-    /// Local image for the worker startup check. The server pins each job image.
+    /// Local image with sh for the worker startup check. The server pins each job image.
     #[arg(long)]
     image: Option<String>,
-    /// Choose the OCI runtime Podman uses for jobs and worker checks. Use default to restore Podman’s choice.
+    /// Choose the OCI runtime for jobs and worker checks. Use --runtime default for Podman's configured runtime.
     #[arg(long, value_enum)]
     runtime: Option<OciRuntime>,
     /// CPUs available to jobs (default all but one)
@@ -31,16 +31,19 @@ pub struct Offer {
     /// Scratch budget in GB. Zero excludes jobs with the default 1 GB request. Omit for no budget on a new worker.
     #[arg(long)]
     scratch_gb: Option<u32>,
-    /// Offer NVIDIA indices such as 0,2 or auto for all. Use none to withdraw GPUs. Jobs request a count.
+    /// Target size in GB for cached files and idle workspaces. Default 10% of the disk, up to 50 GB. Zero disables retention.
+    #[arg(long)]
+    pub(super) cache_gb: Option<u32>,
+    /// Offer NVIDIA GPUs by index (e.g. 0,2). Use auto for all GPUs or none to disable GPUs. Jobs request a count.
     #[arg(long)]
     gpus: Option<String>,
     /// Replace the custom tag list. Repeat --tag for each tag. Commas are literal. The worker keeps automatic tags.
     #[arg(long = "tag")]
     tags: Vec<String>,
-    /// Allow jobs to exceed CPU and memory reservations. Use --save to remember this choice.
+    /// Track CPU and RAM reservations without enforcing limits. Jobs can exceed reservations. Add --save to keep limits disabled.
     #[arg(long = "no-enforce-resource-limits")]
     accounting_only: bool,
-    /// Require CPU and RAM limits again. Use --save to revoke saved accounting-only consent.
+    /// Require CPU and RAM limits. Add --save to enforce limits on future starts.
     #[arg(long = "enforce-resource-limits", conflicts_with = "accounting_only")]
     #[serde(skip)]
     enforce: bool,
@@ -60,6 +63,7 @@ impl Offer {
             self.cpus = self.cpus.or(base.cpus);
             self.ram_gb = self.ram_gb.or(base.ram_gb);
             self.scratch_gb = self.scratch_gb.or(base.scratch_gb);
+            self.cache_gb = self.cache_gb.or(base.cache_gb);
             self.gpus = self.gpus.or(base.gpus);
             if self.tags.is_empty() {
                 self.tags = base.tags;
@@ -122,7 +126,7 @@ impl Offer {
                 "rootless CPU and RAM limits require cgroups v2. Use --no-enforce-resource-limits to allow jobs to exceed reservations"
             );
         } else {
-            eprintln!("Warning: CPU and RAM reservations are not enforced. Jobs can exhaust this machine.");
+            eprintln!("Warning: CPU and RAM reservations are not enforced. Jobs can use all host CPUs and RAM.");
         }
         Ok(Capacity { cpus, ram_gb, scratch_gb: self.scratch_gb, devices, tags, enforced })
     }

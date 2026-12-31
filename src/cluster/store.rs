@@ -67,13 +67,14 @@ fn check_disk(folder: &Path, refused: &[(i64, &str)]) -> Result<()> {
     #[allow(unsafe_code)]
     let kind = unsafe {
         if libc::statfs(path.as_ptr(), found.as_mut_ptr()) != 0 {
-            return Err(io::Error::last_os_error()).with_context(|| format!("cannot look at {}", folder.display()));
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("cannot identify the filesystem for {}", folder.display()));
         }
         found.assume_init().f_type
     };
     if let Some((_, name)) = refused.iter().find(|(magic, _)| i128::from(*magic) == i128::from(kind)) {
         bail!(
-            "{} is on {name}, but the server and the workers need a local disk. Set PODLY_STATE_DIR to a folder on one",
+            "{} is on {name}. Set PODLY_STATE_DIR to a directory on a local disk for the server or worker",
             folder.display()
         );
     }
@@ -110,10 +111,14 @@ impl Store {
     pub(super) fn set_up(mut db: Connection) -> Result<Self> {
         // One process at a time. The lock ends with the process, however it ends.
         db.pragma_update(None, "locking_mode", "exclusive")?;
-        let version: i64 =
-            db.pragma_query_value(None, "user_version", |row| row.get(0)).context("Is podly already running there?")?;
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .context("cannot read the database version. Check whether another Podly process has the database open")?;
         let fresh = version == 0 && !db.table_exists(None, "jobs")?;
-        ensure!(fresh || version == VERSION, "the database was made by another version of podly");
+        ensure!(
+            fresh || version == VERSION,
+            "incompatible Podly database version {version} (expected {VERSION}). Use the original build to collect results before starting with a fresh PODLY_STATE_DIR"
+        );
         db.pragma_update(None, "journal_mode", "wal")?;
         db.pragma_update(None, "synchronous", "full")?;
         if fresh {
@@ -208,6 +213,15 @@ impl Store {
     }
 }
 
+/// The overview and dashboard select one extra row to detect a full page.
+/// A page can fill up before 50 rows if the job records are large.
+pub(super) fn page(jobs: &mut Vec<Job>) -> bool {
+    let total = jobs.len();
+    jobs.truncate(50);
+    shorten(jobs);
+    jobs.len() < total
+}
+
 /// Keep as many jobs as fit into one message.
 pub(super) fn shorten(jobs: &mut Vec<Job>) {
     let mut size = 0;
@@ -276,7 +290,7 @@ fn unsupported_databases_remain_untouched() -> Result<()> {
         drop(db);
         let before = std::fs::read(&path)?;
         let error = Store::open(&path).err().unwrap();
-        assert!(format!("{error:#}").contains("another version"), "{error:#}");
+        assert!(format!("{error:#}").contains("incompatible Podly database version"), "{error:#}");
         assert_eq!(std::fs::read(&path)?, before);
     }
     Ok(())

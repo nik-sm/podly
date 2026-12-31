@@ -159,6 +159,7 @@ fn keys_survive_unknown_sequences() {
     assert_eq!(parse(b"\x1b"), [Key::Back]);
     assert_eq!(parse(b"\t\x1b[Z"), [Key::Tab, Key::BackTab]);
     assert_eq!(parse(b" e"), [Key::Expand, Key::ExpandAll]);
+    assert_eq!(parse(b"du\x1b[6~\x1b[5~"), [Key::HalfDown, Key::HalfUp, Key::PageDown, Key::PageUp]);
     // Delete, Shift-F5 and a letter without a meaning.
     assert_eq!(parse(b"\x1b[3~\x1b[15;2~xq"), [Key::Quit]);
 }

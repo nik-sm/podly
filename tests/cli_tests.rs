@@ -58,6 +58,49 @@ fn bare_podly_prints_help_without_opening_a_sandbox() {
 }
 
 #[test]
+fn cluster_guide_is_bundled_and_works_offline() {
+    let project = tempfile::tempdir().unwrap();
+    for sandbox in [false, true] {
+        let mut cmd = cli();
+        cmd.env_clear().current_dir(project.path());
+        if sandbox {
+            cmd.env("PODLY_SANDBOX", "1").env("PODLY_CLUSTER_DIR", project.path().join("missing"));
+        }
+        let out = cmd.args(["cluster", "guide"]).output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(out.stdout, include_bytes!("../docs/jobs.md"));
+    }
+    assert_eq!(fs::read_dir(project.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn job_lookup_hints_stay_in_the_cluster() {
+    let root = tempfile::tempdir().unwrap();
+    for word in ["show", "describe", "inspect"] {
+        let out = host_cli(root.path()).args(["cluster", word, "example", "--json"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let hint = String::from_utf8(out.stderr).unwrap();
+        assert!(hint.contains("podly cluster status ID") && !hint.contains("podly info"), "{hint}");
+
+        let out = host_cli(root.path()).arg(word).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("podly info"), "{out:?}");
+    }
+}
+
+#[test]
+fn submission_help_explains_which_flags_to_omit() {
+    let root = tempfile::tempdir().unwrap();
+    for command in ["submit", "resubmit"] {
+        let out = host_cli(root.path()).args(["cluster", command, "--help"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let help = String::from_utf8(out.stdout).unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("Omit --wait, --collect, --timeout and --quiet"), "{command}");
+        assert!(help.contains("Wait for delivery and copy results to a new directory. Omit --wait"), "{command}");
+    }
+}
+
+#[test]
 fn discover_commands_without_a_home_or_podman() {
     Cli::command().debug_assert();
     let out = cli().env_remove("HOME").env("PATH", "").args(["commands", "--json"]).output().unwrap();
@@ -69,7 +112,13 @@ fn discover_commands_without_a_home_or_podman() {
         command(name)["options"].as_array().unwrap().iter().find(|o| o["name"] == option).cloned().unwrap_or_default()
     };
     assert!(!index.iter().any(|e| e["command"] == "podly worker job-helper"));
+    assert_eq!(command("podly cluster guide")["usage"], "podly cluster guide");
     let submit = "podly cluster submit";
+    for job in [submit, "podly cluster resubmit"] {
+        assert_eq!(command(job)["one_of"], serde_json::to_value([["SCRIPT", "--cmd", "--entrypoint"]]).unwrap());
+        assert!(option(job, "--image-entrypoint").is_null());
+        assert!(option(job, "--entrypoint")["help"].as_str().unwrap().contains("--entrypoint default"));
+    }
     let cmd = option(submit, "--cmd");
     assert!(cmd["value"] == "COMMAND" && cmd.get("required").is_none() && cmd.get("repeatable").is_none());
     let limit = option(submit, "--time-limit");
@@ -273,18 +322,66 @@ fn claude_status_line_handles_full_and_minimal_payloads() {
 }
 
 #[test]
-fn info_makes_sense_inside_a_sandbox() {
+fn inside_a_sandbox_info_never_inspects_a_nested_container() {
     let tmp = tempfile::tempdir().unwrap();
-    let info = |inside: &str| {
-        let out = host_cli(tmp.path()).env("PODLY_SANDBOX", inside).args(["info", "--json"]).output().unwrap();
-        let told = String::from_utf8(out.stderr.clone()).unwrap().contains("un `podly info` on the host");
-        (out.status.success(), told, serde_json::from_slice::<Value>(&out.stdout).ok())
-    };
-    assert!(matches!(info(""), (true, false, Some(shown)) if shown["inside_sandbox"] == false));
-    // Usually there is no Podman inside, and everything it could show is wrong.
-    assert!(matches!(info("1"), (false, true, None)));
-    write_program(&tmp.path().join("podman"), "#!/bin/sh\ntest $1 = version && echo 5.0.0\n");
-    assert!(matches!(info("1"), (true, true, Some(shown)) if shown["inside_sandbox"] == true));
+    let root = tmp.path();
+    let host = json(host_cli(root).args(["info", "--json"]).output().unwrap(), 0);
+    assert_eq!(host["inside_sandbox"], false);
+    assert_eq!(host["scope"], "project");
+    let mut cmd = host_cli(root);
+    cmd.env("PODLY_SANDBOX", "1").arg("info");
+    let human = cmd.output().unwrap();
+    assert!(human.status.success());
+    assert!(String::from_utf8_lossy(&human.stdout).contains("on the host"));
+    cmd.arg("--json");
+    let inside = json(cmd.output().unwrap(), 0);
+    assert_eq!(inside["scope"], "sandbox");
+    assert_eq!(inside["inside_sandbox"], true);
+    assert_eq!(inside["cluster_access"], false);
+    for key in ["host_path", "sandbox_path", "status"] {
+        assert!(inside.get(key).is_none());
+    }
+    write_program(&root.join("podman"), "#!/bin/sh\n: > ran\necho 5.0.0\n");
+    assert_eq!(json(cmd.output().unwrap(), 0), inside);
+    assert!(!root.join("ran").exists());
+    let _socket = std::os::unix::net::UnixListener::bind(root.join("socket")).unwrap();
+    let connected = json(cmd.env("PODLY_CLUSTER_DIR", root).output().unwrap(), 0);
+    assert_eq!(connected["cluster_access"], true);
+    let doctor = host_cli(root)
+        .env("PODLY_SANDBOX", "1")
+        .env("PODLY_CLUSTER_DIR", root)
+        .args(["worker", "doctor", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(doctor.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&doctor.stderr).contains("podly cluster workers"), "{doctor:?}");
+    assert!(!root.join("ran").exists());
+}
+
+#[test]
+fn nested_launch_warns_before_attempting_to_use_podman() {
+    let tmp = tempfile::tempdir().unwrap();
+    for command in ["run", "tmp"] {
+        let out = host_cli(tmp.path()).env("PODLY_SANDBOX", "1").args([command, "--offline"]).output().unwrap();
+        assert!(out.stdout.is_empty());
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("nested sandbox") && error.contains("podman not found"), "{error}");
+    }
+}
+
+#[test]
+fn invalid_durations_identify_the_option_and_show_the_expected_format() {
+    for (value, reason) in [
+        ("1h30m", "a duration such as 90s, 30m, 4h or 2d"),
+        ("10ss", "use one time unit (s, m, h or d)"),
+        ("50000d", "duration exceeds 4294967295 seconds"),
+    ] {
+        let out = cli().args(["cluster", "wait", "example", "--timeout", value]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(error.contains("--timeout") && error.contains(value) && error.contains(reason), "{error}");
+    }
 }
 
 #[test]
@@ -300,7 +397,8 @@ fn a_machine_outside_a_cluster_says_how_to_get_into_one() {
     };
     assert!(said(&["cluster", "status"], "").contains("`podly cluster join`"));
     assert!(said(&["worker", "start"], "").contains("`podly cluster join`"));
-    assert!(said(&["cluster", "join"], "hello\n").contains("not an invitation"));
+    let invalid = said(&["cluster", "join"], "hello\n");
+    assert!(invalid.contains("invalid invitation") && invalid.contains("`podly cluster invite` on the server"));
     let invitation = format!("podly:{0}-{0}@127.0.0.1:1\n", "0123456789abcdef".repeat(2));
     assert!(said(&["cluster", "join"], &invitation).contains("cannot reach the server"));
 }

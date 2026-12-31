@@ -119,7 +119,7 @@ def network_file_systems(podly):
         for folder, name in (("/mnt/nfs4/home", "NFS"), ("/mnt/nfs3/home", "NFS"), ("/home/dev/sshfs", "FUSE")):
             for command in ("cluster init", "cluster join", "worker start"):
                 code, text = elm.ask(f"PODLY_STATE_DIR={folder}/x timeout 10 /lab/podly {command}", user="dev", text=invitation)
-                assert code == 1 and f"is on {name}, but the server and the workers need a local disk" in text, (folder, command, code, text)
+                assert code == 1 and f"is on {name}. Set PODLY_STATE_DIR to a directory on a local disk" in text, (folder, command, code, text)
             assert elm.do(f"find {folder}/x -type f", user="dev") == "", "it wrote something there"
         elm.do("podman load -q -i /lab/image.tar",user="dev")
         for folder in ("/home/dev/local", "/mnt/memory/x"):
@@ -298,7 +298,7 @@ def full_disk(podly):
         assert state("second") == state("small") == "paused", oak.jobs()
         print(oak.do("podly cluster status"))
         code, text = oak.machine.ask("head -c 9M /dev/urandom >big; podly cluster submit --input big --cmd true", user="dev")
-        assert code == 1 and "the disk of the server is almost full" in text, (code, text)
+        assert code == 1 and "server disk is almost full" in text, (code, text)
         oak.do("podly cluster cleanup first")
         wait("the others arrive", lambda: state("second") == state("small") == "ready")
         for name in ("second", "small"):

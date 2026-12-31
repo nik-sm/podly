@@ -33,14 +33,15 @@ const TICK: Duration = Duration::from_millis(100);
 const SYNC: Duration = Duration::from_millis(500);
 const PAUSE: Duration = Duration::from_secs(2);
 const PODMAN: &str = "Podman";
-const SERVER: &str = "the server";
-const RESULTS: &str = "results";
-const DISK: &str = "the disk";
-const IMAGES: &str = "removing old images";
+const SERVER: &str = "server connection";
+const RESULTS: &str = "result delivery";
+const DISK: &str = "local disk";
+const IMAGES: &str = "image cleanup";
 const LOOK_AT_DISK: Duration = Duration::from_secs(10);
 /// How much output one request contains.
 const PIECE: u64 = 1 << 20;
 
+pub(super) mod cache;
 mod control;
 use control::Mode;
 pub(super) use control::{activate, running, stop, stopped};
@@ -54,6 +55,7 @@ pub struct Worker {
     containers: Containers,
     /// Copies of files that jobs need, for the next job that needs them.
     files: Arc<Files>,
+    cache_limit: u64,
     /// Jobs that are not started yet, because their files are still on the way.
     preparing: HashMap<String, Preparing>,
     delivery: Sender,
@@ -117,8 +119,7 @@ impl Worker {
     pub fn open(folder: &Path, podly: PathBuf, offer: &super::resources::Offer) -> Result<Self> {
         let journal = Journal::open(&folder.join("journal.db"))?;
         let mut memberships = journal.memberships()?.into_iter();
-        let server =
-            memberships.next().context("this machine is not part of a cluster. Join one with `podly cluster join`")?;
+        let server = memberships.next().context("no worker registration on this machine. Run `podly cluster join`")?;
         // Commit one generation per start. Within a generation the worker
         // increments the second number without writing to disk.
         let generation = control::next_generation(&journal)?;
@@ -181,7 +182,8 @@ impl Worker {
             remove_all(&path)?;
         }
         let files = Arc::new(Files::open(&folder.join("files"), false)?);
-        let delivery = Sender::start(containers.clone(), server.clone());
+        let cache_limit = cache::limit(folder, offer.cache_gb)?;
+        let delivery = Sender::start(containers.clone(), server.clone(), (cache_limit > 0).then(|| files.clone()));
         let (seen, canceled, helpers, stopping) = (0, HashSet::new(), Vec::new(), HashMap::new());
         let (sent, problems) = (HashMap::new(), HashMap::new());
         Ok(Self {
@@ -191,6 +193,7 @@ impl Worker {
             copies,
             containers,
             files,
+            cache_limit,
             preparing: HashMap::new(),
             delivery,
             capacity,
@@ -215,7 +218,9 @@ impl Worker {
 
     pub fn check(&mut self) -> Result<()> {
         if self.containers.image == "localhost/podly-base" && super::images::local(&self.containers.image).is_err() {
-            let Reply::ImageId(id) = self.ask(&Request::DefaultImage, &[])? else { bail!("unexpected answer") };
+            let Reply::ImageId(id) = self.ask(&Request::DefaultImage, &[])? else {
+                bail!("unexpected server response to default image request")
+            };
             let ours = self.containers.images();
             super::images::prepare(
                 &id,
@@ -232,6 +237,8 @@ impl Worker {
 
     pub fn run(&mut self, dir: &Path, stop: &AtomicBool) -> Result<()> {
         println!("local checks passed, connecting to the server");
+        let mut trimmed = None;
+        let mut retry_trim = false;
         let mut announced = false;
         let (mut looked, mut synced) = (None::<Instant>, None::<Instant>);
         let due = |last: Option<Instant>, pause| last.is_none_or(|last| last.elapsed() >= pause);
@@ -249,6 +256,19 @@ impl Worker {
                 synced = None;
             }
             self.start_prepared()?;
+            // Running jobs have private copies. Only preparations read the cache.
+            let periodic = due(trimmed, LOOK_AT_DISK);
+            if self.preparing.is_empty()
+                && (self.cache_limit == 0 || self.mode != Mode::Run || periodic)
+                && (self.files.changed.swap(false, Ordering::Relaxed) || (retry_trim && periodic))
+            {
+                let result = cache::trim(dir, self.cache_limit);
+                retry_trim = result.is_err();
+                if let Err(e) = result {
+                    eprintln!("podly worker: cannot trim cache: {e:#}");
+                }
+                trimmed = Some(Instant::now());
+            }
             let trouble = self.delivery.trouble();
             self.note(RESULTS, trouble);
             let troubled = self.problems.contains_key(SERVER);
@@ -301,7 +321,7 @@ impl Worker {
     fn note(&mut self, about: &'static str, result: Result<()>) {
         let Err(error) = result else {
             if self.problems.remove(about).is_some() {
-                eprintln!("podly worker: {about} works again");
+                eprintln!("podly worker: {about} recovered");
             }
             return;
         };
@@ -330,14 +350,14 @@ impl Worker {
             };
             match observed {
                 Ok(Some(mut gone)) => {
-                    let mut required = None;
+                    let spec: super::container::Spec = serde_json::from_str(&job.spec)?;
+                    let folder = self.containers.job(&job.id);
                     if gone.end.outcome == super::Outcome::Succeeded {
-                        let spec: super::container::Spec = serde_json::from_str(&job.spec)?;
                         if !checking && let Some(gb) = spec.shared_output_gb {
                             self.sizes.finish(&job, gone, gb);
                             continue;
                         }
-                        let root = self.containers.job(&job.id).join("files/output");
+                        let root = folder.join("files/output");
                         for name in &spec.required {
                             if !super::after::relative(name) || !regular_output(&root, name) {
                                 gone.end = gone.end.then(End::failed(
@@ -347,16 +367,16 @@ impl Worker {
                                 break;
                             }
                         }
-                        if gone.end.outcome == super::Outcome::Succeeded {
-                            if spec.incremental.is_some()
-                                && let Err(e) = super::workspace::save(&self.containers.job(&job.id), &spec)
-                            {
-                                eprintln!("Cannot reuse workspace for {}: {e:#}", job.id);
-                            }
-                            required = Some(spec.required);
-                        }
                     }
-                    self.monitor.finish(&job.id, gone.end.outcome == super::Outcome::Succeeded);
+                    if self.cache_limit > 0 && gone.end.keeps_workspace() && spec.incremental.is_some() {
+                        if let Err(e) = super::workspace::save(&folder, &spec) {
+                            eprintln!("Cannot reuse workspace for {}: {e:#}", job.id);
+                        }
+                        self.files.changed.store(true, Ordering::Relaxed);
+                    }
+                    let succeeded = gone.end.outcome == super::Outcome::Succeeded;
+                    let required = succeeded.then_some(spec.required);
+                    self.monitor.finish(&job.id, succeeded);
                     self.journal.finish(gone)?;
                     step("finished");
                     self.news.push_back((true, job.id.clone()));
@@ -375,7 +395,7 @@ impl Worker {
                     self.stopping.insert(job.id.clone(), self.containers.stop(&job.id, &End::failed(cause, why))?);
                 }
                 Ok(None) => {}
-                Err(error) => problem = Err(error.context(format!("cannot tell what became of job {}", job.id))),
+                Err(error) => problem = Err(error.context(format!("cannot determine the status of job {}", job.id))),
             }
         }
         Ok(problem)
@@ -460,7 +480,7 @@ impl Worker {
             stats: Box::new(stats),
         };
         let Reply::Work { accepting, idle, jobs, list, seen } = self.ask(&Request::Sync(sync), &[])? else {
-            bail!("unexpected answer")
+            bail!("unexpected server response to worker status report")
         };
         // A grant can fail. Apply every cancellation before processing any grants.
         for job in jobs.iter().filter(|job| job.canceled) {
@@ -523,9 +543,11 @@ impl Worker {
             let prepared = stage(&containers, &files, &mut server, &own, &stop, &observed)?;
             let mut stats = observed.lock().preparation.clone();
             stats.elapsed_ms = super::metrics::elapsed_ms(started);
+            stats.workspace_reuse = prepared.incremental;
             super::metrics::JobStats::save_preparation(&containers.job(&own.id), &stats);
             Ok(prepared)
         });
+        self.files.changed.store(true, Ordering::Relaxed);
         self.preparing.insert(job.id.clone(), Preparing { job: job.clone(), canceled, thread, progress });
         Ok(())
     }
@@ -535,7 +557,7 @@ impl Worker {
         let ready = self.preparing.iter().filter(|(_, preparing)| preparing.thread.is_finished());
         for id in ready.map(|(id, _)| id.clone()).collect::<Vec<_>>() {
             let Some(Preparing { job, canceled, thread, progress }) = self.preparing.remove(&id) else { continue };
-            let result = thread.join().unwrap_or_else(|_| Err(anyhow!("podly failed to prepare the job")));
+            let result = thread.join().unwrap_or_else(|_| Err(anyhow!("job preparation thread failed")));
             match result {
                 _ if canceled.load(Ordering::Relaxed) => self.refuse(&job, Cause::Canceled, "canceled")?,
                 Ok(prepared) => {
@@ -570,8 +592,8 @@ impl Worker {
             step("accepted");
             self.sent.extend([Stream::Stdout, Stream::Stderr].map(|stream| ((job.id.clone(), stream), 0)));
             self.news.push_back((true, job.id.clone()));
-            if let Some(reused) = prepared.incremental {
-                self.monitor.running.insert(job.id.clone(), (Instant::now(), reused));
+            if let Some(reuse) = prepared.incremental {
+                self.monitor.running.insert(job.id.clone(), (Instant::now(), reuse == super::workspace::Reuse::Reused));
             }
             match self.containers.launch(permit, prepared) {
                 Ok(child) => {
@@ -594,7 +616,9 @@ impl Worker {
         }
         let folder = self.containers.folder.clone();
         if almost_full(&folder)? {
-            self.files.make_room(|| almost_full(&folder))?;
+            if self.preparing.is_empty() {
+                self.files.make_room(|| almost_full(&folder))?;
+            }
             let result = self.remove_images(&folder);
             self.note(IMAGES, result);
             if almost_full(&folder)? {
@@ -605,7 +629,10 @@ impl Worker {
         }
         let full = almost_full(&folder)?;
         self.full = Some((Instant::now(), full));
-        self.note(DISK, if full { Err(anyhow!("almost full, so this worker takes no new jobs")) } else { Ok(()) });
+        self.note(
+            DISK,
+            if full { Err(anyhow!("low disk space. The worker has stopped accepting new jobs")) } else { Ok(()) },
+        );
         Ok(full)
     }
 
@@ -674,7 +701,7 @@ impl Worker {
         file.seek(SeekFrom::Start(from))?;
         file.take(PIECE).read_to_end(&mut bytes)?;
         let request = Request::Save { job: id.into(), stream, from };
-        let Reply::Saved(have) = self.ask(&request, &bytes)? else { bail!("unexpected answer") };
+        let Reply::Saved(have) = self.ask(&request, &bytes)? else { bail!("unexpected server response to log upload") };
         self.sent.insert(key, have);
         Ok(have >= length)
     }

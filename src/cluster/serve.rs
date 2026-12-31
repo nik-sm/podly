@@ -55,6 +55,9 @@ pub enum Request {
         skip: usize,
     },
     DefaultImage,
+    Images {
+        project: String,
+    },
     Image {
         id: String,
     },
@@ -105,7 +108,8 @@ pub enum Request {
         job: String,
     },
     Overview {
-        skip: usize,
+        /// Last submission number on the previous page, or zero.
+        skip: i64,
     },
     Workers,
     /// Same view as Workers, but require the server operator for local health checks.
@@ -117,8 +121,9 @@ pub enum Request {
     Sources {
         job: String,
     },
-    /// Only this job.
+    /// First job whose execution and delivery are over.
     First(Vec<String>),
+    /// Only this job.
     Look {
         job: String,
     },
@@ -148,7 +153,9 @@ pub enum Request {
     SetLimit {
         gb: u32,
     },
-    Invite,
+    Invite {
+        code: bool,
+    },
     Remove {
         name: String,
     },
@@ -237,13 +244,17 @@ impl FilePage {
 pub enum Reply {
     First(Option<String>),
     Preview {
+        image: Option<String>,
+        image_bytes: Option<u64>,
+        dependency_bytes: Option<u64>,
         pending: Option<super::after::Pending>,
         resolved_after: Vec<super::after::After>,
     },
     Submitted(Option<super::after::Pending>),
-    Previous(Option<String>),
+    Previous(super::workspace::Previous),
     Image(super::images::Image),
     ImageId(String),
+    Images(super::images::PublishedImages),
     Workers(Vec<Worker>),
     Storage {
         free: u64,
@@ -264,6 +275,7 @@ pub enum Reply {
     Done,
     Joined(String),
     Refused(String),
+    Code(String),
     /// The secret of an invitation, and where the server is.
     Invitation {
         secret: String,
@@ -301,6 +313,9 @@ pub enum Reply {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct History {
+    pub submitted_at: Option<i64>,
+    pub assigned_at: Option<i64>,
+    pub queue: Option<(usize, usize)>,
     pub finished_at: Option<i64>,
     pub replaced_by: Option<String>,
     pub resolved_after: Vec<super::after::After>,
@@ -362,7 +377,7 @@ pub fn call(server: &mut Membership, request: &Request, bytes: &[u8]) -> Result<
 pub fn have(server: &mut Membership, files: Vec<Content>) -> Result<Vec<u64>> {
     match call(server, &Request::Have(files), &[])?.0 {
         Reply::Have(sizes) => Ok(sizes),
-        _ => bail!("unexpected answer"),
+        _ => bail!("unexpected server response to file size query"),
     }
 }
 
@@ -481,7 +496,9 @@ impl Service {
     fn handle(self: &Arc<Self>, stream: TcpStream) -> Result<()> {
         let address = stream.peer_addr()?.ip();
         let Some(slot) = self.slot(address) else { return Ok(()) };
-        let mut caller = Caller::accept(stream, &self.key).with_context(|| format!("{address}"))?;
+        let Some(mut caller) = Caller::accept(stream, &self.key).with_context(|| format!("{address}"))? else {
+            return Ok(());
+        };
         let member = self.server.lock().member(&digest(caller.token.as_bytes()))?;
         // A stranger keeps the slot to the end.
         let _slot = member.is_none().then_some(slot);
@@ -506,9 +523,9 @@ impl Service {
     fn join(&self, token: &str, request: Request) -> Result<String> {
         let Request::Join { secret, name, volume } = request else {
             if matches!(request, Request::Sync(_)) {
-                bail!("this server does not know the worker. {}", super::REJOIN)
+                bail!("worker registration not found on this server. {}", super::REJOIN)
             }
-            bail!("this server does not know you. Ask for an invitation and join it")
+            bail!("unrecognized cluster credentials. Request a new invitation and run `podly cluster join`")
         };
         ensure!(token.len() == 64, "invalid token");
         Volume::check_registration(self.volume.as_ref(), volume.as_deref())?;
@@ -539,6 +556,7 @@ impl Service {
                 | Request::LogTail { .. }
                 | Request::Page { .. }
                 | Request::DefaultImage
+                | Request::Images { .. }
                 | Request::Resolve { .. }
                 | Request::Overview { .. }
                 | Request::Workers
@@ -563,15 +581,15 @@ impl Service {
                 | Request::Clean { .. }
                 | Request::CleanImages { .. }
                 | Request::SetLimit { .. }
-                | Request::Invite
+                | Request::Invite { .. }
                 | Request::Remove { .. } => member.role == Role::Admin,
             }
         };
-        ensure!(allowed, "only the machine of the server can do this. Other machines can look at jobs and run them");
+        ensure!(allowed, "run this command on the server host. Workers can inspect jobs and run assigned jobs");
         let mut reply = match request {
             Request::Previous { job } => {
                 let server = self.server.lock();
-                ensure!(server.had(member, &job)?, "not assigned to this worker");
+                ensure!(server.had(member, &job)?, "job {job} was not assigned to this worker");
                 Reply::Previous(server.reuse(&job)?)
             }
             Request::Storage => {
@@ -591,9 +609,9 @@ impl Service {
             Request::JobFiles { job, output, skip } => {
                 let manifest = {
                     let server = self.server.lock();
-                    let record = server.store().get(&job)?.context("unknown job")?;
+                    let record = server.store().get(&job)?.with_context(|| format!("unknown job {job}"))?;
                     let results = server.results(&job)?;
-                    ensure!(!results.as_ref().is_some_and(|r| r.list.is_none()), "files deleted");
+                    ensure!(!results.as_ref().is_some_and(|r| r.list.is_none()), "files for job {job} were deleted");
                     if output {
                         results.and_then(|r| r.list)
                     } else {
@@ -603,17 +621,21 @@ impl Service {
                 let tree = manifest.map(|list| self.files.tree(&list)).transpose()?;
                 Reply::JobFiles(tree.map(|tree| FilePage::new(tree, skip)))
             }
-            Request::Page { skip } => self.list(|server| {
-                let jobs = server.store.select(
+            Request::Page { skip } => self.list(project, |server| {
+                let mut jobs = server.store.select(
                     r#"WHERE (?1 IS NULL OR project=?1)
                        ORDER BY ("end" IS NOT NULL), (worker IS NULL AND "end" IS NULL),
                        CASE WHEN "end" IS NULL THEN coalesce((SELECT place FROM replacements WHERE new=jobs.id),rowid)
                             ELSE -(SELECT rowid FROM finished WHERE job=jobs.id) END LIMIT 51 OFFSET ?2"#,
                     rusqlite::params![project, i64::try_from(skip)?],
                 )?;
-                Self::page(jobs, skip)
+                let next = if super::store::page(&mut jobs) { skip + jobs.len() } else { skip };
+                Ok((jobs, i64::try_from(next)?))
             })?,
             Request::DefaultImage => Reply::ImageId(self.default_image.clone()),
+            Request::Images { project: requested } => {
+                Reply::Images(self.server.lock().published_images(project.unwrap_or(&requested), &self.default_image)?)
+            }
             Request::Image { id } => Reply::Image(self.export_image(&id)?),
             Request::Publish { name, image } => {
                 let _using = self.using.read();
@@ -680,7 +702,7 @@ impl Service {
             Request::Deliver { job, list, report } => self.deliver(member, job, list, report)?,
             Request::SetLimit { gb } => {
                 ensure!(self.volume.is_some(), "this cluster has no shared volume");
-                ensure!(gb > 0, "the limit must be positive");
+                ensure!(gb > 0, "shared-output-gb must be greater than zero");
                 self.server
                     .lock()
                     .store()
@@ -708,31 +730,35 @@ impl Service {
             Request::Cancel { job } => {
                 ensure!(
                     self.server.lock().cancel(&job)?,
-                    "job {job} does not exist, or it is over or canceled already"
+                    "cannot cancel job {job}. The job is unknown, finished or already canceled"
                 );
                 Reply::Done
             }
-            Request::Overview { skip } => self.list(|server| {
-                let jobs = server.overview(project)?;
-                Self::page(jobs.into_iter().skip(skip).collect(), skip)
-            })?,
+            Request::Overview { skip } => self.list(project, |server| server.overview(project, skip))?,
             Request::Workers | Request::Doctor => Reply::Workers(self.worker_list(&self.server.lock())?),
-            Request::List { seen } => self.list(|server| server.store().project_changes(seen, project))?,
+            Request::List { seen } => self.list(project, |server| server.store().project_changes(seen, project))?,
             Request::First(ids) => {
                 use rusqlite::OptionalExtension;
                 // One snapshot, including jobs that ended during the client’s poll.
                 let first = self.server.lock().store().0.query_row(
-                    "SELECT job FROM finished WHERE job IN (SELECT value FROM json_each(?)) ORDER BY at,job LIMIT 1",
+                    r#"SELECT f.job FROM finished f JOIN jobs j ON j.id=f.job
+                    WHERE f.job IN (SELECT value FROM json_each(?)) AND (
+                        EXISTS (SELECT 1 FROM results WHERE job=f.job)
+                        OR json_extract(j."end",'$.outcome')='not_started'
+                        OR (NOT EXISTS (SELECT 1 FROM members WHERE id=j.worker)
+                            AND NOT EXISTS (SELECT 1 FROM former_ids k JOIN members m ON m.id=k.current_id WHERE k.id=j.worker))
+                    ) ORDER BY f.at,f.job LIMIT 1"#,
                     [serde_json::to_string(&ids)?],|row|row.get(0)
                 ).optional()?;
                 Reply::First(first)
             }
-            Request::Look { job } => self.list(|server| {
-                let found = server.store().get(&job)?.with_context(|| format!("there is no job {job}"))?;
+            Request::Look { job } => self.list(project, |server| {
+                let found = server.store().get(&job)?.with_context(|| format!("unknown job {job}"))?;
                 Ok((vec![found], 0))
             })?,
             Request::Read { job, stream, from } => return Ok((Reply::Output, self.read(&job, stream, from)?)),
-            Request::Invite => {
+            Request::Invite { code: true } => Reply::Code(self.key.codes.issue(self.server.lock().invite()?)?),
+            Request::Invite { code: false } => {
                 Reply::Invitation { secret: self.server.lock().invite()?, addresses: self.addresses.clone() }
             }
             Request::Remove { name } => {
@@ -742,7 +768,7 @@ impl Service {
                 if let Some(report) = reports.get(&name) {
                     ensure!(
                         report.last.elapsed() >= ONLINE,
-                        "{name} is online. Run podly worker stop --wait on {name} to cancel jobs or podly worker stop --drain --wait to finish them. Wait {} seconds after the last report before removal",
+                        "{name} is online. On {name}, run podly worker stop --drain --wait to finish assigned jobs or podly worker stop --wait to cancel assigned jobs. Wait {} seconds after the last worker report before removal",
                         ONLINE.as_secs()
                     );
                 } else {
@@ -771,7 +797,7 @@ impl Service {
         ensure!(server == self.key.id, "job belongs to another server");
         super::check_id(&job)?;
         let _using = self.using.read();
-        let mut settings: Spec = serde_json::from_str(&spec).context("cannot understand the job")?;
+        let mut settings: Spec = serde_json::from_str(&spec).context("invalid job specification")?;
         settings.resources.check()?;
         settings.runtime.check()?;
         if settings.runtime.mounts.iter().any(|mount| mount.starts_with("shared")) {
@@ -793,14 +819,23 @@ impl Service {
             // An exact retry confirms the old submission, even after cleanup.
             // Never ask the client to upload the deleted files again.
             if let Some(original) = owner.store().get(&job)? {
-                ensure!(original.server == server, "there is another job {job}");
+                ensure!(original.server == server, "job ID {job} belongs to another server");
                 let prior: Spec = serde_json::from_str(&original.spec)?;
                 settings.image = settings.image.or(prior.image);
                 settings.shared_output_gb = prior.shared_output_gb;
-                ensure!(original.spec == serde_json::to_string(&settings)?, "there is another job {job}");
+                ensure!(
+                    original.spec == serde_json::to_string(&settings)?,
+                    "job ID {job} already belongs to a different submission"
+                );
                 if preview {
                     let resolved_after = owner.resolved_after(&original, &settings.after);
-                    return Ok(Reply::Preview { pending: None, resolved_after });
+                    return Ok(Reply::Preview {
+                        image_bytes: owner.image_bytes(settings.image.as_deref())?,
+                        dependency_bytes: None,
+                        image: settings.image,
+                        pending: None,
+                        resolved_after,
+                    });
                 }
                 return Ok(Reply::Submitted(None));
             }
@@ -841,6 +876,7 @@ impl Service {
         }
         let mut owner = self.server.lock();
         let mut pending = None;
+        let mut dependency_bytes = Some(0u64);
         if !settings.after.is_empty() {
             if !preview {
                 let tree = settings.input.as_ref().map(|c| self.files.tree(c)).transpose()?.unwrap_or_default();
@@ -855,11 +891,15 @@ impl Service {
                 {
                     ensure!(
                         result.report.delivery != Delivery::Lost,
-                        "the upstream files of {} were lost with the previous server",
+                        "the previous server received the results of job {}. The current server does not have those files",
                         upstream.id
                     );
-                    let list = result.list.context("the upstream files were deleted")?;
-                    dep.select(&upstream.id, &self.files.tree(&list)?, &mut Default::default())?;
+                    let list = result.list.context("the dependency's output files were deleted")?;
+                    let mut selected = Default::default();
+                    dep.select(&upstream.id, &self.files.tree(&list)?, &mut selected)?;
+                    dependency_bytes = dependency_bytes.and_then(|bytes| bytes.checked_add(selected.bytes()));
+                } else {
+                    dependency_bytes = None;
                 }
             }
         }
@@ -871,7 +911,13 @@ impl Service {
             for dep in &mut settings.after {
                 dep.job = owner.latest(&dep.job)?.id;
             }
-            return Ok(Reply::Preview { pending, resolved_after: settings.after });
+            return Ok(Reply::Preview {
+                image_bytes: owner.image_bytes(settings.image.as_deref())?,
+                dependency_bytes,
+                image: settings.image,
+                pending,
+                resolved_after: settings.after,
+            });
         }
         if let Some(old) = &settings.replaces {
             owner.replace(&server, &job, old, &settings)?;
@@ -883,8 +929,11 @@ impl Service {
     }
 
     fn clean(self: &Arc<Self>, job: String, dry_run: bool, shared: bool, remove_logs: bool) -> Result<Reply> {
-        let known = self.server.lock().store().get(&job)?.with_context(|| format!("there is no job {job}"))?;
-        ensure!(known.end.is_some(), "job {job} is not over. Cancel it first");
+        let known = self.server.lock().store().get(&job)?.with_context(|| format!("unknown job {job}"))?;
+        ensure!(
+            known.end.is_some(),
+            "job {job} has not finished. Wait for completion or cancel the job before cleanup"
+        );
         if shared {
             self.server.lock().check_cleanup(&known)?;
         }
@@ -973,7 +1022,7 @@ impl Service {
                 bytes: 0,
                 report: Report {
                     delivery: Delivery::Lost,
-                    problem: "the worker already returned these files to the previous server".into(),
+                    problem: "the worker sent the results to the previous server".into(),
                     ..Default::default()
                 },
             })?;
@@ -1057,7 +1106,7 @@ impl Service {
             if now.duration_since(since) < super::placement::GRACE
                 && let Some(key) = &key
                 && let Some(prior) = server.previous_build(key)?
-                && prior.end.is_some_and(|e| e.outcome == super::Outcome::Succeeded)
+                && prior.end.is_some_and(|end| end.keeps_workspace())
                 && let Some(id) = prior.worker
                 && let Some(owner) = server.member(&id)?
                 && serde_json::from_str::<Spec>(&prior.spec)?.image == spec.image
@@ -1129,7 +1178,7 @@ impl Service {
 
     fn output(&self, job: &str, stream: Stream) -> Result<PathBuf> {
         // Only an ID that is in the list becomes a path.
-        let job = self.server.lock().store().get(job)?.with_context(|| format!("there is no job {job}"))?;
+        let job = self.server.lock().store().get(job)?.with_context(|| format!("unknown job {job}"))?;
         Ok(self.outputs.join(format!("{}.{}", job.id, stream.file())))
     }
 
@@ -1149,7 +1198,7 @@ impl Service {
         let mut saved = have;
         if from == have && !bytes.is_empty() {
             saved += bytes.len() as u64;
-            ensure!(saved <= LONGEST_OUTPUT as u64, "the output is too long");
+            ensure!(saved <= LONGEST_OUTPUT as u64, "job log exceeds the {LONGEST_OUTPUT}-byte limit per stream");
             file.write_all(bytes)?;
         }
         // A worker can discard the local log after this acknowledgement.
@@ -1167,12 +1216,12 @@ impl Service {
         let path = self.output(job, stream)?;
         // Cleanup cannot unlink the log between the check and the open.
         let server = self.server.lock();
-        ensure!(!server.logs_deleted(job)?, "the logs of job {job} were deleted");
+        ensure!(!server.logs_deleted(job)?, "logs for job {job} were deleted");
         let mut bytes = Vec::new();
         let mut file = match File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(bytes),
-            Err(e) => return Err(e).context("cannot open the server log"),
+            Err(e) => return Err(e).context("cannot open the job log on the server"),
         };
         drop(server);
         file.seek(SeekFrom::Start(from))?;
@@ -1192,7 +1241,7 @@ impl Service {
         }
         let Some(tree) = self.files.complete(&list)? else { return Ok(Reply::Missing) };
         let (files, bytes) = (tree.files().count() as u64, tree.bytes());
-        let known = self.server.lock().store().get(&job)?.context("unknown job")?;
+        let known = self.server.lock().store().get(&job)?.with_context(|| format!("unknown job {job}"))?;
         let spec: Spec =
             serde_json::from_str(&known.spec).context("waiting for the worker to report the job settings")?;
         if !spec.project.is_empty() {
@@ -1292,18 +1341,8 @@ impl Service {
         Ok(workers)
     }
 
-    // An unchanged offset ends the list. A full page can contain fewer than
-    // 50 jobs when the serialized records reach the byte limit.
-    fn page(mut jobs: Vec<Job>, skip: usize) -> Result<(Vec<Job>, i64)> {
-        let total = jobs.len();
-        jobs.truncate(50);
-        super::store::shorten(&mut jobs);
-        let next = if jobs.len() < total { skip + jobs.len() } else { skip };
-        Ok((jobs, i64::try_from(next)?))
-    }
-
     // Select jobs and read their history and results under the same lock.
-    fn list(&self, select: impl FnOnce(&Server) -> Result<(Vec<Job>, i64)>) -> Result<Reply> {
+    fn list(&self, project: Option<&str>, select: impl FnOnce(&Server) -> Result<(Vec<Job>, i64)>) -> Result<Reply> {
         let server = self.server.lock();
         let (jobs, seen) = select(&server)?;
         let workers = self.worker_list(&server)?;
@@ -1311,15 +1350,34 @@ impl Service {
         let mut pending = HashMap::new();
         let mut history = HashMap::new();
         let mut builds = ActiveBuilds::default();
+        // Only count visible jobs that still need a grant, including blocked jobs.
+        let mut queue = HashMap::new();
+        if jobs.iter().any(|j| server.waits(j)) {
+            let mut waiting = server.store.0.prepare_cached(
+                r#"SELECT id FROM jobs WHERE "end" IS NULL AND worker IS NULL AND NOT canceled
+                   AND server=?1 AND (?2 IS NULL OR project=?2)
+                   ORDER BY coalesce((SELECT place FROM replacements WHERE new=jobs.id),rowid)"#,
+            )?;
+            for (index, id) in
+                waiting.query_map(rusqlite::params![server.id(), project], |r| r.get::<_, String>(0))?.enumerate()
+            {
+                queue.insert(id?, index + 1);
+            }
+        }
         let mut record = server.store.0.prepare_cached(
             r#"SELECT (SELECT at FROM finished WHERE job=?1),
               (SELECT new FROM replacements WHERE old=?1),
               CASE WHEN "end" IS NULL THEN coalesce((SELECT place FROM replacements WHERE new=?1),rowid)
-                   ELSE -(SELECT rowid FROM finished WHERE job=jobs.id) END FROM jobs WHERE id=?1"#,
+                   ELSE -(SELECT rowid FROM finished WHERE job=jobs.id) END,
+              (SELECT submitted FROM job_times WHERE job=?1), (SELECT assigned FROM job_times WHERE job=?1)
+              FROM jobs WHERE id=?1"#,
         )?;
         for job in &jobs {
             let mut info = record.query_row([&job.id], |r| {
                 Ok(History {
+                    submitted_at: r.get(3)?,
+                    assigned_at: r.get(4)?,
+                    queue: queue.get(&job.id).map(|&i| (i, queue.len())),
                     finished_at: r.get(0)?,
                     replaced_by: r.get(1)?,
                     position: r.get(2)?,
@@ -1328,6 +1386,12 @@ impl Service {
                     resolved_after: vec![],
                 })
             })?;
+            // A replacement server knows when it learned about a job, not
+            // when the original server accepted or assigned it.
+            if job.server != server.id() {
+                info.submitted_at = None;
+                info.assigned_at = None;
+            }
             info.invalidated = job.worker.is_some() && server.invalidated(&job.id)?;
             info.recovered = job.end.is_none() && job.server != server.id() && !server.lost(job)?;
             let spec = if job.spec.is_empty() { Spec::default() } else { serde_json::from_str(&job.spec)? };
@@ -1356,6 +1420,13 @@ impl Service {
 }
 
 impl Server {
+    // A dry run must never export an image just to estimate its size.
+    fn image_bytes(&self, id: Option<&str>) -> Result<Option<u64>> {
+        let Some(id) = id else { return Ok(Some(0)) };
+        let Some(image) = self.image(id)? else { return Ok(None) };
+        Ok(image.contents()?.iter().try_fold(0u64, |bytes, file| bytes.checked_add(file.size)))
+    }
+
     fn resolved_after(&self, job: &Job, requested: &[super::after::After]) -> Vec<super::after::After> {
         let mut resolved = requested.to_vec();
         for (index, dep) in resolved.iter_mut().enumerate() {

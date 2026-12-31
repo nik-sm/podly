@@ -92,7 +92,7 @@ def test(binary, options):
             submit = ["submit", "--ram-gb", "1", "--time-limit", "90s"]
             preview = subprocess.run([binary, "cluster", *submit, "--dry-run", "--gpus", "2", "--cmd", "true"],
                                      timeout=15, capture_output=True, text=True)
-            if preview.returncode != 1 or "insufficient matching GPUs" not in preview.stderr:
+            if preview.returncode != 1 or model not in preview.stderr or f"{mib} MiB" not in preview.stderr:
                 raise RuntimeError(f"Expected rejection of two GPUs. {preview.stdout}{preview.stderr}")
 
             # Hold the first GPU until a later CPU job has used the second CPU slot.

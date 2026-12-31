@@ -1,18 +1,21 @@
-//! Layout for the read-only dashboard. Clean server text before adding any
-//! terminal styles. Only the dashboard's own colors reach the terminal.
+//! Layout for the read-only dashboard. Only styles generated locally reach the terminal.
 use clap::builder::styling::AnsiColor;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{
-    charts::{Grid, meter},
+    charts::{Grid, Metric, meter},
+    text::wrap,
     *,
 };
 use crate::{
     cluster::metrics::Times,
-    output::{heading, hint, ink, state},
+    output::{color_enabled, heading, hint, ink, state},
 };
 
 pub(super) fn paint(color: AnsiColor, text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
     let style = ink(stdout(), color);
     format!("{style}{text}{style:#}")
 }
@@ -55,21 +58,6 @@ fn pad(line: &str, width: usize) -> String {
     let line = fit(line, width);
     let missing = width.saturating_sub(unstyled(&line).width());
     line + &" ".repeat(missing)
-}
-
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let (mut lines, mut line, mut used) = (Vec::new(), String::new(), 0);
-    for ch in plain(text).chars() {
-        let n = ch.width().unwrap_or(0);
-        if used > 0 && used + n > width {
-            lines.push(std::mem::take(&mut line));
-            used = 0;
-        }
-        used += n;
-        line.push(ch);
-    }
-    lines.push(line);
-    lines
 }
 
 fn framed(title: &str, rows: Vec<String>, width: usize, active: bool) -> Vec<String> {
@@ -139,10 +127,12 @@ fn header(data: &Data, opened: Option<&Item>, width: usize) -> String {
     path
 }
 
-fn storage(info: &Storage) -> String {
+fn storage(info: &Storage, width: usize) -> String {
     let pair = |label, value: &str| format!("{} {}", paint(AnsiColor::Cyan, label), plain(value));
-    let parts = [pair("Server", &info.server), pair("Shared", &info.shared), pair("Default", &info.image)];
-    parts.join("   ")
+    let parts =
+        [pair("Server disk", &info.server), pair("Shared volume", &info.shared), pair("Default image", &info.image)];
+    let row = parts.join("   ");
+    if unstyled(&row).width() <= width { row } else { parts.join(" ") }
 }
 
 fn highlighted(text: &str, width: usize) -> String {
@@ -234,8 +224,17 @@ fn capacity(w: &Worker, show_gpus: bool) -> (String, &'static str) {
     (text, if c.enforced { "enforced" } else { "accounting only" })
 }
 
+const USAGE: &str = "Usage includes all processes";
+const LIMITS: &str = " · ┊ = Podly limits";
+const GAPS: &str = "Gaps = no sample";
+
+fn has_offer(w: &Worker) -> bool {
+    Metric::Cpu.offer(w).is_some() || Metric::Ram.offer(w).is_some()
+}
+
 fn worker_table(workers: &[Worker], width: usize) -> Table {
-    const HEADERS: [&str; 9] = ["WORKER", "STATE", "CPU", "RAM", "GPU", "FREE", "LIMITS", "JOBS", "SEEN"];
+    const HEADERS: [&str; 9] =
+        ["WORKER", "STATE", "HOST CPU", "HOST RAM", "GPU AVG", "PODLY FREE / OFFERED", "LIMITS", "JOBS", "SEEN"];
     let gpu = workers.iter().any(|w| w.capacity.as_ref().is_some_and(|c| !c.devices.is_empty()));
     let mut rows: Vec<_> = workers
         .iter()
@@ -244,7 +243,7 @@ fn worker_table(workers: &[Worker], width: usize) -> Table {
             let seen = w.last_seen_secs.map_or_else(|| "-".into(), |s| format!("{} ago", format_duration(s)));
             [
                 plain(&w.name),
-                state(stdout(), &plain(worker_state(w))),
+                state(stdout(), &plain(w.display_state("ready"))),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -275,11 +274,11 @@ fn worker_table(workers: &[Worker], width: usize) -> Table {
     let sizes = [name, status, gauge, gauge, if gpu { gauge } else { 0 }, free, limits, jobs, seen];
     for (w, [_, _, cpu, ram, gpu, ..]) in workers.iter().zip(&mut rows) {
         let load = &w.stats.load;
-        *cpu = meter(load.cpu.filter(|_| w.online), bar);
-        *ram = meter(load.ram.filter(|_| w.online), bar);
+        *cpu = meter(load.cpu.filter(|_| w.online), bar, Metric::Cpu.offer(w));
+        *ram = meter(load.ram.filter(|_| w.online), bar, Metric::Ram.offer(w));
         let values = &load.gpu;
         let mean = values.values().map(|&v| usize::from(v)).sum::<usize>().checked_div(values.len());
-        *gpu = meter(mean.and_then(|v| u8::try_from(v).ok()).filter(|_| w.online), bar);
+        *gpu = meter(mean.and_then(|v| u8::try_from(v).ok()).filter(|_| w.online), bar, None);
     }
     table(HEADERS, rows, sizes)
 }
@@ -292,8 +291,8 @@ fn job_table(jobs: &[Line], width: usize) -> Table {
             let title = j.name.as_deref().or_else(|| j.details.as_ref().map(|s| s.script.as_str())).unwrap_or("");
             let results = j.results.as_ref().map(ResultsLine::text).unwrap_or_default();
             // The exit code has its own column. Keep any log warnings.
-            let reason = if j.exit_code.is_some() { &j.logs } else { &j.reason };
-            let text = Message::join(&[reason, &j.warning().into(), &results.into()], ", ");
+            let reason = if j.exit_code.is_some() { j.logs.clone() } else { j.compact_reason() };
+            let text = Message::join(&[&reason, &j.warning().into(), &results.into()], ", ");
             [
                 plain(&j.id),
                 plain(title),
@@ -315,7 +314,7 @@ fn job_table(jobs: &[Line], width: usize) -> Table {
 }
 
 impl Ui {
-    fn overview(&self, width: usize, height: usize) -> Vec<String> {
+    fn overview(&mut self, width: usize, height: usize) -> Vec<String> {
         let workers = &self.data.workers;
         let jobs = &self.data.jobs;
         if workers.is_empty() && jobs.is_empty() {
@@ -323,8 +322,8 @@ impl Ui {
                 vec!["Connecting to the server…".into()]
             } else {
                 vec![
-                    format!("No workers yet. Join with {}", hint("podly cluster join")),
-                    format!("No jobs yet. Submit one with {}", hint("podly cluster submit")),
+                    format!("No workers registered. Run {} on a worker", hint("podly cluster join")),
+                    format!("No jobs yet. Submit a job with {}", hint("podly cluster submit")),
                 ]
             };
         }
@@ -353,7 +352,9 @@ impl Ui {
                     if w.last_seen_secs.is_none() {
                         rows.push(dim("No report since server startup"));
                     }
-                    if let Some(id) = &w.reserved_for {
+                    if w.online
+                        && let Some(id) = &w.reserved_for
+                    {
                         rows.push(paint(AnsiColor::Yellow, &format!("Reserving for {}", plain(id))));
                     }
                     if expanded(w) {
@@ -362,11 +363,18 @@ impl Ui {
                     rows
                 })
                 .collect();
-            let title = if any_charts { "WORKERS   Gaps mean no reading" } else { "WORKERS" };
-            out = list(title, worker_table(workers, inside), details, selected_worker, 0, width, most);
+            let mut title = format!("WORKERS   {USAGE}");
+            if workers.iter().any(has_offer) {
+                title.push_str(LIMITS);
+            }
+            if any_charts {
+                title.push_str(&format!(" · {GAPS}"));
+            }
+            out = list(&title, worker_table(workers, inside), details, selected_worker, 0, width, most);
         }
         if !jobs.is_empty() {
             let room = height.saturating_sub(out.len() + EDGES);
+            self.page_height = room;
             let offset = self.data.view.page;
             let mut title = String::from("JOBS");
             if self.view.page != offset {
@@ -387,13 +395,16 @@ impl Ui {
             Details::Settings(fields) => facts(fields, width),
             Details::Error(error) => wrap(error, width).into_iter().map(|s| paint(AnsiColor::Yellow, &s)).collect(),
             Details::Files(page) if !page.entries.is_empty() => file_rows(page, width),
-            Details::Lines(lines) if !lines.is_empty() => lines.iter().flat_map(|s| wrap(s, width)).collect(),
+            Details::Log(log) if !log.is_empty() => text::log_rows(log, width, color_enabled(stdout())),
             _ => {
                 let message = match self.view.tab {
                     3 | 4 if self.view.files > 0 => "No more files",
                     3 => "No local inputs",
                     4 if matches!(self.data.details, Details::Files(_)) => "No result files",
-                    _ => "No data yet",
+                    4 => "Results unavailable",
+                    1 => "No stdout recorded",
+                    2 => "No stderr recorded",
+                    _ => "Job details unavailable",
                 };
                 vec![message.into()]
             }
@@ -406,7 +417,7 @@ impl Ui {
         }
         let mut lines = vec![header(&self.data, self.view.opened.as_ref(), width)];
         if let Some(info) = &self.data.storage {
-            lines.push(storage(info));
+            lines.push(storage(info, width));
         }
         let job = matches!(self.view.opened, Some(Item::Job(_)));
         let panel = match self.view.opened {
@@ -421,24 +432,24 @@ impl Ui {
             - usize::from(self.file_page().is_some())
             - 2 * usize::from(panel.is_some());
         let inside = if panel.is_some() { width - 4 } else { width };
+        self.page_height = room;
         let (body, keys) = match &self.view.opened {
             None => (
                 self.overview(width, room),
-                "↑↓ move   ←/Shift+Tab workers   →/Tab jobs   Enter details   Space charts   e all charts",
+                "↑↓  d/u half  PgUp/PgDn  ←/Shift+Tab workers  →/Tab jobs  Enter details  Space charts  e all",
             ),
             Some(Item::Worker(name)) => {
                 let body = match self.data.workers.iter().find(|w| &w.name == name) {
                     Some(w) => worker_detail(w, &self.history, inside, room),
                     None => vec![format!("{} is no longer listed", plain(name))],
                 };
-                (body, "↑↓ scroll   d/u half page   g/G start/end   Esc list")
+                (body, "↑↓ scroll  d/u half  PgUp/PgDn page  g/G start/end  Esc list")
             }
             Some(Item::Job(_)) => (
                 self.job(inside),
-                "←/Shift+Tab prev  →/Tab next  ↑↓ scroll  d/u half  g/G ends  PgUp/PgDn page  Esc list",
+                "←/Shift+Tab prev  →/Tab next  ↑↓ scroll  d/u half  PgUp/PgDn page  g/G ends  Esc list",
             ),
         };
-        self.page_height = room;
         self.last_offset = body.len().saturating_sub(room);
         let from = self.scroll.min(self.last_offset);
         if job {
@@ -486,7 +497,7 @@ impl Ui {
         }
         lines.resize(height - 1, String::new());
         lines.push(if self.error.is_empty() {
-            paint(AnsiColor::Cyan, &format!("q quit   {keys}"))
+            paint(AnsiColor::Cyan, &format!("q quit  {keys}"))
         } else {
             paint(AnsiColor::Yellow, &format!("q quit   Disconnected   {}", plain(&self.error)))
         });
@@ -538,17 +549,18 @@ fn times(t: &Times) -> String {
 }
 
 fn worker_detail(w: &Worker, history: &History, width: usize, room: usize) -> Vec<String> {
-    let status = state(stdout(), &plain(worker_state(w)));
+    let status = state(stdout(), &plain(w.display_state("ready")));
     let Some(age) = w.last_seen_secs else {
         return vec![format!("{status}   No report since server startup")];
     };
-    let mut out = vec![format!("{status}   Last contact {} ago   ·   Gaps mean no reading", format_duration(age))];
+    let offer = if has_offer(w) { LIMITS } else { "" };
+    let mut out = vec![format!("{status} · Seen {} ago · {USAGE}{offer} · {GAPS}", format_duration(age))];
     out.extend(Grid::new(std::iter::once(w), width, room / 2).panels(w, history, usize::MAX));
 
     let mut rows = vec![];
     if let Some(cap) = &w.capacity {
         let (free, limits) = capacity(w, true);
-        rows.push((if w.online { "Free" } else { "Free at last contact" }, free));
+        rows.push((if w.online { "Podly free / offered" } else { "Podly free at last contact" }, free));
         rows.push(("Limits", limits.into()));
         let scratch = match (cap.scratch_gb, w.free.as_ref().and_then(|f| f.left.scratch_gb)) {
             (Some(total), Some(left)) => format!("{left} GB free of {total} GB"),
@@ -570,7 +582,9 @@ fn worker_detail(w: &Worker, history: &History, width: usize, room: usize) -> Ve
     out.extend(facts(&rows, width));
 
     let mut activity = Vec::new();
-    if let Some(id) = &w.reserved_for {
+    if w.online
+        && let Some(id) = &w.reserved_for
+    {
         activity.push(("Reserving for", id.clone()));
     }
     for job in &w.open {
@@ -659,7 +673,7 @@ mod tests {
             for i in 0..15 {
                 let text = show(&mut ui, width, height);
                 assert!(text.contains(&format!("› oak{i:02}")) && text.contains("job0"), "{text}");
-                assert!(text.contains("╭─ CPU 50%") && text.contains("╭─ RAM 0%"), "{text}");
+                assert!(text.contains("╭─ Host CPU 50%") && text.contains("╭─ Host RAM 0%"), "{text}");
                 assert_eq!(text.matches('╭').count(), text.matches('╰').count(), "{text}");
                 ui.key(Key::Down, height);
             }
@@ -672,9 +686,191 @@ mod tests {
     }
 
     #[test]
+    fn the_storage_header_identifies_both_filesystems_and_the_image_at_minimum_width() {
+        let mut ui = Ui::default();
+        for (disk, volume, expected) in [
+            ((1_200_000_000_000, 2_000_000_000_000), "disabled", "0.8 / 2.0 TB used"),
+            ((2_000_000_000_000, 2_000_000_000_000), "no sample", "0 / 2.0 TB used"),
+            ((0, 3_000_000_000), "0.8 / 2.0 TB used", "3.0 / 3.0 GB used"),
+            ((998_999_001, 999_000_000), "999 bytes / 999 MB used", "999 bytes / 999 MB used"),
+        ] {
+            ui.refresh(Data {
+                storage: Some(Storage {
+                    server: space(disk),
+                    shared: volume.into(),
+                    image: short("sha256:fd967a964114f1a0"),
+                }),
+                ..Default::default()
+            });
+            let text = show(&mut ui, 100, 30);
+            let storage = text.lines().nth(1).unwrap();
+            assert!(storage.starts_with(&format!("Server disk {expected}")), "{storage}");
+            assert!(storage.contains(&format!("Shared volume {volume}")), "{storage}");
+            assert!(storage.ends_with("Default image fd967a964114"), "{storage}");
+        }
+    }
+
+    #[test]
+    fn overview_and_details_show_the_same_host_load_independent_of_reservations() {
+        let mut ui = Ui::default();
+        let mut oak = machine("oak", 2);
+        oak.free.as_mut().unwrap().left.cpus = 2;
+        oak.stats.load.gpu.insert(0, 20);
+        ui.refresh(Data { workers: vec![oak], ..Default::default() });
+        ui.key(Key::Expand, 30);
+        let overview = show(&mut ui, 100, 30);
+        assert!(overview.contains("GPU AVG") && overview.contains("60%"), "{overview}");
+        assert!(overview.contains("PODLY FREE / OFFERED"), "{overview}");
+        ui.key(Key::Open, 30);
+        let details = show(&mut ui, 100, 30);
+        assert!(details.contains("Podly free / offered"), "{details}");
+        for view in [overview, details] {
+            assert!(!view.contains(['┊', '┈']), "{view}");
+            for part in
+                ["Usage includes all processes", "Host CPU 50%", "Host RAM 0%", "GPU 0 20%", "GPU 1 100%", "2/8 CPU"]
+            {
+                assert!(view.contains(part), "{part}\n{view}");
+            }
+        }
+    }
+
+    #[test]
+    fn bars_and_charts_mark_the_worker_offer_on_the_host_scale() {
+        let mut w = machine("odin", 1);
+        let cap = w.capacity.as_mut().unwrap();
+        cap.cpus = 24;
+        cap.ram_gb = 48;
+        w.free = Some(cap.free());
+        w.stats.load.host_cpus = Some(32);
+        w.stats.load.host_ram_bytes = Some(60_000_000_000);
+        w.stats.load.cpu = Some(99);
+        w.stats.load.ram = Some(20);
+        assert_eq!(Metric::Cpu.offer(&w), Some(75));
+        assert_eq!(Metric::Ram.offer(&w), Some(80));
+        assert_eq!(Metric::Gpu(0).offer(&w), None);
+        let free = &mut w.free.as_mut().unwrap().left;
+        free.cpus = 2;
+        free.ram_gb = 0;
+
+        let mut ui = Ui::default();
+        ui.refresh(Data { workers: vec![w], ..Default::default() });
+        let list = show(&mut ui, 100, 30);
+        assert!(list.contains("┊ = Podly limits") && list.contains("2/24 CPU  0/48 GB"), "{list}");
+        let row = list.lines().find(|line| line.contains("› odin")).unwrap();
+        assert_eq!(row.matches(['┴', '┵', '┷']).count(), 2, "{row}");
+        for key in [Key::Expand, Key::Open] {
+            ui.key(key, 30);
+            let view = show(&mut ui, 100, 30);
+            assert!(view.contains("┊ = Podly limits"), "{view}");
+            assert!(view.contains("Host CPU 99% ┊ 75%"), "{view}");
+            assert!(view.contains("Host RAM 20% ┊ 80%"), "{view}");
+            assert!(view.contains("GPU 0 100%") && view.matches('‹').count() == 2, "{view}");
+        }
+    }
+
+    #[test]
+    fn one_row_charts_keep_the_offer_and_idle_samples_distinct() {
+        let mut w = machine("oak", 2);
+        w.stats.load.cpu = Some(0);
+        w.stats.load.host_cpus = Some(32);
+        w.stats.load.ram = Some(100);
+        w.stats.load.host_ram_bytes = Some(32_000_000_000);
+        let mut history = History::default();
+        history.record(std::slice::from_ref(&w), Instant::now());
+        let grid = Grid::new(std::iter::once(&w), 100, 3);
+        let lines: [String; 3] = grid.panels(&w, &history, 3).try_into().unwrap();
+        let [titles, bars, _] = lines.map(|line| unstyled(&line));
+        assert_eq!(titles.width(), 100);
+        assert!(titles.contains("Host CPU 0% ┊ 25%") && titles.contains("Host RAM 100% ┊ 100%"), "{titles}");
+        assert_eq!(bars.width(), 100);
+        assert!(bars.starts_with(&format!("›{}⢀‹›{}⢸‹│", "⠀".repeat(22), "⠀".repeat(22))), "{bars}");
+    }
+
+    #[test]
+    fn limit_markers_move_along_the_frame_without_changing_any_samples() {
+        let mut w = machine("oak", 0);
+        w.stats.load.cpu = Some(100);
+        w.stats.load.host_cpus = Some(32); // 25% CPU, 100% RAM
+        w.stats.load.host_ram_bytes = Some(32_000_000_000);
+        let mut history = History::default();
+        history.record(std::slice::from_ref(&w), Instant::now());
+        let grid = Grid::new(std::iter::once(&w), 100, 10);
+        let marked = grid.panels(&w, &history, 10);
+        w.stats.load.host_cpus = None;
+        w.stats.load.host_ram_bytes = None;
+        let plain = grid.panels(&w, &history, 10);
+        for row in 1..=8 {
+            let line = unstyled(&marked[row]);
+            assert_eq!(line.starts_with('›'), row == 6);
+            assert_eq!(line.ends_with('‹'), row == 1);
+            assert_eq!(line.replace(['›', '‹'], "│"), unstyled(&plain[row]));
+        }
+    }
+
+    #[test]
+    fn only_show_offers_with_a_valid_host_total_and_current_capacity() {
+        let mut w = machine("oak", 0);
+        w.stats.load.host_cpus = Some(0);
+        w.stats.load.host_ram_bytes = Some(31_000_000_000);
+        assert!(!has_offer(&w));
+        w.stats.load.host_cpus = Some(8);
+        assert_eq!(Metric::Cpu.offer(&w), Some(100));
+        assert_eq!(Metric::Ram.offer(&w), None);
+        w.online = false;
+        assert!(!has_offer(&w));
+        w.online = true;
+        w.capacity = None;
+        assert!(!has_offer(&w));
+    }
+
+    #[test]
+    fn a_bar_can_cross_the_offer_without_moving_the_marker() {
+        assert_eq!(unstyled(&meter(Some(50), 9, Some(75))), "━━━━╾─┴──  50%");
+        assert_eq!(unstyled(&meter(Some(70), 9, Some(75))), "━━━━━━┵──  70%");
+        assert_eq!(unstyled(&meter(Some(100), 9, Some(75))), "━━━━━━┷━━ 100%");
+        assert_eq!(unstyled(&meter(Some(0), 4, Some(100))), "───┴   0%");
+        assert_eq!(unstyled(&meter(Some(0), 4, Some(0))), "┴───   0%");
+        assert_eq!(unstyled(&meter(None, 4, Some(75))), "        -");
+    }
+
+    #[test]
+    fn worker_chart_legend_fits_with_a_long_status() {
+        let mut oak = machine("oak", 0);
+        oak.capacity = None;
+        oak.free = None;
+        oak.stats.state = "checking shared volume".into();
+        let mut ui = Ui::default();
+        ui.refresh(Data { workers: vec![oak], ..Default::default() });
+        ui.key(Key::Open, 30);
+        let details = show(&mut ui, 100, 30);
+        assert!(details.contains("checking shared volume") && details.contains(GAPS), "{details}");
+    }
+
+    #[test]
+    fn reservations_and_exclusive_jobs_can_overlap_with_free_cpus() {
+        let mut oak = machine("oak", 0);
+        oak.reserved = true;
+        assert_eq!(oak.display_state("ready"), "reserved");
+        oak.free
+            .as_mut()
+            .unwrap()
+            .hold(&crate::cluster::placement::Request { exclusive: true, ..Default::default() }, &[]);
+        let mut ui = Ui::default();
+        ui.refresh(Data { workers: vec![oak.clone()], ..Default::default() });
+        let text = show(&mut ui, 100, 30);
+        assert!(text.contains("exclusive + reserved") && text.contains("7/8 CPU"), "{text}");
+        ui.key(Key::Open, 30);
+        let detail = show(&mut ui, 100, 30);
+        assert!(detail.contains("exclusive + reserved") && detail.contains("7/8 CPU"), "{detail}");
+        oak.online = false;
+        assert_eq!(oak.display_state("ready"), "offline");
+    }
+
+    #[test]
     fn worker_capacity_transfers_and_missing_readings_are_distinct() {
         let mut ui = Ui::default();
         let mut oak = machine("oak", 2);
+        oak.reserved = true;
         oak.reserved_for = Some("batch".into());
         oak.stats.builds.fresh = Times { count: 3, total_ms: 90 };
         oak.stats.incoming.push(Incoming {
@@ -689,8 +885,8 @@ mod tests {
         elm.online = false;
         ui.refresh(Data {
             storage: Some(Storage {
-                server: "30 GB free of 50 GB".into(),
-                shared: "no reading".into(),
+                server: space((30_000_000_000, 50_000_000_000)),
+                shared: "no sample".into(),
                 image: "abcdef".into(),
             }),
             workers: vec![oak, elm],
@@ -699,15 +895,19 @@ mod tests {
         let text = show(&mut ui, 150, 40);
         for part in [
             "1/2 workers online",
-            "Server 30 GB free of 50 GB",
-            "Shared no reading",
-            "Default abcdef",
+            "Server disk 20 / 50 GB used",
+            "Shared volume no sample",
+            "Default image abcdef",
+            "HOST CPU",
+            "HOST RAM",
+            "FREE / OFFERED",
             "50%",
             "100%",
             "━",
             "8/8 CPU",
             "2/2 GPU",
             "accounting only",
+            "reserved",
             "Reserving for batch",
         ] {
             assert!(text.contains(part), "{part}\n{text}");
@@ -734,12 +934,14 @@ mod tests {
             let mut ui = Ui::default();
             ui.view.page = 50;
             ui.refresh(Data {
+                view: ui.view.clone(),
                 workers: vec![machine("oak", 0)],
                 jobs: vec![Line { id: "job".into(), ..Default::default() }],
                 ..Default::default()
             });
             let list = show(&mut ui, 100, 30);
             assert!(list.contains("←/Shift+Tab workers") && list.contains("→/Tab jobs"));
+            assert!(list.contains("d/u half  PgUp/PgDn") && list.ends_with("Space charts  e all"));
             ui.key(next, 30);
             assert_eq!(ui.selected, Some(Item::Job("job".into())));
             ui.key(prev, 30);
@@ -783,7 +985,7 @@ mod tests {
         });
         oak.moving.push(Moving { job: "test".into(), sent: 900, bytes: 1000, paused: false, bytes_per_sec: Some(50) });
         let line = Line { id: "build".into(), ..Default::default() };
-        let job = settings(&line, None, std::slice::from_ref(&oak)).unwrap();
+        let job = settings(&line, std::slice::from_ref(&oak)).unwrap();
         let text = unstyled(&facts(&job, 96).join("\n"));
         assert!(text.contains("Receiving inputs") && text.contains("3.0 MB/s   ~3s left"), "{text}");
         assert!(!text.contains("Sending results"));
@@ -832,6 +1034,15 @@ mod tests {
         assert_eq!(ui.view.files, 100);
         ui.key(Key::PageUp, 30);
         assert_eq!(ui.view.files, 0);
+        ui.refresh(Data { view: ui.view.clone(), details: page(), ..Default::default() });
+        ui.key(Key::HalfDown, 30);
+        assert_eq!(ui.view.files, 0);
+        ui.key(Key::Bottom, 30);
+        ui.key(Key::HalfDown, 30);
+        assert_eq!((ui.view.files, ui.scroll), (100, 0));
+        ui.refresh(Data { view: ui.view.clone(), details: page(), ..Default::default() });
+        ui.key(Key::HalfUp, 30);
+        assert_eq!((ui.view.files, ui.scroll), (0, usize::MAX));
     }
 
     #[test]
@@ -865,7 +1076,7 @@ mod tests {
         let mut ui = Ui::default();
         ui.view.opened = Some(Item::Job(line.id.clone()));
         ui.data.view = ui.view.clone();
-        ui.data.details = Details::Settings(settings(&line, None, &[]).unwrap());
+        ui.data.details = Details::Settings(settings(&line, &[]).unwrap());
         let text = show(&mut ui, 100, 30);
         for part in [
             "[Job]",
@@ -884,7 +1095,7 @@ mod tests {
     }
 
     #[test]
-    fn names_cannot_move_columns_or_hide_a_reason_and_logs_wrap_without_styling() {
+    fn names_cannot_move_columns_or_hide_a_reason_and_logs_cannot_clear_the_screen() {
         let mut ui = Ui::default();
         ui.refresh(Data {
             jobs: vec![Line {
@@ -902,9 +1113,9 @@ mod tests {
         ui.key(Key::Open, 30);
         ui.key(Key::Tab, 30);
         ui.data.view = ui.view.clone();
-        ui.data.details = Details::Lines(vec![format!("{}\x1b[2Jtail", "漢".repeat(51))]);
+        ui.data.details = Details::Log(format!("{}\x1b[2Jtail", "漢".repeat(51)));
         let lines = ui.draw(100, 30);
         assert!(lines.iter().any(|s| s == &"漢".repeat(50)));
-        assert!(lines.iter().any(|s| s == "漢 [2Jtail"));
+        assert!(lines.iter().any(|s| s == "漢tail"));
     }
 }

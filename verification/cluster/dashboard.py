@@ -41,9 +41,12 @@ with tempfile.TemporaryDirectory() as root:
         worker.stdin.close()
         until(lambda: "online" in cluster("workers"))
         Path("seed").write_text("test")
-        job = cluster("submit", "--input", "seed", "--name", "visible",
-                      "--cmd", r"printf '\033[2Jhello\n'; echo diagnostic >&2; cp input/seed output/done")
+        job = cluster("submit", "--input", "seed", "--name", "visible", "--cmd",
+                      r"printf '\033[2Jout: \033[31mhello\033[0m\n'; "
+                      r"printf 'err: \033[38;5;214mdiagnostic\n' >&2; cp input/seed output/done")
         cluster("collect", job)
+        assert cluster("logs", job) == "\x1b[2Jout: \x1b[31mhello\x1b[0m"
+        assert cluster("logs", job, "--stderr") == "err: \x1b[38;5;214mdiagnostic"
         dashboard = subprocess.Popen([binary, "cluster", "dashboard", "-n", "1"], stdin=slave, stdout=slave)
         processes.append(dashboard)
 
@@ -61,16 +64,18 @@ with tempfile.TemporaryDirectory() as root:
 
         view(b"", "100x30")
         termios.tcsetwinsize(slave, (30, 100))
-        view(b"", "visible", "←/Shift+Tab workers", "→/Tab jobs")
-        view(b" ", "╭─ RAM ")
-        view(b"\r", "Job images since start")
+        view(b"", "visible", "d/u half", "PgUp/PgDn", "Space charts  e all", "←/Shift+Tab workers", "→/Tab jobs", "Server disk", "used", "Shared volume disabled",
+             "Default image", "HOST CPU", "HOST RAM", "PODLY FREE / OFFERED", "┊ = Podly limits")
+        view(b" ", "Usage includes all processes", "┊ = Podly limits", "›", "‹", "╭─ Host CPU ", "╭─ Host RAM ")
+        view(b"\r", "d/u half", "PgUp/PgDn", "Usage includes all processes", "┊ = Podly limits", "›", "‹", "╭─ Host CPU ", "╭─ Host RAM ", "Podly free / offered",
+             "Job images since start")
         view(b"\x1b", "visible")
         view(b"\x1b[C\r", "Request ", "Preparation", "Execution", "Delivery", "Downloaded",
              "0 bytes   ·   0.0% of unique input bytes", "←/Shift+Tab prev", "→/Tab next", "Esc list")
         view(b"\x1b[D", "[Results]", "1 file", "4 bytes total", "4 bytes  done")
         view(b"\x1b[C", "[Job]", "Execution")
-        view(b"\t", "hello")
-        view(b"\t", "diagnostic")
+        view(b"\t", "out: hello")
+        view(b"\t", "err: diagnostic")
         view(b"\t", "[Local inputs]", "1 file", "4 bytes total", "4 bytes  input/seed")
         view(b"\t", "[Results]", "4 bytes  done")
         view(b"\x1b[Z", "[Local inputs]", "4 bytes  input/seed")
@@ -78,6 +83,18 @@ with tempfile.TemporaryDirectory() as root:
         view(b"", "99x30")
         termios.tcsetwinsize(slave, (30, 100))
         view(b"", "4 bytes  input/seed")
+        os.write(master, b"q")
+        assert dashboard.wait(timeout=3) == 0
+        assert termios.tcgetattr(slave) == settings
+
+        # Reopen with color. Even the unterminated style on stderr must reset before the footer.
+        dashboard = subprocess.Popen([binary, "cluster", "dashboard", "-n", "1"], stdin=slave, stdout=slave,
+                                     env={**os.environ, "NO_COLOR": ""})
+        processes.append(dashboard)
+        view(b"", "visible")
+        view(b"\x1b[C\r", "[Job]")
+        view(b"\t", "out: \x1b[31mhello\x1b[0m")
+        view(b"\t", "err: \x1b[38;5;214mdiagnostic\x1b[0m")
         Path("twin").write_text("test")
         cached = cluster("submit", "--input", "seed", "--input", "twin", "--name", "cached", "--cmd", "true")
         cluster("collect", cached)
@@ -90,6 +107,21 @@ with tempfile.TemporaryDirectory() as root:
         assert termios.tcgetattr(slave) == settings
         cluster("status", job)
         subprocess.run([binary, "worker", "stop", "--drain", "--wait"], check=True, timeout=10)
+
+        # The two completed jobs now follow a full page of queued jobs.
+        for _ in range(50):
+            last = cluster("submit", "--force", "--worker", "absent", "--cmd", "true")
+        termios.tcsetwinsize(slave, (30, 100))
+        dashboard = subprocess.Popen([binary, "cluster", "dashboard"], stdin=slave, stdout=slave)
+        processes.append(dashboard)
+        view(b"", "50 queued", "d/u half", "PgUp/PgDn")
+        view(b"G", f"› {last}")
+        for down, up in [(b"d", b"u"), (b"\x1b[6~", b"\x1b[5~")]:
+            view(down, "51–52", f"› {cached}")
+            view(up, f"› {last}")
+        os.write(master, b"q")
+        assert dashboard.wait(timeout=3) == 0
+        assert termios.tcgetattr(slave) == settings
     finally:
         for child in reversed(processes):
             child.terminate()

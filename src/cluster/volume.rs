@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::{Cause, End, check_id, secret};
 
 const MARKER: &str = ".podly-volume";
-pub(super) const TOO_LARGE: &str = "shared output exceeded its limit";
+pub(super) const TOO_LARGE: &str = "job exceeded the shared output limit";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Volume {
@@ -77,7 +77,7 @@ impl Volume {
     pub fn open(path: &Path) -> Result<Self> {
         let path = path.canonicalize()?;
         ensure!(
-            !path.to_str().context("shared path needs UTF-8")?.contains(':'),
+            !path.to_str().context("shared volume path must be UTF-8")?.contains(':'),
             "a shared path cannot contain a colon"
         );
         let id =
@@ -89,11 +89,17 @@ impl Volume {
     }
 
     fn check_at(&self, root: &Path) -> Result<()> {
-        ensure!(fs::read_to_string(root.join(MARKER))?.trim() == self.id, "wrong shared volume");
+        ensure!(
+            fs::read_to_string(root.join(MARKER))?.trim() == self.id,
+            "shared volume ID does not match the saved ID"
+        );
         for name in ["data", "output"] {
             let dir = root.join(name);
             ensure!(dir.symlink_metadata()?.is_dir(), "expected a directory at shared/{name}");
-            ensure!(fs::read_to_string(dir.join(MARKER))?.trim() == self.id, "wrong shared/{name} volume");
+            ensure!(
+                fs::read_to_string(dir.join(MARKER))?.trim() == self.id,
+                "shared/{name} volume ID does not match the root volume ID"
+            );
         }
         Ok(())
     }
@@ -101,7 +107,7 @@ impl Volume {
     pub fn check_registration(local: Option<&Self>, remote_id: Option<&str>) -> Result<()> {
         ensure!(
             local.map(|v| v.id.as_str()) == remote_id,
-            "shared volume mismatch. If the server uses shared storage, run podly cluster join --no-start --shared-data DIR on the stopped worker with the local path to that volume"
+            "shared volume mismatch. If the server uses shared storage, stop the worker and run podly cluster join --no-start --shared-data DIR. Use the local mount path for DIR"
         );
         Ok(())
     }
@@ -116,7 +122,7 @@ impl Volume {
 
     // Use the same open directory for the marker and the write. A detached
     // mount must never leave a new output directory on the underlying disk.
-    pub fn prepare(&self, job: &str, server: &str) -> Result<String> {
+    pub fn prepare(&self, job: &str, server: &str) -> Result<()> {
         check_id(job)?;
         let dir = File::open(&self.path)?;
         let root = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
@@ -126,7 +132,7 @@ impl Volume {
         // the server that created it outside both mounts.
         let owners = root.join(".podly-owners");
         fs::create_dir_all(&owners)?;
-        ensure!(owners.symlink_metadata()?.is_dir(), "invalid owners folder");
+        ensure!(owners.symlink_metadata()?.is_dir(), "invalid shared output ownership directory");
         let owner = self.owner(&root, job);
         // Preparation can repeat only before journal acceptance. Publish the
         // owner first, so an interrupted attempt never leaves an unmarked folder.
@@ -150,16 +156,7 @@ impl Volume {
         } else {
             fs::create_dir(&output).with_context(|| format!("cannot create shared output for {job}"))?;
         }
-        // Check the actual mounts inside the container before executing any job code.
-        Ok(format!(
-            "for marker in /shared/data/{MARKER} /shared/output/{MARKER}; do
-  read -r volume < \"$marker\" && [ \"$volume\" = '{}' ] || {{ echo 'wrong shared volume' >&2; exit 1; }}
-done
-unset marker volume
-[ /shared/output/{job} -ef /shared-output ] || {{ echo 'wrong shared output' >&2; exit 1; }}
-",
-            self.id
-        ))
+        Ok(())
     }
 
     pub fn clean(&self, job: &super::Job, dry_run: bool) -> Result<bool> {
@@ -187,8 +184,7 @@ unset marker volume
     pub fn mounts(&self, job: &str) -> [String; 4] {
         let path = self.path.display();
         [
-            // Require the volume-specific marker again when Podman creates
-            // the mounts, including for direct programs without a shell.
+            // Require the volume-specific marker again when Podman creates the mounts.
             format!("--volume={}:/job/.shared-owner:ro", self.owner(&self.path, job).display()),
             format!("--volume={path}/data:/shared/data:ro"),
             format!("--volume={path}/output:/shared/output:ro"),

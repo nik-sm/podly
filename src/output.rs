@@ -19,9 +19,13 @@ pub(crate) fn interactive(stream: impl IsTerminal) -> bool {
     stream.is_terminal() && std::env::var_os("TERM").as_deref() != Some("dumb".as_ref())
 }
 
-pub(crate) fn ink(stream: impl IsTerminal, color: AnsiColor) -> Style {
+pub(crate) fn color_enabled(stream: impl IsTerminal) -> bool {
     let plain = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-    if interactive(stream) && !plain { color.on_default() } else { Style::new() }
+    interactive(stream) && !plain
+}
+
+pub(crate) fn ink(stream: impl IsTerminal, color: AnsiColor) -> Style {
+    if color_enabled(stream) { color.on_default() } else { Style::new() }
 }
 
 /// The terminal's width and height, or None when stdout is redirected.
@@ -69,7 +73,15 @@ pub(crate) fn state(stream: impl IsTerminal, state: &str) -> String {
     let color = match state {
         "ready" | "online" | "succeeded" => AnsiColor::Green,
         "running" => AnsiColor::Cyan,
-        "queued" | "starting" | "waiting" | "draining" | "recovering" | "stopping" => AnsiColor::Yellow,
+        "queued"
+        | "starting"
+        | "waiting"
+        | "draining"
+        | "recovering"
+        | "stopping"
+        | "exclusive"
+        | "reserved"
+        | "exclusive + reserved" => AnsiColor::Yellow,
         "failed" | "lost" | "blocked" => AnsiColor::Red,
         "stopped" | "not started" | "registered" | "offline" => AnsiColor::BrightBlack,
         _ => return state.into(),
@@ -134,10 +146,13 @@ pub(crate) fn format_duration(secs: u64) -> String {
 /// Names and errors can contain anything that an agent, a job or a worker wrote.
 /// Keep escape sequences, line breaks and invisible characters that reverse
 /// the direction of text from changing what the screen shows.
+pub(crate) fn plain_char(c: char) -> char {
+    let turns = matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    if c.is_control() || turns { ' ' } else { c }
+}
+
 pub(crate) fn plain(text: impl Display) -> String {
-    let turns =
-        |c| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    text.to_string().replace(|c: char| c.is_control() || turns(c), " ")
+    text.to_string().chars().map(plain_char).collect()
 }
 
 pub(crate) fn plain_lines(text: &str) -> String {

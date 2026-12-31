@@ -99,7 +99,7 @@ fn enable_linger(state: &Path) -> Result<()> {
         return Ok(());
     }
     eprintln!(
-        "Enabling linger for your Linux account. The user service manager starts at boot and stays active after logout for all your user services."
+        "Enabling linger for this account. The systemd user manager will start at boot and keep user services running after logout."
     );
     change_linger("enable-linger")?;
     fs::write(state.join("cluster/enabled-linger"), [])?;
@@ -145,9 +145,9 @@ pub(super) fn install(state: &Path, unit: &str, args: &[&str], prepare: impl FnO
             && !ctl(&["show", "--property=ActiveState", "--value", unit])
                 .is_ok_and(|state| matches!(state.trim_ascii(), b"inactive" | b"failed"))
         {
-            return Err(
-                error.context(format!("Kept {unit} because it may be running. Check systemctl --user status {unit}"))
-            );
+            return Err(error.context(format!(
+                "could not confirm that {unit} stopped. Kept the unit file. Check systemctl --user status {unit}"
+            )));
         }
         if tried_enable && let Err(e) = ctl(&["disable", unit]) {
             eprintln!("Warning: {e:#}. Check systemctl --user is-enabled {unit}.");
@@ -158,7 +158,7 @@ pub(super) fn install(state: &Path, unit: &str, args: &[&str], prepare: impl FnO
     }
     if let Err(e) = enable_linger(state) {
         eprintln!(
-            "Warning: {e:#}. Boot and logout operation may be unavailable. Ask an administrator to run loginctl enable-linger for your account, for example sudo loginctl enable-linger \"$USER\"."
+            "Warning: {e:#}. User services may not start at boot or stay active after logout. Ask an administrator to run sudo loginctl enable-linger \"$USER\"."
         );
     }
     Ok(format!("Installed {unit}. Read logs with journalctl --user -u {unit}"))
@@ -202,7 +202,9 @@ pub(super) fn uninstall(state: &Path, disable_linger: bool) -> Result<()> {
         change_linger("disable-linger")?;
         fs::remove_file(marker)?;
     } else if marker.try_exists()? {
-        println!("Linger remains on. To undo Podly’s change, run podly cluster uninstall-services --disable-linger.");
+        println!(
+            "Linger remains enabled for this account. To disable linger, run podly cluster uninstall-services --disable-linger."
+        );
     }
     Ok(())
 }

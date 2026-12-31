@@ -25,50 +25,54 @@ impl Client {
         json: bool,
     ) -> Result<i32> {
         let deadline = timeout.map(|s| Instant::now() + Duration::from_secs(s.into()));
-        let error = match self.collect_until(id, folder, only, deadline, json) {
-            Ok(code) => return Ok(code),
-            Err(error) => error,
+        // Each successful lookup replaces this fallback. Never query again after a timeout.
+        let mut line = Line { id: id.into(), state: "error", ..Default::default() };
+        let code = match self.collect_until(&mut line, folder, only, deadline) {
+            Ok(code) => code,
+            Err(error) => {
+                let timed_out = deadline.is_some_and(|end| Instant::now() >= end);
+                line.error = Some(if timed_out {
+                    "Collection timed out. Podly did not cancel the job.".to_owned()
+                } else {
+                    format!("{error:#}")
+                });
+                if timed_out { 124 } else { 1 }
+            }
         };
-        let timed_out = deadline.is_some_and(|end| Instant::now() >= end);
-        let message =
-            if timed_out { "Collection timed out. The job is unchanged.".to_owned() } else { format!("{error:#}") };
         if json {
-            print_lines(&[Line::error(id, message)], true, true)?;
-        } else {
+            print_lines(&[line], true, true)?;
+        } else if let Some(message) = line.error {
             eprintln!("podly: {message}");
+        } else if line.collected.is_none() {
+            eprintln!("podly: job {id} {} ({})", line.state, line.compact_reason());
         }
-        Ok(if timed_out { 124 } else { 1 })
+        Ok(code)
     }
 
     fn collect_until(
         &mut self,
-        id: &str,
+        line: &mut Line,
         folder: &Path,
         only: &[String],
         deadline: Option<Instant>,
-        json: bool,
     ) -> Result<i32> {
         is_new(folder)?;
         let mut told = String::new();
-        let (results, line) = loop {
-            let (mut line, results) = self.lookup_until(id, deadline)?;
+        let results = loop {
+            let (status, results) = self.lookup_until(&line.id, deadline)?;
+            *line = status;
             line.details = None;
             if matches!(line.state, "blocked" | "lost" | "not started")
                 || (line.state == "failed" && line.results.is_none())
             {
-                let code = if line.state == "blocked" { 5 } else { 1 };
-                if json {
-                    print_lines(std::slice::from_ref(&line), true, true)?;
-                } else {
-                    eprintln!("podly: job {id} {}. {}", line.state, line.reason);
-                }
-                return Ok(code);
+                return Ok(if line.state == "blocked" { 5 } else { 1 });
             }
             if line.results.is_some()
                 && let Some(results) = results
             {
-                break (results, line);
+                break results;
             }
+            let id = &line.id;
             let state = line.results.as_ref().map(|results| results.state);
             ensure!(state != Some("lost"), "the results of job {id} are not on this server");
             // Only what is new, and no more than one line for each state.
@@ -85,17 +89,15 @@ impl Client {
             thread::sleep(deadline.map_or(pause, |end| end.saturating_duration_since(Instant::now()).min(pause)));
             ensure!(deadline.is_none_or(|end| Instant::now() < end), "collection timed out");
         };
+        let id = &line.id;
         ensure!(
             results.report.delivery != Delivery::Lost,
             "the results of job {id} are not on this server. {}",
             results.report.problem
         );
-        let list = results.list.with_context(|| format!("the files of job {id} are deleted"))?;
-        self.fetch(&list, folder, only, deadline)?;
+        let list = results.list.with_context(|| format!("result files for job {id} were deleted"))?;
+        line.collected = Some(self.fetch(&list, folder, only, deadline)?);
         let failed = line.state != "succeeded";
-        if json {
-            print_lines(std::slice::from_ref(&line), true, true)?;
-        }
         if line.invalidated {
             notice(format_args!("job {id}: {}", line.warning()));
         }
@@ -114,7 +116,13 @@ impl Client {
     }
 
     /// Get files from the server into a new folder, which appears when it is complete.
-    fn fetch(&mut self, list: &Content, folder: &Path, only: &[String], deadline: Option<Instant>) -> Result<()> {
+    fn fetch(
+        &mut self,
+        list: &Content,
+        folder: &Path,
+        only: &[String],
+        deadline: Option<Instant>,
+    ) -> Result<Collected> {
         let parent = folder.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
         fs::create_dir_all(parent)?;
         let new = tempfile::Builder::new().prefix(".podly-").tempdir_in(parent)?;
@@ -122,7 +130,7 @@ impl Client {
         let store = Files::open(&new.path().join("store"), false)?;
         let mut get = |wanted: Vec<(Content, u64)>| {
             let mut left = wanted.iter().map(|(content, _)| content.size).sum();
-            let mut progress = Progress::new("getting", left);
+            let mut progress = Progress::new("downloading", left);
             download(
                 wanted,
                 |parts| Ok(self.read_until(Request::Get(parts), deadline)?.1),
@@ -142,24 +150,29 @@ impl Client {
             let on_the_way: Vec<_> =
                 only.iter().map(|name| name.trim_start_matches("./").trim_end_matches('/')).collect();
             for &name in &on_the_way {
-                ensure!(
-                    tree.0.contains_key(name),
-                    "the job left no `{name}`{}",
-                    crate::cluster::after::output_hint(name)
-                );
+                ensure!(tree.0.contains_key(name), "no result at `{name}`{}", crate::cluster::after::output_hint(name));
             }
             tree.0.retain(|path, _| on_the_way.iter().any(|name| wanted(path, name) || wanted(name, path)));
         }
         // A worker made this list. Do not follow it out of the folder.
         let outside =
             |entry: (&String, &Entry)| matches!(entry.1, Entry::Link(target) if !stays_inside(entry.0, target));
-        ensure!(!tree.0.iter().any(outside), "the results have a link to something outside");
+        ensure!(
+            !tree.0.iter().any(outside),
+            "cannot verify that all symbolic links stay inside the destination directory"
+        );
         get(store.missing(tree.contents())?)?;
         let results = new.path().join("results");
         fs::create_dir(&results)?;
         store.move_out(&tree, &results)?;
+        let collected = Collected {
+            destination: folder.to_str().map(str::to_owned),
+            files: tree.files().count(),
+            bytes: tree.bytes(),
+        };
         ensure!(deadline.is_none_or(|end| Instant::now() < end), "collection timed out");
-        publish(&results, folder)
+        publish(&results, folder)?;
+        Ok(collected)
     }
 }
 

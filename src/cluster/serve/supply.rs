@@ -118,17 +118,8 @@ impl Real {
                 .execute_batch("DROP TRIGGER keep_jobs; DROP TRIGGER finish_insert; DROP TRIGGER finish_update")
                 .unwrap();
             let folder = dir.path().join(&key.id);
-            let source = dir.path().join("file");
-            fs::write(&source, "made").unwrap();
             let files = Files::open(&folder, false).unwrap();
-            let mut capture = super::super::files::Capture::default();
-            capture.add(vec![("file".into(), source)]).unwrap();
-            made = capture.save(&dir.path().join("list")).unwrap();
-            let mut upload = super::super::files::Upload::new(capture);
-            while !upload.is_done() {
-                upload.step(|parts, bytes| files.put(&parts, bytes)).unwrap();
-            }
-            Arc::new(Service {
+            let service = Arc::new(Service {
                 default_image: String::new(),
                 sweeping: Mutex::default(),
                 exporting: Mutex::default(),
@@ -145,7 +136,9 @@ impl Real {
                 initial_workers: Vec::new(),
                 started: Instant::now(),
                 strangers: Mutex::default(),
-            })
+            });
+            made = tests::store(&service, &[("file", "made")]);
+            service
         });
         Self { services, made, _dir: dir }
     }
@@ -154,7 +147,7 @@ impl Real {
         let service = &self.services[usize::from(world.lost)];
         service.workers.lock().clear();
         let mut server = service.server.lock();
-        for table in ["jobs"].iter().chain(&TABLES) {
+        for table in ["jobs", "job_times"].iter().chain(&TABLES) {
             server.store.0.prepare_cached(&format!("DELETE FROM {table}")).unwrap().execute([]).unwrap();
         }
         for job in &world.jobs {
@@ -216,7 +209,10 @@ fn text(world: &World, setup: &Setup) -> String {
             Some(end) if end.outcome == Outcome::Succeeded => "ok",
             Some(end) if end.outcome == Outcome::Failed => "failed",
             Some(end) if end.cause == Cause::Canceled => "canceled",
-            Some(_) => "replaced",
+            Some(end) => {
+                assert_eq!(end.cause, Cause::Replaced);
+                "replaced"
+            }
             None if job.worker.is_some() => "running",
             None => "queued",
         };

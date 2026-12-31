@@ -51,7 +51,11 @@ impl Runtime {
         }
         if let Some(Direct { program, args }) = &self.direct {
             if let Some(path) = program {
-                ensure!(path.starts_with('/') && !path.contains('\0'), "use an absolute path for --entrypoint");
+                // Keep the script's relative name in $0. Explicit entrypoints are absolute.
+                let script = path
+                    .strip_prefix("./input/")
+                    .is_some_and(|name| !matches!(name, "" | "." | "..") && !name.contains('/'));
+                ensure!((path.starts_with('/') || script) && !path.contains('\0'), "invalid job program path");
             }
             ensure!(args.iter().all(|a| !a.contains('\0')), "invalid argument");
         }

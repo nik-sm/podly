@@ -14,7 +14,7 @@ use std::{
         fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
     time::{Duration, SystemTime},
 };
@@ -134,7 +134,9 @@ fn in_parallel<T: Sync>(items: &[T], work: impl Fn(&T) -> Result<()> + Sync) -> 
     };
     thread::scope(|scope| {
         let threads: Vec<_> = (0..items.len().min(16)).map(|_| scope.spawn(some)).collect();
-        threads.into_iter().try_for_each(|thread| thread.join().map_err(|_| anyhow!("a thread failed"))?)
+        threads
+            .into_iter()
+            .try_for_each(|thread| thread.join().map_err(|_| anyhow!("file processing thread failed"))?)
     })
 }
 
@@ -164,6 +166,8 @@ pub struct Files {
     /// Committed files must survive a power failure. A cached copy can be
     /// checked and fetched again.
     durable: bool,
+    /// Skip a worker cache scan if no job has added files since the last one.
+    pub(super) changed: AtomicBool,
 }
 
 impl Files {
@@ -176,7 +180,7 @@ impl Files {
             }
         }
         File::open(folder)?.sync_all()?;
-        Ok(Self { folder: folder.into(), durable })
+        Ok(Self { folder: folder.into(), durable, changed: AtomicBool::new(true) })
     }
 
     fn place(&self, content: &Content) -> Result<PathBuf> {
@@ -223,11 +227,11 @@ impl Files {
             let (own, rest) = usize::try_from(part.length)
                 .ok()
                 .and_then(|length| bytes.split_at_checked(length))
-                .context("some bytes are missing")?;
+                .context("upload is shorter than the declared file parts")?;
             bytes = rest;
             work.push((part, own, AtomicUsize::new(0)));
         }
-        ensure!(bytes.is_empty(), "there are too many bytes");
+        ensure!(bytes.is_empty(), "upload exceeds the declared file parts by {} bytes", bytes.len());
         in_parallel(&work, |(part, bytes, have)| {
             have.store(usize::try_from(self.put_one(part, bytes, project)?)?, Ordering::Relaxed);
             Ok(())
@@ -264,7 +268,7 @@ impl Files {
             return Ok(have);
         };
         let now = have + bytes.len() as u64;
-        ensure!(now <= content.size, "{} is longer than it should be", content.hash);
+        ensure!(now <= content.size, "upload for {} exceeds the declared size of {} bytes", content.hash, content.size);
         file.write_all(bytes)?;
         if now < content.size {
             return Ok(now);
@@ -277,7 +281,7 @@ impl Files {
         };
         if found != *content {
             fs::remove_file(&new)?;
-            bail!("a file changed while it was sent");
+            bail!("uploaded file does not match the expected hash or size");
         }
         if self.durable {
             file.sync_all()?;
@@ -287,13 +291,17 @@ impl Files {
     }
 
     pub fn get(&self, parts: &[Part]) -> Result<Vec<u8>> {
-        ensure!(parts.iter().fold(0u64, |n, part| n.saturating_add(part.length)) <= PIECE, "this is too much at once");
+        ensure!(
+            parts.iter().fold(0u64, |n, part| n.saturating_add(part.length)) <= PIECE,
+            "download request exceeds the {PIECE}-byte limit"
+        );
         let mut bytes = Vec::new();
         for part in parts {
-            let mut file = File::open(self.place(&part.content)?).context("the server does not have this file")?;
+            let mut file =
+                File::open(self.place(&part.content)?).context("cannot open the requested file on the server")?;
             file.seek(SeekFrom::Start(part.from))?;
             let length = file.take(part.length).read_to_end(&mut bytes)?;
-            ensure!(length as u64 == part.length, "the file is shorter than that");
+            ensure!(length as u64 == part.length, "requested byte range extends past the end of the file");
         }
         Ok(bytes)
     }
@@ -315,11 +323,11 @@ impl Files {
     pub fn tree(&self, content: &Content) -> Result<Tree> {
         let mut bytes = Vec::new();
         let place = self.place(content)?;
-        if copy(File::open(&place).context("the list of files is missing")?, &mut bytes)? != *content {
+        if copy(File::open(&place).context("file manifest is missing")?, &mut bytes)? != *content {
             fs::remove_file(place)?;
-            bail!("the list of files was damaged");
+            bail!("file manifest failed verification");
         }
-        let tree: Tree = serde_json::from_slice(&bytes).context("cannot understand the list of files")?;
+        let tree: Tree = serde_json::from_slice(&bytes).context("invalid file manifest")?;
         tree.check()?;
         Ok(tree)
     }
@@ -432,12 +440,12 @@ impl Files {
         Ok(freed)
     }
 
-    /// Delete files that nobody used for an hour, the oldest first, until there is room.
+    /// Only called on the worker between preparations.
     pub fn make_room(&self, full: impl Fn() -> Result<bool>) -> Result<()> {
         let mut all = self.all()?;
         all.sort_by_key(|(_, _, age, _)| std::cmp::Reverse(*age));
-        for (_, path, age, _) in all {
-            if age < Duration::from_secs(3600) || !full()? {
+        for (_, path, _, _) in all {
+            if !full()? {
                 break;
             }
             fs::remove_file(path)?;
@@ -465,23 +473,36 @@ fn is_low(free: u64, all: u64) -> bool {
 
 /// Whether the disk of this folder is almost full.
 pub fn almost_full(folder: &Path) -> Result<bool> {
-    let (free, all) = space(folder)?;
-    Ok(is_low(free, all))
+    let disk = disk_space(folder)?;
+    Ok(is_low(disk.available, disk.total))
 }
 
+// Filesystem reservations reduce what Podly can write, but aren't used blocks.
 pub(super) fn space(folder: &Path) -> Result<(u64, u64)> {
+    let disk = disk_space(folder)?;
+    Ok((disk.free, disk.total))
+}
+
+struct DiskSpace {
+    available: u64,
+    free: u64,
+    total: u64,
+}
+
+fn disk_space(folder: &Path) -> Result<DiskSpace> {
     let path = CString::new(folder.as_os_str().as_bytes())?;
     let mut found = MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: both pointers are valid, and `found` is read only after success.
     #[allow(unsafe_code)]
     let found = unsafe {
         if libc::statvfs(path.as_ptr(), found.as_mut_ptr()) != 0 {
-            return Err(io::Error::last_os_error()).with_context(|| format!("cannot look at {}", folder.display()));
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("cannot read disk usage for {}", folder.display()));
         }
         found.assume_init()
     };
     let bytes = |blocks: u64| blocks.saturating_mul(found.f_frsize);
-    Ok((bytes(found.f_bavail), bytes(found.f_blocks)))
+    Ok(DiskSpace { available: bytes(found.f_bavail), free: bytes(found.f_bfree), total: bytes(found.f_blocks) })
 }
 
 /// Files on this machine that are to be sent, and where they are.
@@ -516,7 +537,7 @@ impl Capture {
             ensure!(*known == Entry::Folder, "{parent} is both a file and a folder");
         }
         let known = self.tree.0.entry(name.clone()).or_insert_with(|| entry.clone());
-        ensure!(*known == entry, "there are two files called {name}");
+        ensure!(*known == entry, "duplicate file path {name}");
         Ok(())
     }
 
@@ -549,6 +570,31 @@ impl Upload {
         Self { files, left, bytes }
     }
 
+    /// After retirement the job directory is disposable. Move complete files
+    /// into the worker cache atomically. A later unpack checks each digest.
+    pub(super) fn retain(&self, files: &Files, original: &Path, retired: &Path) {
+        for (content, path) in &self.files {
+            let Ok(relative) = path.strip_prefix(original) else { continue };
+            let from = retired.join(relative);
+            let Ok(place) = files.place(content) else { continue };
+            if place.exists() {
+                continue;
+            }
+            let Ok(meta) = from.symlink_metadata() else { continue };
+            // Never share a writable alias with another job.
+            if !meta.is_file() || meta.nlink() != 1 || meta.len() != content.size {
+                continue;
+            }
+            // Eviction uses cache recency, independent of the job's file timestamps.
+            if fs::set_permissions(&from, fs::Permissions::from_mode(0o600)).is_ok()
+                && File::open(&from).and_then(|f| f.set_modified(SystemTime::now())).is_ok()
+                && fs::rename(&from, place).is_ok()
+            {
+                files.changed.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// How much is still to be sent.
     pub fn missing(&self) -> u64 {
         self.left.iter().filter_map(|(place, sent)| Some(self.files.get(*place)?.0.size - sent)).sum()
@@ -563,7 +609,7 @@ impl Upload {
         let mut left = Vec::new();
         for (number, some) in self.files.chunks(TOGETHER).enumerate() {
             let sizes = have(some.iter().map(|(content, _)| content.clone()).collect())?;
-            ensure!(sizes.len() == some.len(), "unexpected answer");
+            ensure!(sizes.len() == some.len(), "server returned the wrong number of file sizes");
             for (place, ((content, _), have)) in some.iter().zip(sizes).enumerate() {
                 // The server only calls an empty file complete if it has it.
                 if have < content.size || content.size == 0 {
@@ -583,17 +629,17 @@ impl Upload {
             if room == 0 {
                 break;
             }
-            let (content, path) = self.files.get(*place).context("no such file")?;
+            let (content, path) = self.files.get(*place).context("invalid upload file index")?;
             let length = (content.size - sent).min(room);
             let mut file = File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
             file.seek(SeekFrom::Start(*sent))?;
             let read = file.take(length).read_to_end(&mut bytes)?;
-            ensure!(read as u64 == length, "{} changed while it was sent", path.display());
+            ensure!(read as u64 == length, "{} changed during upload", path.display());
             parts.push(Part { content: content.clone(), from: *sent, length });
         }
         let count = parts.len();
         let have = put(parts, &bytes)?;
-        ensure!(have.len() == count, "unexpected answer");
+        ensure!(have.len() == count, "server returned the wrong number of upload offsets");
         let tried = self.left.split_off(self.left.len() - count);
         for ((place, _), have) in tried.into_iter().rev().zip(have) {
             if self.files.get(place).is_some_and(|(content, _)| have < content.size) {
@@ -623,10 +669,12 @@ pub fn download(
             parts.push(Part { content: content.clone(), from: *have, length });
         }
         let bytes = get(parts.clone())?;
-        ensure!(bytes.len() as u64 == PIECE - room, "unexpected answer");
+        ensure!(bytes.len() as u64 == PIECE - room, "download size does not match the requested byte count");
         let mut rest = bytes.as_slice();
         for part in &parts {
-            let (own, more) = rest.split_at_checked(usize::try_from(part.length)?).context("unexpected answer")?;
+            let (own, more) = rest
+                .split_at_checked(usize::try_from(part.length)?)
+                .context("download ended within a requested file part")?;
             rest = more;
             take(part, own)?;
             left.pop();
@@ -722,13 +770,14 @@ pub fn results(folder: &Path) -> Result<Option<(Capture, Vec<String>)>> {
         } else if kind.is_symlink() {
             match fs::read_link(path)?.to_str() {
                 Some(target) if stays_inside(&name, target) => capture.insert(name, Entry::Link(target.into()))?,
-                _ => problems.push(format!("{name} is a link to something outside")),
+                Some(_) => problems.push(format!("cannot verify that symbolic link `{name}` stays inside output/")),
+                None => problems.push(format!("symbolic link {name} has a non-UTF-8 target")),
             }
         } else if kind.is_file() {
             make_readable(path, entry.metadata()?.mode())?;
             files.push((name, path.to_owned()));
         } else {
-            problems.push(format!("{name} is not a file"));
+            problems.push(format!("{name} is not a regular file"));
         }
     }
     capture.add(files)?;
@@ -740,6 +789,37 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
+
+    #[test]
+    fn only_private_regular_files_can_move_from_retired_results_into_the_cache() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let files = Files::open(&root.path().join("files"), false)?;
+        let job = root.path().join("jobs/one");
+        let retired = root.path().join("jobs/.retired-one");
+        fs::create_dir_all(&job)?;
+        for name in ["private", "linked", "symlink", "truncated"] {
+            fs::write(job.join(name), name)?;
+        }
+        let (capture, _) = results(&job)?.unwrap();
+        let upload = Upload::new(capture);
+        fs::rename(&job, &retired)?;
+        let other = root.path().join("other");
+        File::open(retired.join("private"))?.set_modified(SystemTime::UNIX_EPOCH)?;
+        fs::hard_link(retired.join("linked"), &other)?;
+        fs::remove_file(retired.join("symlink"))?;
+        std::os::unix::fs::symlink(&other, retired.join("symlink"))?;
+        fs::write(retired.join("truncated"), "")?;
+        files.changed.store(false, Ordering::Relaxed);
+        upload.retain(&files, &job, &retired);
+        assert!(files.changed.load(Ordering::Relaxed));
+        assert!(!retired.join("private").exists());
+        let cached = files.place(&content(b"private"))?;
+        assert_eq!(fs::read(&cached)?, b"private");
+        assert_eq!(cached.metadata()?.mode() & 0o777, 0o600);
+        assert!(cached.metadata()?.modified()? > SystemTime::UNIX_EPOCH);
+        assert_eq!(files.all()?.len(), 1);
+        Ok(())
+    }
 
     fn part(bytes: &[u8], from: u64, length: u64) -> Part {
         Part { content: content(bytes), from, length }
@@ -795,8 +875,8 @@ mod tests {
         // Bytes and parts must fit together.
         assert!(files.put(&[part(b"x", 0, 1)], b"xy").is_err() && files.put(&[part(b"x", 0, 1)], b"").is_err());
         let much = |length| Part { content: whole.clone(), from: 0, length };
-        assert!(files.get(&[much(PIECE), much(1)]).unwrap_err().to_string().contains("too much"));
-        assert!(files.get(&[much(u64::MAX), much(1)]).unwrap_err().to_string().contains("too much"));
+        assert!(files.get(&[much(PIECE), much(1)]).unwrap_err().to_string().contains("download request exceeds"));
+        assert!(files.get(&[much(u64::MAX), much(1)]).unwrap_err().to_string().contains("download request exceeds"));
     }
 
     #[test]
@@ -807,10 +887,16 @@ mod tests {
                 files.put(&[part(b"right text", 0, 4)], b"wron").unwrap();
             }
             let error = files.put(&[part(b"right text", from, bytes.len() as u64)], bytes.as_bytes()).unwrap_err();
-            assert!(error.to_string().contains("changed while it was sent"));
+            assert!(error.to_string().contains("does not match the expected hash or size"));
             assert_eq!(files.have(&content(b"right text")).unwrap(), 0, "the sender can start again");
         }
-        assert!(files.put(&[part(b"ab", 0, 3)], b"abc").unwrap_err().to_string().contains("longer"));
+        assert!(
+            files
+                .put(&[part(b"ab", 0, 3)], b"abc")
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds the declared size of 2 bytes")
+        );
         files.put(&[part(b"right text", 0, 10)], b"right text").unwrap();
         assert!(files.have(&Content { size: 9, ..content(b"right text") }).is_err());
         let long = "a".repeat(65);
@@ -950,6 +1036,17 @@ mod tests {
     }
 
     #[test]
+    fn a_non_utf8_link_target_reports_the_link_name_and_encoding_problem() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        symlink(OsStr::from_bytes(b"bad-\xff"), dir.path().join("report")).unwrap();
+        let (capture, problems) = results(dir.path()).unwrap().unwrap();
+        assert!(capture.tree.0.is_empty());
+        assert_eq!(problems, ["symbolic link report has a non-UTF-8 target"]);
+    }
+
+    #[test]
     fn a_folder_arrives_as_it_was() {
         let (dir, files) = store();
         let folder = dir.path().join("output");
@@ -967,7 +1064,10 @@ mod tests {
         drop(std::os::unix::net::UnixListener::bind(folder.join("socket")).unwrap());
 
         let (mut capture, problems) = results(&folder).unwrap().unwrap();
-        assert_eq!(problems, ["outside is a link to something outside", "socket is not a file"]);
+        assert_eq!(
+            problems,
+            ["cannot verify that symbolic link `outside` stays inside output/", "socket is not a regular file"]
+        );
         let list = capture.save(&dir.path().join("list")).unwrap();
         let sent = capture.tree.clone();
         assert_eq!((sent.contents().len(), sent.bytes()), (4, 4 + 4 + 7 + 6));
@@ -1119,7 +1219,7 @@ mod tests {
         let mut upload = Upload::new(sources());
         fs::write(&path, "short").unwrap();
         upload.left.retain(|(place, _)| *place == 0);
-        assert!(upload.step(|_, _| Ok(vec![])).unwrap_err().to_string().contains("changed while it was sent"));
+        assert!(upload.step(|_, _| Ok(vec![])).unwrap_err().to_string().contains("changed during upload"));
     }
 
     #[test]
@@ -1179,7 +1279,7 @@ mod tests {
         files.make_room(|| Ok(count.fetch_add(1, Ordering::Relaxed) < 2)).unwrap();
         assert_eq!(left(&["a", "b", "shared", "c", "new"]), [false, false, true, true, true]);
         files.make_room(|| Ok(true)).unwrap();
-        assert_eq!(left(&["shared", "c", "new"]), [false, true, true], "somebody may be using these");
+        assert_eq!(left(&["shared", "c", "new"]), [false, false, false]);
     }
 
     #[test]
@@ -1190,8 +1290,13 @@ mod tests {
         {
             assert_eq!(is_low(free * gb, all * gb), low, "{free} of {all}");
         }
-        assert!(almost_full(Path::new("/no/such/folder")).is_err());
         let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        assert!(almost_full(&missing).is_err());
+        assert!(space(&missing).is_err());
+        let (free, total) = space(dir.path()).unwrap();
+        assert_eq!(total, disk_space(dir.path()).unwrap().total);
+        assert!(free <= total);
         almost_full(dir.path()).unwrap();
     }
 }

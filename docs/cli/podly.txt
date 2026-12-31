@@ -1,21 +1,25 @@
 Sandbox:
-  podly run                Start or re-enter this folder's sandbox
+  podly run                Start or re-enter the sandbox for the current folder
   podly tmp -- CMD         Run one command in a disposable sandbox
-  podly allow HOST         Let the running sandbox reach another site
-  podly stop               Stop this folder's sandbox
-  podly ls, attach         List running sandboxes, or enter one by name
-  podly init, info         Create this folder's settings, or show them
-  podly build, images      Rebuild images, or copy them to an offline host
+  podly allow HOST         Allow the running sandbox to reach HOST
+  podly stop               Stop the sandbox for the current folder
+  podly ls                 List running sandboxes
+  podly attach NAME        Enter a running sandbox by name
+  podly init               Create project settings in .podly/
+  podly info               Show running settings or project configuration
+  podly build              Rebuild the base, proxy and project images
+  podly images             Export or import images for offline use
 
 Jobs (Linux):
+  podly cluster guide      Read the job guide and examples offline
   podly cluster init       Start the server in the foreground
   podly cluster join       Register and start a worker
   podly worker start       Restart a registered worker
   podly run --cluster      Give an agent access to project jobs
-  podly cluster submit     Queue a command
+  podly cluster submit -   Read Bash commands from standard input
   podly cluster dashboard  Inspect workers and jobs
 
 More information:
-  podly COMMAND --help     Options and examples of one command
+  podly COMMAND --help     Show options and examples for COMMAND
   podly commands           List every command
-  podly commands --json    Describe every command and option, for scripts and agents
+  podly commands --json    List commands, arguments and options as JSON

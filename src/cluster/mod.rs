@@ -85,6 +85,8 @@ pub enum Cause {
     /// The command ended by itself, with this exit code.
     Exited(i32),
     Canceled,
+    /// The server replaced this job while it was queued.
+    Replaced,
     TimedOut,
     /// The command succeeded without a file that it had promised.
     MissingOutput,
@@ -99,6 +101,7 @@ impl Cause {
         match self {
             Self::Exited(_) => "exited",
             Self::Canceled => "canceled",
+            Self::Replaced => "replaced",
             Self::TimedOut => "timed_out",
             Self::MissingOutput => "missing_output",
             Self::MissingDependency => "missing_dependency",
@@ -183,7 +186,7 @@ impl Job {
             && (self.spec == news.spec || self.spec.is_empty() || news.spec.is_empty());
         ensure!(
             same && agree(self.worker.as_ref(), news.worker.as_ref()) && agree(self.end.as_ref(), news.end.as_ref()),
-            "two records of job {} contradict each other. {OLD_COPY}",
+            "conflicting records for job {}. {OLD_COPY}",
             self.id
         );
         if self.spec.is_empty() {
@@ -205,12 +208,13 @@ impl Job {
     }
 }
 
-const REJOIN: &str = "After removal the server cannot confirm a drain. Press Ctrl-C in the foreground worker terminal. \
+const REJOIN: &str = "The server cannot confirm a drain for a removed worker. Press Ctrl-C in the foreground worker terminal. \
     Running jobs continue. For a service, let jobs finish before running systemctl --user stop podly-worker.service. \
-    Use a new invitation and the original PODLY_STATE_DIR with podly cluster join --no-start, then run podly worker start";
+    With the original PODLY_STATE_DIR, run podly cluster join --no-start with a new invitation, then run podly worker start";
 
 /// The one thing that can break the rules from outside.
-const OLD_COPY: &str = "The folder of a server or worker was restored from a copy, or is used twice";
+const OLD_COPY: &str =
+    "A server or worker state directory may have been restored from a copy or shared between instances";
 
 fn agree<T: PartialEq>(a: Option<&T>, b: Option<&T>) -> bool {
     a.is_none() || b.is_none() || a == b
@@ -219,7 +223,10 @@ fn agree<T: PartialEq>(a: Option<&T>, b: Option<&T>) -> bool {
 /// A job ID becomes part of paths and container names, on every machine.
 fn check_id(id: &str) -> Result<()> {
     let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
-    ensure!((1..=64).contains(&id.len()) && id.bytes().all(plain) && !id.starts_with('-'), "invalid job ID");
+    ensure!(
+        (1..=64).contains(&id.len()) && id.bytes().all(plain) && !id.starts_with('-'),
+        "invalid job ID. Use 1 to 64 lowercase ASCII letters, digits or hyphens. The first character cannot be a hyphen"
+    );
     Ok(())
 }
 
@@ -235,7 +242,7 @@ fn hex(bytes: &[u8]) -> String {
 /// A secret that nobody can guess.
 pub fn secret() -> Result<String> {
     let mut bytes = [0; 32];
-    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no random numbers: {e}"))?;
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("cannot generate a random token: {e}"))?;
     Ok(hex(&bytes))
 }
 

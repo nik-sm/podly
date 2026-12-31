@@ -30,6 +30,7 @@ impl Service {
             Request::Storage
             | Request::Page { .. }
             | Request::DefaultImage
+            | Request::Images { .. }
             | Request::Resolve { .. }
             | Request::Publish { .. }
             | Request::OlderThan { .. }
@@ -69,7 +70,7 @@ impl Service {
                     owns(&dep.job)?;
                 }
             }
-            _ => bail!("this command needs the operator on the host"),
+            _ => bail!("run this command on the server host, outside the sandbox"),
         }
         Ok(())
     }

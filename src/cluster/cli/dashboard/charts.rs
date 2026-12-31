@@ -29,13 +29,30 @@ impl History {
 }
 
 #[derive(Clone, Copy)]
-enum Metric {
+pub(super) enum Metric {
     Cpu,
     Ram,
     Gpu(u32),
 }
 
 impl Metric {
+    /// The worker's offer as a percentage of the host, independent of current
+    /// reservations. Each GPU is offered as a whole device.
+    pub(super) fn offer(self, w: &Worker) -> Option<u8> {
+        let capacity = w.capacity.as_ref().filter(|_| w.online)?;
+        let load = &w.stats.load;
+        let (offered, total) = match self {
+            Self::Cpu => (u64::from(capacity.cpus), u64::from(load.host_cpus?)),
+            Self::Ram => (u64::from(capacity.ram_gb) * 1_000_000_000, load.host_ram_bytes?),
+            Self::Gpu(_) => return None,
+        };
+        if offered == 0 || offered > total {
+            return None;
+        }
+        let total = u128::from(total);
+        u8::try_from((u128::from(offered) * 100 + total / 2) / total).ok()
+    }
+
     fn read(self, load: &Load) -> Option<u8> {
         match self {
             Self::Cpu => load.cpu,
@@ -103,34 +120,55 @@ impl Grid {
     fn panel(&self, w: &Worker, samples: Option<&Samples>, metric: Metric, width: usize) -> Vec<String> {
         let inside = width.saturating_sub(2);
         let label = match metric {
-            Metric::Cpu => "CPU".into(),
-            Metric::Ram => "RAM".into(),
+            Metric::Cpu => "Host CPU".into(),
+            Metric::Ram => "Host RAM".into(),
             Metric::Gpu(id) => format!("GPU {id}"),
         };
         let reading = metric.read(&w.stats.load).filter(|_| w.online);
         let percent = reading.map_or_else(|| "-".into(), |p| gradient(usize::from(p), &format!("{p}%")));
-        let rule =
-            "─".repeat(inside.saturating_sub(label.width() + reading.map_or(1, |p| p.to_string().len() + 1) + 4));
-        let mut out =
-            vec![format!("{} {} {percent} {}", dim("╭─"), paint(AnsiColor::Cyan, &label), dim(&format!("{rule}╮")))];
+        let offer = metric.offer(w);
+        let reference = match offer {
+            Some(0) => " ┊ <1%".into(),
+            Some(p) => format!(" ┊ {p}%"),
+            None => String::new(),
+        };
+        let used = label.width() + reading.map_or(1, |p| p.to_string().len() + 1) + reference.width() + 4;
+        let rule = "─".repeat(inside.saturating_sub(used));
+        let mut out = vec![format!(
+            "{} {} {percent}{} {}",
+            dim("╭─"),
+            paint(AnsiColor::Cyan, &label),
+            paint(AnsiColor::Cyan, &reference),
+            dim(&format!("{rule}╮"))
+        )];
         let axis = self.height >= 3;
         let cells = inside.saturating_sub(if axis { 4 } else { 0 });
         let values = metric.plot(samples, self.now, cells * 2);
+        let guide = offer.map(|p| position(p, self.height - 1));
         for row in (0..self.height).rev() {
             let label = match row {
                 _ if !axis => "",
                 0 => "  0 ",
                 _ if row == self.height - 1 => "100 ",
-                _ if row == self.height / 2 => " 50 ",
+                _ if row * 2 + 1 == self.height => " 50 ",
                 _ => "    ",
             };
             let bars: String = values.chunks(2).map(|pair| dots(pair, row, self.height)).collect();
             let line = gradient((row + 1) * 100 / self.height, &bars);
-            out.push(format!("{}{line}{}", dim(&format!("│{label}")), dim("│")));
+            let (left, right) = if guide == Some(row) {
+                (paint(AnsiColor::Cyan, "›"), paint(AnsiColor::Cyan, "‹"))
+            } else {
+                (dim("│"), dim("│"))
+            };
+            out.push(format!("{left}{}{line}{right}", dim(label)));
         }
         out.push(dim(&format!("╰─ 10m ago {} now ─╯", "─".repeat(inside.saturating_sub(16)))));
         out
     }
+}
+
+fn position(percent: u8, steps: usize) -> usize {
+    (usize::from(percent.min(100)) * steps + 50) / 100
 }
 
 fn dots(pair: &[Option<u8>], row: usize, height: usize) -> char {
@@ -145,13 +183,31 @@ fn dots(pair: &[Option<u8>], row: usize, height: usize) -> char {
 }
 
 /// A half-cell step keeps small loads visible even in a narrow table.
-pub(super) fn meter(percent: Option<u8>, width: usize) -> String {
+pub(super) fn meter(percent: Option<u8>, width: usize, offer: Option<u8>) -> String {
     let Some(percent) = percent else { return format!("{:>width$}", "-", width = width + 5) };
-    let halves = (usize::from(percent.min(100)) * width * 2).div_ceil(100);
-    let half = if halves % 2 == 1 { "╾" } else { "" };
-    let load = gradient(usize::from(percent), &("━".repeat(halves / 2) + half));
-    let track = dim(&"─".repeat(width - halves.div_ceil(2)));
-    format!("{load}{track} {percent:>3}%")
+    let offer = offer.filter(|_| width > 1);
+    let filled = (usize::from(percent.min(100)) * width * 2).div_ceil(100);
+    let segment = |start: usize, end: usize| {
+        let halves = filled.saturating_sub(start * 2).min((end - start) * 2);
+        let half = if halves % 2 == 1 { "╾" } else { "" };
+        let load = gradient(usize::from(percent), &("━".repeat(halves / 2) + half));
+        let track = dim(&"─".repeat(end - start - halves.div_ceil(2)));
+        load + &track
+    };
+    let bar = match offer {
+        Some(p) => {
+            // The tick preserves both halves of the bar underneath it.
+            let at = position(p, width - 1);
+            let tick = match filled.saturating_sub(at * 2) {
+                0 => "┴",
+                1 => "┵",
+                _ => "┷",
+            };
+            segment(0, at) + &paint(AnsiColor::Cyan, tick) + &segment(at + 1, width)
+        }
+        None => segment(0, width),
+    };
+    format!("{bar} {percent:>3}%")
 }
 
 fn gradient(percent: usize, text: &str) -> String {

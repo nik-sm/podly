@@ -17,7 +17,8 @@ use super::{
     Cause, Delivery, Job, Journal, Membership, Message, Outcome, Report, Results, Server, container,
     container::{Spec, Stream},
     files::{Capture, Content, Entry, Files, Upload, download, stays_inside},
-    link::ask,
+    link::{Invitation, ask, pairing},
+    metrics::Incoming,
     names, secret,
     serve::{Reply, Request, Worker, call, have, serve},
     sources,
@@ -30,22 +31,30 @@ use crate::{
 
 #[derive(Debug, clap::Subcommand)]
 pub enum ClusterCommand {
-    /// Check the server host. Run podly worker doctor on each worker to test the saved job settings.
+    /// Check the server host. Run podly worker doctor on each worker to test the saved worker settings.
     Doctor {
         /// Print JSON
         #[arg(long)]
         json: bool,
     },
-    /// Build an image inside podly run --cluster. Workers fetch missing layers on demand.
+    /// List the cluster default and this project's published image names and IDs
+    ///
+    /// Submit with --image NAME or --image sha256:ID. Omit --image for the default.
+    Images {
+        /// Print the default ID and a map of names to IDs
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build an image in a sandbox started with podly run --cluster. Workers fetch missing layers on demand.
     ///
     /// Use --image to publish, --output to export files, or both.
     /// Podly prints the immutable ID after the server confirms publication.
-    /// A local build failure leaves the name unchanged. If the server reply
-    /// is lost, publication is uncertain. Builds use the sandbox network
-    /// allowlist. Jobs run offline.
+    /// A failed local build leaves the image name unchanged. If the server reply
+    /// is lost, the name may already point to the new image. FROM uses the sandbox's
+    /// Podman store or an allowed registry. Jobs run offline.
     #[command(after_help = "Examples inside the sandbox:
   image_id=$(podly cluster build --image game game-image)
-  podly cluster submit --image \"$image_id\" --image-entrypoint --wait
+  podly cluster submit --image \"$image_id\" --entrypoint default --wait
   podly cluster build --target files --output type=local,dest=./export game-image")]
     #[command(group(clap::ArgGroup::new("destination").required(true).multiple(true).args(["image", "output"])))]
     Build {
@@ -55,7 +64,7 @@ pub enum ClusterCommand {
         /// Build only up to this Containerfile stage
         #[arg(long)]
         target: Option<String>,
-        /// Export the selected stage to a local folder inside the sandbox
+        /// Export the selected stage to a local folder inside the sandbox. Report the destination on stderr.
         #[arg(long, value_name = "type=local,dest=DIR")]
         output: Option<String>,
         /// Containerfile relative to the build context
@@ -84,7 +93,7 @@ pub enum ClusterCommand {
         /// Local image to pin for jobs without --image
         #[arg(long, default_value = "localhost/podly-base")]
         image: String,
-        /// Address and port for the other machines
+        /// Local address and TCP port for worker connections
         #[arg(long, value_name = "ADDRESS", default_value = "0.0.0.0:7312")]
         listen: String,
         /// Use an existing shared folder on every machine. Podly remembers the path.
@@ -93,22 +102,28 @@ pub enum ClusterCommand {
         #[arg(long, value_name = "DIR")]
         shared_data: Option<PathBuf>,
     },
-    /// Show the shared output limit or change the limit for new jobs on the server
+    /// Show the shared output limit or set a new limit for future jobs
     Config {
         #[command(subcommand)]
         command: Option<ConfigCommand>,
     },
-    /// Print an invitation for all machines that join in the next ten minutes
+    /// Print a private ten-minute code for podly cluster join HOST
+    ///
+    /// A new code replaces the previous one. Several workers can use the same
+    /// code. When piped or redirected, print a full invitation including the server address.
     Invite,
     /// Register this machine and start a worker in the foreground by default
     ///
-    /// Paste the line from podly cluster invite at the prompt. The invitation
-    /// works for ten minutes on any number of machines. Podly saves a separate
+    /// Run podly cluster invite on the server. Enter the code at the prompt.
+    /// Omit HOST when piping an invitation into join. Podly saves a separate
     /// credential on each machine. Use podly worker start on later runs.
-    /// Rejoin only to a trusted replacement server. The worker sends previous
+    /// Join a replacement server only if you trust the server. The worker sends previous
     /// credentials and job settings during recovery. Use a fresh local
     /// PODLY_STATE_DIR for an unrelated cluster.
     Join {
+        /// Server name or IP address, optionally followed by :PORT (default 7312)
+        #[arg(value_name = "HOST")]
+        host: Option<String>,
         /// Install the worker as a systemd user service. Use --save with new worker settings.
         #[arg(long, conflicts_with = "no_start")]
         install_services: bool,
@@ -132,57 +147,59 @@ pub enum ClusterCommand {
     /// Run podly worker stop --drain --wait first to let assigned jobs finish.
     /// Podly leaves linger enabled unless the operator requests --disable-linger.
     UninstallServices {
-        /// Undo linger if Podly enabled it. This affects every user service on this account.
+        /// Disable linger only if Podly enabled linger. All user services on this account are affected.
         #[arg(long)]
         disable_linger: bool,
     },
-    /// Revoke the registration of an offline worker and free the name
+    /// Remove an offline worker and release the worker name
     ///
-    /// For retirement, run podly worker stop --drain --wait on the worker.
+    /// Before retiring a worker, run podly worker stop --drain --wait on that machine.
     /// The server refuses removal for 10 seconds after the last worker report.
-    /// A restart protects existing registrations for another 10 seconds.
+    /// After a server restart, wait 10 seconds before removing an existing worker.
     /// Removal marks unfinished assignments lost. A disconnected machine can
     /// still run jobs and write shared output. Removal keeps logs and results.
-    /// Waiting and new jobs cannot use any previous assignment with --after,
-    /// even after rejoin. Resubmit the producer to unblock waiting jobs.
+    /// Jobs previously assigned to the removed worker cannot satisfy --after,
+    /// even if the worker rejoins. Resubmit the dependency to unblock waiting jobs.
     Remove {
         /// Name in the cluster
         name: String,
     },
-    /// Queue a command or script and print the job ID
+    /// Queue a script, Bash command or image program and print the job ID
     ///
     /// Each job runs offline in a private container. The worker puts submitted
     /// files in input/ and worktree/ under /job. The worker sends output/ after
-    /// the job ends, including after failure. Plan periodic cleanup.
+    /// the job ends, even on failure. Use podly cluster cleanup to free server disk space.
+    ///
+    /// Jobs do not inherit sandbox tools, settings or mounts. The image root is
+    /// read-only. Write under /job (the default HOME) or use --mount tmp:/path
+    /// for an empty writable directory. List job images with podly cluster images.
     ///
     /// A job reserves 1 CPU, 4 GB RAM, 1 GB scratch space and no GPU by default.
     /// Use --cpus and --ram-gb for parallel builds. A busy worker can accept a
     /// queued job. With no matching online worker, submission requires --force.
     #[command(after_help = "Examples:
+  podly cluster submit ./run.py -- --test
   podly cluster submit --cmd 'echo hello'
-  podly cluster submit ./run.py
-  podly cluster submit --worktree . --incremental game --cmd 'cd worktree && make'
-  podly cluster submit --after ID/app:runner --cmd './input/runner'
-  podly cluster submit --input ./build.sh --entrypoint /job/input/build.sh -- --test
-  podly cluster submit --entrypoint /usr/bin/printf -- '%s' hello
-  podly cluster submit --image game --image-entrypoint --wait
   printf 'echo hello\\n' | podly cluster submit -
+  podly cluster submit --entrypoint /usr/bin/printf -- '%s' hello
+  podly cluster submit --image game --entrypoint default --wait
+  podly cluster submit --worktree . --incremental game --cmd 'cd worktree && make'
+  podly cluster submit --after ID/app:runner --entrypoint /job/input/runner
 
-Podly sends ./run.py as input/run.py and runs ./input/run.py in the job container.
-The script needs a shebang and execute permission.
-For --cmd or -, the image needs Bash. Podly uses set -euo pipefail. A failed
-pipeline fails the job. Use ${NAME:-default} for optional variables.")]
+Podly runs ./run.py directly as ./input/run.py. The job image must provide
+the interpreter named in the shebang. Only --cmd and - require Bash.
+They use set -euo pipefail. Use ${NAME:-default} for optional variables.")]
     Submit(Box<Submission>),
-    /// Replace a job in the same project. Supply a complete new job with submit defaults.
+    /// Replace a job in the same project. Omitted options use the defaults from podly cluster submit.
     ///
     /// Replace a queued, unsuccessful or lost job, or a successful job whose
     /// worker was removed. Waiting jobs follow the replacement.
     /// Specify the complete job as for submit. Podly uses the current files,
     /// image and defaults. Repeat every option the replacement needs.
-    /// A queued replacement keeps the original place. The server requests
+    /// Replacing a queued job preserves its queue position. The server requests
     /// cancellation of a lost job. Both jobs can run until the worker reconnects.
     #[command(
-        override_usage = "podly cluster resubmit <ID> [OPTIONS] <SCRIPT|--cmd COMMAND|--entrypoint PATH|--image-entrypoint> [-- <ARG>...]"
+        override_usage = "podly cluster resubmit <ID> [OPTIONS] <SCRIPT|--cmd <COMMAND>|--entrypoint <PATH|default>> [-- <ARG>...]"
     )]
     #[command(after_help = "Example:\n  podly cluster resubmit ID --worktree . --exclude bar --cpus 4 ./run.sh")]
     Resubmit {
@@ -192,34 +209,47 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         #[command(flatten)]
         options: Box<Submission>,
     },
-    /// Read-only terminal dashboard. Up and Down select a worker or job, Enter opens details.
+    /// Read-only terminal dashboard. Use Up and Down to select a worker or job. Press Enter for details.
     ///
     /// Use a terminal with at least 100 columns and 30 rows.
+    /// Press d or u for half a page down or up, PgDn or PgUp for a full page.
     /// Left or Shift+Tab selects workers. Right or Tab selects jobs.
     /// Inside a job, the same keys switch to the previous or next tab.
     /// Space toggles worker charts. Press e for all charts.
     /// Esc returns to the list. Press q to quit.
+    ///
+    /// CPU and RAM percentages cover the whole host. Dotted lines on charts and
+    /// vertical marks on bars show the share the worker offers to Podly.
+    /// GPU usage covers all processes on each offered GPU.
+    /// Podly free / offered shows unreserved capacity and the worker's total offer.
+    ///
+    /// The stdout and stderr tabs display ANSI colors emitted by the job.
+    /// Set NO_COLOR=1 to disable dashboard styling.
     Dashboard {
         /// Refresh every N seconds
         #[arg(long,short='n',default_value="2",value_parser=clap::value_parser!(u64).range(1..))]
         interval: u64,
     },
-    /// Show worker availability, capacity and enforcement
+    /// Show worker availability, capacity and resource limits
+    ///
+    /// Free counts show capacity left after assignments. An exclusive job has the worker to itself.
+    /// A reserved worker holds capacity for an earlier job. Both states can apply.
+    /// Use podly cluster submit --dry-run to check availability for a specific job.
     Workers {
         /// Print JSON
         #[arg(long)]
         json: bool,
     },
-    /// Wait for all named jobs. Give each ID only once. A timeout leaves jobs alone.
+    /// Wait for execution, final logs and results. A timeout does not cancel jobs.
     ///
-    /// Exit codes are 0 for success, 1 for failure, 2 for canceled, lost or
-    /// unstarted jobs, 3 for lookup errors, 4 for no matching worker for 60
+    /// Exit codes are 0 for success, 1 for failure or incomplete delivery,
+    /// 2 for canceled, lost or not started, 3 for lookup errors, 4 for no matching worker for 60
     /// seconds, 5 for blocked dependencies and 124 for a client timeout.
     Wait {
         /// Job IDs
         #[arg(required = true, value_name = "ID")]
         jobs: Vec<String>,
-        /// Select the earliest recorded finish time, then the lowest ID. JSON marks the selected job.
+        /// Return after any job completes delivery or ends without running. Select the earliest recorded finish time among those jobs, then the lowest ID. JSON marks the selected job.
         #[arg(long)]
         any: bool,
         /// Maximum wait, for example 30s or 2h (exit 124 on timeout)
@@ -229,23 +259,26 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         #[arg(long)]
         json: bool,
     },
-    /// Show one job or list running jobs, the first 20 queued and the last 10 finished
+    /// Show one snapshot of a job or list running jobs, all queued jobs and the last 10 finished jobs
+    ///
+    /// With ID, show queue position, current downloads and, after delivery, input sizes and timings.
+    /// Use podly cluster dashboard for continuous updates.
     ///
     /// Worker names reflect current registrations. The details show
     /// requested and resolved dependencies. JSON includes the
-    /// finish time in Unix seconds, the replacement ID and resolved_after.
+    /// submission, assignment and finish times in Unix seconds, the replacement ID and resolved_after.
     Status {
         /// Show the details of one job
         #[arg(value_name = "ID")]
         job: Option<String>,
-        /// Include the entire queue and history
+        /// Include all finished jobs
         #[arg(long, conflicts_with = "job")]
         all: bool,
         /// Emit JSON
         #[arg(long)]
         json: bool,
     },
-    /// Cancel queued or running jobs. Give each job ID only once.
+    /// Cancel queued or running jobs. Specify each job ID once.
     Cancel {
         /// Job IDs
         #[arg(required = true, value_name = "ID")]
@@ -258,9 +291,13 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
     ///
     /// The client never overwrites a directory. The client copies available
     /// files and exits 1 for an unsuccessful job or incomplete delivery.
-    /// In the JSON, results.delivery is incomplete if a promised file or log is
-    /// missing. Read results.problem for the details.
-    /// A blocked dependency returns 5 and leaves the destination absent.
+    /// If a dependency blocks the job, collect exits with code 5 without creating the destination.
+    ///
+    /// In JSON, results.files and results.bytes cover the whole job.
+    /// After a copy, collected reports the destination, regular file count
+    /// and bytes saved. With --only, these totals cover the selection.
+    /// A missing promised file or log sets results.delivery to incomplete.
+    /// See results.problem for details.
     Collect {
         /// ID of the job
         #[arg(value_name = "ID")]
@@ -275,17 +312,17 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         /// Limit waiting and downloading, for example 30s or 2h. Exit 124 on timeout.
         #[arg(long, value_name="TIME",value_parser=seconds)]
         timeout: Option<u32>,
-        /// Print one JSON status or error on stdout
+        /// Print the last known job status and any collection error as one JSON object
         #[arg(long)]
         json: bool,
     },
-    /// Delete the inputs and results of jobs that are over, to free disk space
+    /// Delete inputs and results of finished jobs to free disk space
     ///
     /// On the server, --older-than selects jobs from all projects. A sandbox
     /// can clean up only the current project. The server keeps job records.
     /// Use --logs to delete logs and --clean-shared-output for shared output.
-    /// Preview either operation with --dry-run. Unfinished consumers protect
-    /// required server files. Cleanup skips deliveries from registered workers.
+    /// Preview deletions with --dry-run. Cleanup skips files that unfinished jobs
+    /// still need and results that registered workers have yet to deliver.
     /// After worker removal, cleanup permanently stops unfinished deliveries
     /// and keeps partial logs unless you pass --logs. Give each job ID only once.
     #[command(group(clap::ArgGroup::new("selection").required(true).args(["jobs", "older_than"])))]
@@ -305,7 +342,7 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         /// Preview changes without removing files
         #[arg(long)]
         dry_run: bool,
-        /// Also delete images that nobody has published or used for this long.
+        /// Also delete images last published and last used before the --older-than cutoff.
         /// Podly keeps named images, the cluster default and images of unfinished jobs.
         #[arg(long, conflicts_with = "jobs")]
         images: bool,
@@ -329,25 +366,25 @@ pipeline fails the job. Use ${NAME:-default} for optional variables.")]
         /// Start with the last N lines
         #[arg(long, value_name = "N")]
         tail: Option<usize>,
-        /// Show the error output instead
+        /// Print stderr instead of stdout
         #[arg(long)]
         stderr: bool,
     },
 }
 
 #[derive(Debug, clap::Args)]
-#[command(group(clap::ArgGroup::new("source").required(true).args(["script","cmd","entrypoint","image_entrypoint"])))]
+#[command(group(clap::ArgGroup::new("source").required(true).args(["script","cmd","entrypoint"])))]
 pub struct Submission {
-    /// Reuse a private workspace for this --worktree. Builds start clean by default.
+    /// Reuse a named workspace for the specified Git worktree. Builds start clean by default.
     ///
     /// Builds with the same project, worktree and name run in sequence.
     /// Host and sandbox submissions share the mounted checkout's workspace.
-    /// Podly updates the sources. The build tool manages generated files.
-    /// Podly can wait up to 30 seconds for the previous worker.
+    /// Each worker keeps its own build. Podly updates the sources. The build tool manages generated files.
+    /// Podly can wait up to 30 seconds to reuse the previous worker's build cache.
     #[arg(long, value_name = "NAME")]
     incremental: Option<String>,
-    /// Published project name or registered sha256:ID. Omit --image for the pinned cluster default.
-    /// Build a named image inside the project sandbox with podly cluster build --image NAME DIR.
+    /// Image name published in this project or registered sha256:ID. Omit --image for the pinned cluster default.
+    /// List names with podly cluster images. Publish with podly cluster build --image NAME DIR.
     #[arg(long)]
     image: Option<String>,
     /// Name in status and the dashboard
@@ -359,52 +396,52 @@ pub struct Submission {
     /// Require a regular file relative to output/. Use --require-output app for output/app (repeatable)
     #[arg(long = "require-output", value_name = "PATH")]
     required: Vec<String>,
-    /// Queue even when no online worker matches. Podly still warns.
+    /// Queue the job even if no online worker matches. The job may wait indefinitely.
     #[arg(long)]
     force: bool,
-    /// Check files, permissions, dependencies and current worker offers without uploading or queuing
+    /// Check files, permissions, dependencies and worker offers without uploading or queuing.
+    /// Estimate downloads before cache savings. Show the image ID, mounts and why matching workers are busy.
+    /// Omit --wait, --collect, --timeout and --quiet.
     #[arg(long,conflicts_with_all=["wait","collect","timeout"])]
     dry_run: bool,
-    /// Print the ID to stderr and the final status to stdout. Use --quiet for just the ID on stdout.
+    /// Wait for execution and delivery. Print the ID to stderr and final status to stdout.
+    /// Use --collect instead to download results.
     #[arg(long, conflicts_with = "collect", group = "waiting")]
     wait: bool,
-    /// Limit the client wait, including result downloads with --collect. Exit 124 and leave the job running.
+    /// Limit --wait or --collect, including downloads. On timeout, exit 124 without canceling the job.
     #[arg(long,requires="waiting",value_name="TIME",value_parser=seconds)]
     timeout: Option<u32>,
-    /// Print JSON. On rejection, read the error on stdout or stderr. Check the exit code.
+    /// Print JSON. If submission fails, Podly reports the error on both stdout and stderr.
     #[arg(long)]
     json: bool,
     /// With --wait, print only the ID on stdout. Plain submission already prints only the ID.
     #[arg(long, short = 'q', conflicts_with_all=["json","dry_run"])]
     quiet: bool,
-    /// Wait for success. ID/bin/app copies output/bin/app to input/app.
+    /// Wait for the specified job to succeed. ID/bin/app copies output/bin/app to input/app.
     /// ID/bin/app:runner changes the destination to input/runner. A colon separates
     /// the path and name. Links must point inside the selected directory.
-    /// Targets may be missing. Repeat for more inputs.
+    /// Symbolic link targets may be missing. Repeat --after for more inputs.
     #[arg(long, value_name = "ID[/PATH[:NAME]]")]
     after: Vec<super::after::After>,
     #[command(flatten)]
     resources: super::placement::Request,
-    /// Run an absolute container path without a shell. Put arguments after --
-    #[arg(long, value_name = "PATH")]
+    /// Run an absolute container path directly. Use --entrypoint default for the image's own entrypoint
+    #[arg(long, value_name = "PATH|default")]
     entrypoint: Option<String>,
-    /// Use the image's default entrypoint. Put arguments after --
-    #[arg(long)]
-    image_entrypoint: bool,
     /// Also mount input, worktree, output, tmp, shared/data, shared/output or shared-output at a container path
     #[arg(long = "mount", value_name = "SOURCE:/PATH")]
     mounts: Vec<String>,
     /// Private /dev/shm size, for example 512m or 2g
     #[arg(long, value_name = "SIZE")]
     shm_size: Option<String>,
-    /// Executable script to send, or - to read shell commands from standard input
+    /// Send an executable script and run it by its shebang, or use - to read Bash commands from stdin
     #[arg(value_name = "SCRIPT")]
     script: Option<PathBuf>,
-    /// Literal arguments for --entrypoint or --image-entrypoint only
+    /// Literal arguments for a script file or --entrypoint. Put them after --
     #[arg(last = true, value_name = "ARG")]
     arguments: Vec<String>,
-    /// Nonempty Bash command. Use --cmd=-text for a command starting with a hyphen
-    #[arg(long, value_name = "COMMAND")]
+    /// Run a Bash command with set -euo pipefail. Use --cmd=-text for a command starting with a hyphen
+    #[arg(long, value_name = "COMMAND", conflicts_with = "arguments")]
     cmd: Option<String>,
     /// Copy a file or directory into input/, following links (repeatable)
     #[arg(long, value_name = "PATH")]
@@ -412,16 +449,17 @@ pub struct Submission {
     /// Copy tracked and unignored files from a Git worktree into worktree/, preserving symbolic links
     #[arg(long, value_name = "DIR")]
     worktree: Option<PathBuf>,
-    /// Exclude a path relative to this worktree. Repeat on each refresh.
+    /// Exclude a path relative to --worktree. Specify exclusions again on each submission.
     #[arg(long, value_name = "PATH", requires = "worktree")]
     exclude: Vec<PathBuf>,
-    /// Copy results to a new folder after exit. With --json, print final status and send the ID to stderr.
+    /// Wait for delivery and copy results to a new directory. Omit --wait.
+    /// With --json, print status and copy totals on stdout and the ID on stderr.
     #[arg(long, value_name = "DIR", group = "waiting")]
     collect: Option<PathBuf>,
     /// End the job after a duration such as 90s, 30m, 4h or 2d. Jobs have no time limit by default
     #[arg(long, value_name = "TIME",value_parser=seconds)]
     time_limit: Option<u32>,
-    /// Repeat an unanswered submission on the original server. Copy the full value from the error.
+    /// Repeat an unconfirmed submission on the original server. Copy JOB_ID@SERVER_ID from the error message.
     #[arg(long, value_name = "JOB_ID@SERVER_ID")]
     id: Option<String>,
 }
@@ -434,15 +472,23 @@ fn seconds(raw: &str) -> Result<u32> {
         Some(b'd') => (raw.trim_end_matches('d'), 86400),
         _ => (raw, 1),
     };
-    ensure!(n.len() + 1 >= raw.len(), "use one suffix");
-    n.parse::<u32>()?.checked_mul(multiplier).context("duration too long")
+    ensure!(n.len() + 1 >= raw.len(), "use one time unit (s, m, h or d)");
+    n.parse::<u32>()
+        .context("expected a whole number of seconds or a duration such as 90s, 30m, 4h or 2d")?
+        .checked_mul(multiplier)
+        .with_context(|| format!("duration exceeds {} seconds", u32::MAX))
 }
 
 impl ClusterCommand {
     pub fn only_prints(&self) -> bool {
         matches!(
             self,
-            Self::Dashboard { .. } | Self::Status { .. } | Self::Logs { .. } | Self::Workers { .. } | Self::Wait { .. }
+            Self::Dashboard { .. }
+                | Self::Images { .. }
+                | Self::Status { .. }
+                | Self::Logs { .. }
+                | Self::Workers { .. }
+                | Self::Wait { .. }
         )
     }
 }
@@ -462,6 +508,12 @@ pub enum ConfigCommand {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum WorkerCommand {
+    /// Show the local worker's cached files, idle workspaces and saved cache limit
+    Cache {
+        /// Remove cached files and idle workspaces while the worker is stopped
+        #[arg(long)]
+        clear: bool,
+    },
     /// Test the saved worker settings, including the runtime and GPUs.
     /// Check the server, service, local storage and shared volume identity.
     Doctor {
@@ -614,7 +666,7 @@ pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
                 start_server(&server, &client, &listen, env, shared_data.as_deref(), &image)?
             }
         }
-        ClusterCommand::Join { name, shared_data, no_start, offer, save, install_services } => {
+        ClusterCommand::Join { host, name, shared_data, no_start, offer, save, install_services } => {
             let dir = folder(state, "worker")?;
             if (install_services || no_start) && !save && offer != Default::default() {
                 let mode = if install_services { "--install-services" } else { "--no-start" };
@@ -627,17 +679,17 @@ pub fn cluster(command: ClusterCommand, state: &Path, env: &dyn HostEnv) -> Resu
             } else {
                 offer
             };
-            join(&dir, &client, &name.unwrap_or_else(|| env.hostname()), shared_data.as_deref())?;
+            join(&dir, &client, &name.unwrap_or_else(|| env.hostname()), shared_data.as_deref(), host.as_deref())?;
             if !no_start && !install_services {
                 worker(WorkerCommand::Start { offer, save }, state)
-                    .context("worker registration succeeded. Correct the problem and run podly worker start with the desired settings")?;
+                    .context("worker registration succeeded. After fixing the worker error, run podly worker start with the same worker options")?;
             } else {
                 if save {
                     offer.save(&dir)?;
                 }
                 if install_services {
                     let lock = super::work::running(&dir, true)?;
-                    ensure!(super::work::activate(&dir)?, "worker start canceled by stop");
+                    ensure!(super::work::activate(&dir)?, "a concurrent stop request canceled worker startup");
                     drop(lock);
                     println!("{}", services::install(state, services::WORKER, &["worker", "service"], || Ok(()))?);
                 }
@@ -671,7 +723,15 @@ fn run_client(command: ClusterCommand, client: Result<Client>) -> Result<i32> {
 
 pub fn worker(command: WorkerCommand, state: &Path) -> Result<()> {
     match command {
+        WorkerCommand::Cache { clear } => {
+            ensure!(std::env::var_os("PODLY_CLUSTER_DIR").is_none(), "run podly worker cache on the worker host");
+            super::work::cache::show(&folder(state, "worker")?, clear)
+        }
         WorkerCommand::Doctor { json } => {
+            ensure!(
+                std::env::var_os("PODLY_CLUSTER_DIR").is_none(),
+                "run `podly worker doctor` on the worker host. Use `podly cluster workers` to check capacity here"
+            );
             folder(state, "worker")?;
             ensure!(doctor::run(state, true, json)? == 0, "worker checks failed");
             Ok(())
@@ -700,7 +760,7 @@ pub fn worker(command: WorkerCommand, state: &Path) -> Result<()> {
                 if save {
                     offer.save(&dir)?;
                 }
-                ensure!(super::work::activate(&dir)?, "worker start canceled by stop");
+                ensure!(super::work::activate(&dir)?, "a concurrent stop request canceled worker startup");
                 drop(lock);
                 return services::start();
             }
@@ -717,7 +777,7 @@ fn run_worker(state: &Path, offer: super::resources::Offer, save: bool, explicit
     let mut worker = super::work::Worker::open(&dir, program, &offer)?;
     let checked = worker.check();
     if save {
-        checked.context("Podly did not save the worker settings. Repeat the worker options with --save after correcting the problem")?;
+        checked.context("worker startup checks failed. Podly did not save the worker settings. Fix the error, then repeat the worker options with --save")?;
         offer.save(&dir)?;
     } else {
         checked?;
@@ -780,38 +840,43 @@ fn save(folder: &Path, member: &Membership) -> Result<()> {
     Ok(fs::rename(new, folder.join("server.json"))?)
 }
 
-struct Invitation {
-    server: String,
-    secret: String,
-    addresses: String,
-}
-
-/// `podly:SERVER-SECRET@HOST:PORT,HOST:PORT`
-fn read_invitation(text: &str) -> Option<Invitation> {
-    let line = text.trim().trim_start_matches("\x1b[200~").trim_end_matches("\x1b[201~");
-    let (keys, addresses) = line.strip_prefix("podly:")?.split_once('@')?;
-    let (server, secret) = keys.split_once('-')?;
-    let right = [server, secret].iter().all(|key| key.len() == 32) && !addresses.is_empty();
-    let [server, secret, addresses] = [server, secret, addresses].map(String::from);
-    right.then_some(Invitation { server, secret, addresses })
-}
-
-fn join(worker: &Path, client: &Path, name: &str, shared: Option<&Path>) -> Result<()> {
-    // Not an argument, so that it stays out of the shell history.
-    let mut line = String::new();
+// Keep the invitation out of shell history.
+fn prompt(label: &str) -> Result<String> {
     let interactive = stdin().is_terminal();
+    let mut line = String::new();
     loop {
         if interactive {
-            eprint!("Paste the invitation and press Enter: ");
+            eprint!("{label}: ");
             stderr().flush()?;
         }
         line.clear();
         if stdin().read_line(&mut line)? == 0 || !interactive || !line.trim().is_empty() {
-            break;
+            return Ok(line.trim().trim_start_matches("\x1b[200~").trim_end_matches("\x1b[201~").trim().into());
         }
     }
-    let Invitation { server, secret, addresses } = read_invitation(&line).context("this is not an invitation")?;
-    if interactive {
+}
+
+fn invitation(host: Option<&str>) -> Result<Invitation> {
+    if let Some(host) = host {
+        return pairing::redeem(host, &prompt("Invitation code")?);
+    }
+    let line = prompt("Server name or address")?;
+    if stdin().is_terminal() && !line.starts_with("podly:") {
+        ensure!(!line.is_empty(), "expected a server name or address");
+        return pairing::redeem(&line, &prompt("Invitation code")?);
+    }
+    // Pipes carry a full invitation: podly:SERVER-SECRET@HOST:PORT,HOST:PORT
+    let invalid =
+        "invalid invitation. Run `podly cluster invite` on the server. For a code use `podly cluster join HOST`";
+    let (keys, addresses) = line.strip_prefix("podly:").and_then(|s| s.split_once('@')).context(invalid)?;
+    let (server, secret) = keys.split_once('-').context(invalid)?;
+    ensure!([server, secret].iter().all(|key| key.len() == 32) && !addresses.is_empty(), "{invalid}");
+    Ok(Invitation { server: server.into(), secret: secret.into(), addresses: addresses.into() })
+}
+
+fn join(worker: &Path, client: &Path, name: &str, shared: Option<&Path>, host: Option<&str>) -> Result<()> {
+    let Invitation { server, secret, addresses } = invitation(host)?;
+    if stdin().is_terminal() {
         eprintln!("Connecting to {} …", crate::output::plain(&addresses));
     }
     let mut journal = Journal::open(&worker.join("journal.db")).with_context(|| {
@@ -835,7 +900,7 @@ fn join(worker: &Path, client: &Path, name: &str, shared: Option<&Path>) -> Resu
     {
         Reply::Joined(registered) => registered,
         Reply::Refused(why) => bail!("{why}"),
-        _ => bail!("unexpected answer"),
+        _ => bail!("unexpected server response to worker registration"),
     };
     Volume::save(&file, &volume)?;
     journal.joined(&member)?;
@@ -846,7 +911,7 @@ fn join(worker: &Path, client: &Path, name: &str, shared: Option<&Path>) -> Resu
         save(client, &member)?;
     }
     if registered != name {
-        eprintln!("This worker already belongs to the cluster as {registered}. Rejoining keeps the registered name.");
+        eprintln!("worker already registered as {registered}. Rejoining does not change the worker name.");
     }
     println!("{registered} joined");
     Ok(())
@@ -857,14 +922,20 @@ struct Client(Membership);
 pub(crate) fn access(state: &Path, ws: &Path) -> Result<PathBuf> {
     let project = project_id(ws);
     let mut client = Client::open(&state.join("cluster/client"))?;
-    let Reply::Done = client.ask(&Request::Access { project: project.clone() })?.0 else { bail!("unexpected answer") };
+    let Reply::Done = client.ask(&Request::Access { project: project.clone() })?.0 else {
+        bail!("unexpected server response to project socket request")
+    };
     let dir = state.join("cluster/server/agents").join(project);
-    ensure!(dir.join("socket").try_exists()?, "run --cluster on the server machine");
+    ensure!(dir.join("socket").try_exists()?, "project socket not found. Run `podly run --cluster` on the server host");
     Ok(dir)
 }
 
 pub(crate) fn project_id(ws: &Path) -> String {
     super::digest(ws.as_os_str().as_encoded_bytes())
+}
+
+fn current_project() -> Result<String> {
+    Ok(project_id(&crate::config::WorkspaceLocation::locate(&std::env::current_dir()?).ws))
 }
 
 #[derive(Serialize)]
@@ -932,6 +1003,14 @@ struct Line {
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     name: Option<String>,
+    submitted_at: Option<i64>,
+    assigned_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queue_position: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queue_size: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<String>,
     finished_at: Option<i64>,
     replaced_by: Option<String>,
     resolved_after: Vec<super::after::After>,
@@ -942,12 +1021,37 @@ struct Line {
     logs: Message,
     #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<Spec>,
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "reuse_name")]
+    workspace_reuse: Option<super::workspace::Reuse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_previous_exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    incoming: Option<Incoming>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats: Option<inspect::StatsLine>,
     id: String,
     state: &'static str,
     worker: Option<String>,
     reason: Message,
     #[serde(skip_serializing_if = "Option::is_none")]
     results: Option<ResultsLine>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collected: Option<Collected>,
+}
+
+#[derive(Serialize)]
+struct Collected {
+    destination: Option<String>,
+    files: usize,
+    bytes: u64,
+}
+
+/// Keep workspace_reuse a string for every reason.
+fn reuse_name<S: serde::Serializer>(reuse: &Option<super::workspace::Reuse>, to: S) -> Result<S::Ok, S::Error> {
+    match reuse {
+        Some(super::workspace::Reuse::PreviousExit(_)) => to.serialize_str("previous_exit"),
+        _ => reuse.serialize(to),
+    }
 }
 
 /// The exit code has a field of its own.
@@ -976,14 +1080,14 @@ impl ResultsLine {
         let text = match self.state {
             "ready" if self.files == Some(0) => String::new(),
             "ready" => format!("{}, {size}", counted(self.files.unwrap_or_default(), "regular file")),
-            "moving" if self.bytes.is_none() => "results are on their way".into(),
+            "moving" if self.bytes.is_none() => "result delivery pending".into(),
             "moving" => {
                 let part = self.sent.unwrap_or_default() as f64 / self.bytes.unwrap_or_default().max(1) as f64;
                 format!("results {size}, {:.0}% copied", (part * 100.0).floor())
             }
-            "paused" => format!("results {size}, waiting: the server's disk is almost full"),
-            "away" => "results are on the worker".into(),
-            "deleted" => "files deleted".into(),
+            "paused" => format!("results {size}, upload paused because the server disk is almost full"),
+            "away" => "result delivery unconfirmed".into(),
+            "deleted" => "result files deleted".into(),
             _ => "results are not on this server".into(),
         };
         Message::join(&[&text.into(), &self.problem], ", ").to_string()
@@ -998,7 +1102,7 @@ impl Client {
     }
 
     fn open(folder: &Path) -> Result<Self> {
-        let text = fs::read(folder.join("server.json")).context("this machine is not part of a cluster. Start one with `podly cluster init`, or join with `podly cluster join`")?;
+        let text = fs::read(folder.join("server.json")).context("cannot read the local cluster registration. Run `podly cluster init` on the server or `podly cluster join` on a worker")?;
         Ok(Self(serde_json::from_slice(&text)?))
     }
 
@@ -1008,6 +1112,18 @@ impl Client {
 
     fn run(&mut self, command: ClusterCommand) -> Result<i32> {
         match command {
+            ClusterCommand::Images { json } => {
+                let Reply::Images(list) = self.ask(&Request::Images { project: current_project()? })?.0 else {
+                    bail!("unexpected server response to image list")
+                };
+                if json {
+                    crate::output::print_json(&list)?;
+                } else {
+                    let mut rows = vec![["(cluster default)".into(), list.default]];
+                    rows.extend(list.images.into_iter().map(|(name, id)| [name, id]));
+                    print_table(["NAME", "IMAGE ID"], &rows);
+                }
+            }
             ClusterCommand::Build { image, target, output, file, arguments, context } => {
                 self.build_image(image, target, output, file, arguments, context)?;
             }
@@ -1024,14 +1140,14 @@ impl Client {
                     ensure!(yes || dry_run, "preview --older-than with --dry-run or confirm deletion with --yes");
                     if images {
                         let Reply::Ids(ids) = self.ask(&Request::CleanImages { age, dry_run })?.0 else {
-                            bail!("unexpected answer")
+                            bail!("unexpected server response to image cleanup")
                         };
                         old_images = ids;
                     }
                     loop {
                         let after = jobs.last().map(|(id, _)| id.clone()).unwrap_or_default();
                         let Reply::CleanupPage(page) = self.ask(&Request::OlderThan { age, after, logs })?.0 else {
-                            bail!("unexpected answer")
+                            bail!("unexpected server response to cleanup job list request")
                         };
                         if page.is_empty() {
                             break;
@@ -1057,7 +1173,7 @@ impl Client {
                                 (!logs).then_some(false),
                                 Some(e.to_string()),
                             ),
-                            _ => bail!("unexpected answer"),
+                            _ => bail!("unexpected server response to job cleanup"),
                         };
                         Ok(CleanupReport { id, server, shared, logs, image: false, dry_run, error })
                     })
@@ -1096,17 +1212,19 @@ impl Client {
             }
             ClusterCommand::Remove { name } => {
                 let Reply::Ids(jobs) = self.ask(&Request::Remove { name: name.clone() })?.0 else {
-                    bail!("unexpected answer")
+                    bail!("unexpected server response to worker removal")
                 };
                 eprintln!(
-                    "Removed registration for {name}. Its previous assignments can no longer satisfy --after. A disconnected worker can still run jobs and write shared output."
+                    "Removed worker {name}. Jobs assigned to {name} can no longer satisfy --after. A disconnected worker can still run jobs and write shared output."
                 );
                 if !jobs.is_empty() {
                     eprintln!("Lost assignments: {}. Check the original worker before resubmitting.", jobs.join(", "));
                 }
             }
             ClusterCommand::Config { command: None } => {
-                let Reply::Storage { shared, .. } = self.ask(&Request::Storage)?.0 else { bail!("unexpected answer") };
+                let Reply::Storage { shared, .. } = self.ask(&Request::Storage)?.0 else {
+                    bail!("unexpected server response to storage query")
+                };
                 match shared {
                     Some((_, gb)) => println!("shared-output-gb {gb}"),
                     None => println!("Shared storage is disabled"),
@@ -1117,11 +1235,13 @@ impl Client {
                 println!("Shared output limit for new jobs: {gb} GB");
             }
             ClusterCommand::Invite => {
-                let Reply::Invitation { secret, addresses } = self.ask(&Request::Invite)?.0 else {
-                    bail!("unexpected answer")
+                let code = stdout().is_terminal();
+                let line = match self.ask(&Request::Invite { code })?.0 {
+                    Reply::Code(code) => code,
+                    Reply::Invitation { secret, addresses } => format!("podly:{}-{secret}@{addresses}", self.0.server),
+                    _ => bail!("unexpected server response to invitation request"),
                 };
-                writeln!(stdout().lock(), "podly:{}-{secret}@{addresses}", self.0.server)
-                    .context("cannot write the invitation")?;
+                writeln!(stdout().lock(), "{line}").context("cannot write the invitation")?;
             }
             ClusterCommand::Logs { job, stderr, follow, tail } => {
                 return self.logs(&job, if stderr { Stream::Stderr } else { Stream::Stdout }, follow, tail);
@@ -1151,7 +1271,9 @@ impl Client {
             | ClusterCommand::UninstallServices { .. }
             | ClusterCommand::Init { .. }
             | ClusterCommand::Join { .. } => {
-                bail!("this command needs the operator on the host. Use podly cluster workers to check capacity")
+                bail!(
+                    "run this command on the server host, outside the sandbox. Use podly cluster workers to check capacity"
+                )
             }
         }
         Ok(0)
@@ -1162,15 +1284,10 @@ impl Client {
         let mut histories = HashMap::new();
         let (mut all, mut last, mut delivered) = (HashMap::new(), 0, HashMap::new());
         loop {
-            let Reply::List { jobs, results, seen, workers, names, pending, history } = self
-                .ask(&if all_jobs {
-                    Request::List { seen: last }
-                } else {
-                    Request::Overview { skip: usize::try_from(last)? }
-                })?
-                .0
+            let Reply::List { jobs, results, seen, workers, names, pending, history } =
+                self.ask(&if all_jobs { Request::List { seen: last } } else { Request::Overview { skip: last } })?.0
             else {
-                bail!("unexpected answer")
+                bail!("unexpected server response to job list request")
             };
             for job in &jobs {
                 waits.remove(&job.id);
@@ -1226,20 +1343,36 @@ impl Client {
                 (state, end.text())
             }
             (None, Some(worker)) if worker.online => ("running", Message::default()),
-            (None, Some(_)) => ("running", "its worker does not answer now".into()),
+            (None, Some(_)) => ("running", "the worker is offline. Job status may be out of date".into()),
             (None, None) if own && job.worker.is_none() => ("queued", Message::default()),
             (None, None) if own && granted.is_some() => ("starting", Message::default()),
             (None, None) if job.worker.is_some() && granted.is_none() => {
-                ("lost", "its worker was removed or has not joined this server".into())
+                ("lost", "the assigned worker was removed or has not joined this server".into())
             }
             (None, None) => {
                 let joined: Vec<_> = workers.iter().map(|worker| worker.name.as_str()).collect();
-                let not_on = if joined.is_empty() { "no worker has joined yet".into() } else { joined.join(" and ") };
-                ("lost", format!("from an earlier server. These workers do not have it: {not_on}").into())
+                let reason = if joined.is_empty() {
+                    "job from a previous server. No workers registered".to_owned()
+                } else {
+                    format!("job from a previous server. No matching assignment reported by {}", joined.join(", "))
+                };
+                ("lost", reason.into())
             }
         };
         let worker = holder.map(|worker| worker.name.clone()).or(granted);
         let ran = job.end.as_ref().is_some_and(|end| end.outcome != Outcome::NotStarted);
+        let incoming = if state == "starting" {
+            workers
+                .iter()
+                .find(|w| w.online && Some(&w.name) == worker.as_ref())
+                .and_then(|w| w.stats.incoming.iter().find(|m| m.job == job.id && m.received < m.bytes))
+                .cloned()
+        } else {
+            None
+        };
+        let measured = results.as_ref().map(|r| &r.report.stats);
+        let workspace_reuse = measured.and_then(|m| m.preparation.as_ref()?.workspace_reuse);
+        let stats = measured.filter(|m| **m != super::metrics::JobStats::default()).map(inspect::StatsLine::from);
         let results = ran.then(|| find_results(&job.id, results, workers, worker.as_deref()));
         let details = serde_json::from_str::<Spec>(&job.spec).ok();
         let name = details.as_ref().and_then(|s| s.name.clone());
@@ -1247,8 +1380,27 @@ impl Client {
         let exit_code = if let Some(Cause::Exited(code)) = cause { Some(code) } else { None };
         let logs = job.end.map(|end| end.logs).unwrap_or_default();
         let id = job.id;
-        let mut line =
-            Line { id, state, worker, reason, results, name, cause, exit_code, logs, details, ..Default::default() };
+        let mut line = Line {
+            id,
+            state,
+            worker,
+            reason,
+            results,
+            name,
+            cause,
+            exit_code,
+            logs,
+            workspace: details.as_ref().and_then(|s| Some(s.incremental.as_ref()?.name.clone())),
+            details,
+            workspace_reuse,
+            workspace_previous_exit_code: match workspace_reuse {
+                Some(super::workspace::Reuse::PreviousExit(code)) => Some(code),
+                _ => None,
+            },
+            incoming,
+            stats,
+            ..Default::default()
+        };
         line.history(history);
         line.explain(pending.remove(&line.id), workers);
         line
@@ -1310,7 +1462,7 @@ fn find_results(job: &str, results: Option<Results>, workers: &[Worker], had: Op
 
 fn is_new(folder: &Path) -> Result<()> {
     match folder.symlink_metadata() {
-        Ok(_) => bail!("{} exists already. Name a new folder", folder.display()),
+        Ok(_) => bail!("{} already exists. Choose a new destination directory", folder.display()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).with_context(|| format!("cannot create {}", folder.display())),
     }

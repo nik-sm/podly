@@ -18,7 +18,7 @@ impl Client {
             self.0.token.is_empty()
                 && std::env::var("PODLY_SANDBOX").as_deref() == Ok("1")
                 && Path::new("/run/.containerenv").exists(),
-            "run podly cluster build inside podly run --cluster"
+            "run `podly cluster build` in a sandbox started with `podly run --cluster`"
         );
         if let Some(label) = &image {
             name(label)?;
@@ -42,15 +42,21 @@ impl Client {
             ensure!(arg.contains('='), "use --build-arg NAME=VALUE");
             cmd.arg("--build-arg").arg(arg);
         }
-        if let Some(ref out) = output {
+        let destination = if let Some(ref out) = output {
             let dir = out.strip_prefix("type=local,dest=").context("use --output type=local,dest=DIR")?;
             ensure!(!dir.is_empty() && !dir.contains(','), "expected a local output directory");
             cmd.arg("--output").arg(out);
-        }
+            Some(dir)
+        } else {
+            None
+        };
         let status = cmd.arg(context).stdin(Stdio::null()).stdout(Stdio::from(stderr())).status().context(
-            "cannot start rootless Podman in this sandbox. Rebuild the Podly base image and start with --cluster",
+            "cannot start rootless Podman in the sandbox. On the host, run `podly build`, `podly stop`, then `podly run --cluster`",
         )?;
         ensure!(status.success(), "image build failed");
+        if let Some(dir) = destination {
+            notice(format_args!("exported to {dir}"));
+        }
         let Some(label) = image else { return Ok(()) };
         let reference = fs::read_to_string(iid).context("the builder did not return an image ID")?;
         let id = local(reference.trim().trim_start_matches("sha256:"))?;
@@ -73,7 +79,7 @@ impl Client {
                 ensure!(published == id, "the published image has a different ID");
                 Ok(())
             }
-            _ => bail!("unexpected answer"),
+            _ => bail!("unexpected server response to image publication"),
         }
     }
 }

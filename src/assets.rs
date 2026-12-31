@@ -78,7 +78,7 @@ pub fn materialize(state_dir: &Path) -> Result<PathBuf> {
             let _ = staging.keep();
         }
         Err(_) if dir.exists() => {} // Another process published the same assets.
-        Err(e) => return Err(e).with_context(|| format!("materialize assets to {}", dir.display())),
+        Err(e) => return Err(e).with_context(|| format!("write bundled files to {}", dir.display())),
     }
     Ok(dir)
 }

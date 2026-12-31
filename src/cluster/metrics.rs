@@ -19,6 +19,10 @@ use super::files::{Content, space};
 pub struct Load {
     pub cpu: Option<u8>,
     pub ram: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_cpus: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ram_bytes: Option<u64>,
     pub gpu: BTreeMap<u32, u8>,
     pub disk: Option<(u64, u64)>,
     pub shared: Option<(u64, u64)>,
@@ -70,6 +74,8 @@ impl Rate {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Preparation {
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_reuse: Option<super::workspace::Reuse>,
     /// All regular files including dependency inputs, counting each path.
     pub input_bytes: u64,
     /// Each distinct file content once.
@@ -170,27 +176,22 @@ fn percentage(busy: u64, all: u64) -> Option<u8> {
 }
 
 type Ticks = (u64, u64);
-fn cpu() -> Option<Ticks> {
-    let text = fs::read_to_string("/proc/stat").ok()?;
-    let fields = text
-        .lines()
-        .next()?
-        .split_whitespace()
-        .skip(1)
-        .take(8)
-        .map(str::parse::<u64>)
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    Some((fields.iter().sum(), fields.get(3)? + fields.get(4)?))
+fn cpu(text: &str) -> Option<(Ticks, u32)> {
+    let mut lines = text.lines();
+    let fields =
+        lines.next()?.split_whitespace().skip(1).take(8).map(str::parse::<u64>).collect::<Result<Vec<_>, _>>().ok()?;
+    // Count the CPUs behind the host-wide aggregate, even when the worker's
+    // own CPU affinity or cgroup allows it to run on fewer CPUs.
+    let cpus = lines.take_while(|line| line.starts_with("cpu")).count();
+    Some(((fields.iter().sum(), fields.get(3)? + fields.get(4)?), cpus.try_into().ok()?))
 }
 
-fn ram() -> Option<u8> {
-    let text = fs::read_to_string("/proc/meminfo").ok()?;
+fn ram(text: &str) -> Option<(u8, u64)> {
     let get = |name: &str| {
         text.lines().find_map(|line| line.strip_prefix(name)?.split_whitespace().next()?.parse::<u64>().ok())
     };
     let total = get("MemTotal:")?;
-    percentage(total.saturating_sub(get("MemAvailable:")?), total)
+    Some((percentage(total.saturating_sub(get("MemAvailable:")?), total)?, total.checked_mul(1024)?))
 }
 
 fn gpu(indices: &[u32]) -> Result<BTreeMap<u32, u8>> {
@@ -241,7 +242,8 @@ impl Monitor {
         {
             return load.clone();
         }
-        let now = cpu();
+        let (now, host_cpus) = fs::read_to_string("/proc/stat").ok().and_then(|text| cpu(&text)).unzip();
+        let (ram, host_ram_bytes) = fs::read_to_string("/proc/meminfo").ok().and_then(|text| ram(&text)).unzip();
         let busy = now.and_then(|(all, idle)| {
             let (a, i) = self.last.as_ref()?.1?;
             let total = all.checked_sub(a)?;
@@ -253,7 +255,7 @@ impl Monitor {
         } else {
             self.gpus.sample(move || gpu(&indices).ok()).unwrap_or_default()
         };
-        let load = Load { cpu: busy, ram: ram(), disk: space(disk).ok(), shared, gpu };
+        let load = Load { cpu: busy, ram, host_cpus, host_ram_bytes, disk: space(disk).ok(), shared, gpu };
         self.last = Some((Instant::now(), now, load.clone()));
         load
     }
@@ -269,6 +271,16 @@ impl Monitor {
     }
 }
 pub type Progress = Arc<Mutex<Receiving>>;
+
+#[test]
+fn load_and_capacity_use_the_same_host_totals() {
+    let stat = "cpu  4 1 2 10 3 0 0 0\ncpu0 1\ncpu3 2\nintr 3\n";
+    assert_eq!(cpu(stat), Some(((20, 13), 2)));
+    let info = "MemTotal: 62500000 kB\nMemAvailable: 15625000 kB\n";
+    assert_eq!(ram(info), Some((75, 64_000_000_000)));
+    let old: Load = serde_json::from_str(r#"{"cpu":10,"ram":20,"gpu":{},"disk":null,"shared":null}"#).unwrap();
+    assert_eq!((old.host_cpus, old.host_ram_bytes), (None, None));
+}
 
 #[test]
 fn rate_uses_transferred_bytes_and_expires_when_progress_stops() {

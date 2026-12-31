@@ -44,22 +44,35 @@ EOF
 printf A >context/marker
 image_id=$("$bin" cluster build --image game context)
 [[ "$image_id" =~ ^sha256:[a-f0-9]{64}$ ]]
-a=$("$bin" cluster submit --force --image game --image-entrypoint)
+a=$("$bin" cluster submit --force --image game --entrypoint default)
 printf B >context/marker
-second=$("$bin" cluster build --image game --output "type=local,dest=$root/combined" context)
+second=$("$bin" cluster build --image game --output "type=local,dest=$root/combined" context 2>combined.log)
+grep -Fx "podly: exported to $root/combined" combined.log
 test "$(cat combined/marker)" = B
 [[ "$image_id" != "$second" ]]
-"$bin" cluster build --target files --output "type=local,dest=$root/export" context
+"$bin" cluster build --target files --output "type=local,dest=$root/export" context >export.out 2>export.log
+test ! -s export.out
+grep -Fx "podly: exported to $root/export" export.log
 test "$(cat export/marker)" = B
 echo 'NOT_A_DIRECTIVE' >context/Containerfile
-if "$bin" cluster build --image game context; then exit 1; fi
-b=$("$bin" cluster submit --force --image game --image-entrypoint)
+if "$bin" cluster build --image game --output "type=local,dest=$root/failed" context 2>failed.log; then exit 1; fi
+if grep -F 'podly: exported to' failed.log; then exit 1; fi
+"$bin" cluster images --json | python3 -c 'import json, sys; assert json.load(sys.stdin)["images"] == {"game": sys.argv[1]}' "$second"
+"$bin" cluster submit --force --dry-run --json --image game --entrypoint default |
+    python3 -c 'import json, sys
+preview = json.load(sys.stdin)
+assert preview["image"] == sys.argv[1] and preview["image_bytes"] > 0, preview' "$second"
+b=$("$bin" cluster submit --force --image game --entrypoint default)
 c=$("$bin" cluster submit --force --image "$image_id" --entrypoint /print)
+# The scratch image has one executable and no shell.
+printf '#!/print\n' >check
+chmod +x check
+d=$("$bin" cluster submit --force --image game ./check)
 if "$bin" cluster submit --force --image unknown --cmd true; then exit 1; fi
 CONTAINERS_STORAGE_CONF="$root/run.conf" PODLY_STATE_DIR="$root/worker" "$bin" worker start --image docker.io/library/debian:trixie-slim --no-enforce-resource-limits --cpus 2 >worker.log 2>&1 &
 worker=$!
-"$bin" cluster wait "$a" "$b" "$c" --timeout 60
-for pair in "$a A" "$b B" "$c A"; do
+"$bin" cluster wait "$a" "$b" "$c" "$d" --timeout 60
+for pair in "$a A" "$b B" "$c A" "$d B"; do
     test "$("$bin" cluster logs -f "${pair% *}")" = "${pair#* }"
 done
 echo "Verified two image IDs, replacement, failed build, local export and direct entrypoints."

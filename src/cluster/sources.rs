@@ -30,7 +30,7 @@ pub fn script(path: &Path, capture: &mut Capture) -> Result<String> {
         "{} needs execute permission",
         path.display()
     );
-    Ok(format!("exec './input/{}'", name.replace('\'', "'\\''")))
+    Ok(format!("./input/{name}"))
 }
 
 /// A file or folder goes to `input/` under its own name. Links are followed,
@@ -40,11 +40,11 @@ pub fn input(path: &Path, capture: &mut Capture) -> Result<()> {
     // `data/current` keeps its name, even if it is a link.
     let name = path.file_name().or(real.file_name()).and_then(OsStr::to_str).context("an input needs a name")?;
     let name = format!("input/{name}");
-    ensure!(!capture.tree.0.contains_key(&name), "there are two files or folders called {name}");
+    ensure!(!capture.tree.0.contains_key(&name), "duplicate input name {name}");
     let mut files = Vec::new();
     for entry in WalkDir::new(path).follow_links(true) {
         let entry = entry?;
-        let rest = entry.path().strip_prefix(path)?.to_str().context("the names of inputs must be UTF-8")?;
+        let rest = entry.path().strip_prefix(path)?.to_str().context("input names must be UTF-8")?;
         let name = if rest.is_empty() { name.clone() } else { format!("{name}/{rest}") };
         if entry.file_type().is_dir() {
             capture.insert(name, Entry::Folder)?;
@@ -69,7 +69,7 @@ pub fn worktree(dir: &Path, exclude: &[PathBuf], capture: &mut Capture) -> Resul
         ensure!(
             path.components().all(|part| matches!(part, Component::Normal(_)))
                 && dir.join(&path).symlink_metadata().is_ok(),
-            "there is no `{}` in {} to exclude. Name a file or folder relative to that folder",
+            "cannot exclude `{}` from {}. Specify an existing path relative to --worktree",
             path.display(),
             dir.display()
         );
@@ -77,12 +77,12 @@ pub fn worktree(dir: &Path, exclude: &[PathBuf], capture: &mut Capture) -> Resul
         skipped.retain(|entry| !entry.starts_with(&path));
     }
     ensure!(exclude.is_empty() || !entries.is_empty(), "--exclude leaves no files to send");
-    ensure!(!entries.is_empty(), "git lists no files in {}. Use --input to send the folder anyway", dir.display());
+    ensure!(!entries.is_empty(), "Git lists no files in {}. Use --input to send the entire directory", dir.display());
     let mut files = Vec::new();
     capture.insert("worktree".into(), Entry::Folder)?;
     for (path, is_link) in entries {
         let real = dir.join(&path);
-        let name = format!("worktree/{}", path.to_str().context("the names of files must be UTF-8")?);
+        let name = format!("worktree/{}", path.to_str().context("file names must be UTF-8")?);
         if is_link {
             let target = fs::read_link(&real)?;
             let target = target.to_str().with_context(|| format!("cannot send the link {}", real.display()))?;
@@ -245,7 +245,7 @@ mod tests {
         assert_eq!(without(&["target", "src"]).unwrap().0, without(&["src"]).unwrap().0, "git ignores it anyway");
         // Not `src/a` by the start of its name, and nothing outside.
         for wrong in ["sr", "src/A", "../main", "/etc"] {
-            assert!(without(&[wrong]).unwrap_err().to_string().contains("to exclude"), "{wrong}");
+            assert!(without(&[wrong]).unwrap_err().to_string().contains("cannot exclude"), "{wrong}");
         }
         assert!(without(&["."]).unwrap_err().to_string().contains("leaves no files"));
 
@@ -311,7 +311,9 @@ mod tests {
         let found: Vec<_> = capture.tree.0.iter().map(|(name, entry)| (name.as_str(), size(entry))).collect();
         assert_eq!(found, expected);
         write(dir, &[("other/solver", "y")]);
-        assert!(input(&dir.join("other/solver"), &mut capture).unwrap_err().to_string().contains("two files"));
+        assert!(
+            input(&dir.join("other/solver"), &mut capture).unwrap_err().to_string().contains("duplicate input name")
+        );
         assert!(input(&dir.join("missing"), &mut capture).is_err());
         // `.` has a name too.
         let mut here = Capture::default();

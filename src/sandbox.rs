@@ -23,7 +23,7 @@ use crate::{
     cli::App,
     config::{
         ALLOWED_PODMAN_PREFIXES, AppPaths, BASE_IMAGE, PROXY_IMAGE, ResolvedSettings, VolumeEntry, WorkspaceLocation,
-        allowlist_squid_text, hostports_squid_text, init_project, resolve_settings, save_allowlist,
+        allowlist_squid_text, hostports_squid_text, init_project, resolve_policy, resolve_settings, save_allowlist,
     },
     files::{random_id, read_json, write_json},
     output::{
@@ -71,7 +71,7 @@ impl SessionNames {
     fn from_name(paths: &AppPaths, raw: &str) -> Result<Self> {
         let id = raw.strip_prefix("podly-").unwrap_or(raw);
         if id.is_empty() || id.starts_with('.') || id.contains('/') {
-            bail!("invalid sandbox name `{raw}`; use a name from `podly ls`");
+            bail!("invalid sandbox name `{raw}`. Use a name from `podly ls`");
         }
         Ok(Self::new(&paths.state_dir, id))
     }
@@ -103,6 +103,10 @@ struct ContainerConfig {
 impl Container {
     fn label(&self, key: &str) -> Option<&String> {
         self.config.labels.get(key)
+    }
+
+    fn has_cluster_access(&self) -> bool {
+        self.mounts.iter().any(|m| m.destination == "/run/podly-cluster")
     }
 
     fn has_bind(&self, source: &Path, destination: &str, writable: bool) -> bool {
@@ -142,7 +146,10 @@ impl Container {
         match agent.config.labels.get("podly.kind").map(String::as_str) {
             Some("sandbox" | "single-use") => agent.check_workspace(ws)?,
             Some("worker") => {
-                bail!("{} is a worker of an older podly. Stop it with that version", names.agent)
+                bail!(
+                    "{} is a worker from an older Podly version. Use the original version to stop the worker",
+                    names.agent
+                )
             }
             _ => bail!("cannot confirm {} is a Podly sandbox", names.agent),
         }
@@ -156,7 +163,7 @@ impl Container {
             !labels.contains_key("podly.kind")
                 && labels.get("podly.proxy-for") == Some(&names.id)
                 && labels.contains_key("podly.proxy"),
-            "proxy ownership unconfirmed for {}",
+            "cannot verify ownership of proxy {}",
             names.proxy
         );
         Ok(Some(proxy))
@@ -227,7 +234,7 @@ pub struct SandboxLaunchArgs {
     /// Turn the network off
     #[arg(long, help_heading = "Sandbox Options")]
     pub offline: bool,
-    /// Approve changes to .podly/, including removals, without asking
+    /// Approve .podly/ changes without prompting when starting a new sandbox
     #[arg(long, help_heading = "Sandbox Options")]
     pub trust: bool,
     #[command(flatten)]
@@ -239,7 +246,7 @@ pub struct SandboxLaunchArgs {
 
 #[derive(Debug, Args)]
 pub struct TmpArgs {
-    /// Also allow this site or host:port. With --offline, only these (repeatable)
+    /// Allow a host or host:port (repeatable). With --offline, only hosts listed with --allow are reachable
     #[arg(long, value_name = "HOST", help_heading = "Sandbox Options")]
     pub allow: Vec<String>,
     #[command(flatten)]
@@ -248,15 +255,12 @@ pub struct TmpArgs {
 
 #[derive(Debug, Args)]
 pub struct AllowArgs {
-    /// A site such as docs.rs, a domain with everything below it such as .crates.io, or host:port
+    /// A host (docs.rs), a domain and its subdomains (.crates.io), or host:port
     #[arg(required = true, value_name = "HOST")]
     pub hosts: Vec<String>,
-    /// Keep it in the allowlist, also for later sandboxes
+    /// Save the hosts in the allowlist for future sandbox sessions
     #[arg(long)]
     pub save: bool,
-    /// Approve changes to .podly/, including removals, without asking
-    #[arg(long)]
-    pub trust: bool,
 }
 
 pub struct SessionLock {
@@ -306,7 +310,10 @@ impl SessionLock {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 Err(e) => {
-                    bail!("cannot lock {} (another podly process may be starting or stopping it): {e}", names.agent)
+                    bail!(
+                        "cannot lock {}. Another Podly process may be starting or stopping the sandbox. {e}",
+                        names.agent
+                    )
                 }
             }
         }
@@ -334,7 +341,7 @@ pub fn selinux_unhandled(env: &dyn HostEnv, opts: &[String]) -> bool {
 pub fn check_selinux(env: &dyn HostEnv, paths: &AppPaths, opts: &[String]) -> Result<()> {
     if selinux_unhandled(env, opts) {
         bail!(
-            "SELinux is enforcing here and denies the sandbox its mounts; add this line to {}: --security-opt=label=disable",
+            "SELinux is enforcing. To disable SELinux labeling for Podly containers, add --security-opt=label=disable to {}",
             paths.config_dir.join("podman-options.txt").display()
         );
     }
@@ -463,7 +470,7 @@ fn start_proxy(
         if i == 49 || !runner.running(&names.proxy) {
             let lines: Vec<_> = logs.lines().collect();
             bail!(
-                "the network proxy did not start. Its last messages:\n  {}\nCheck the entries in {} and any sites you allowed",
+                "the network proxy did not start. Recent proxy log entries\n  {}\nCheck {} and any hosts passed with --allow",
                 lines.get(lines.len().saturating_sub(8)..).unwrap_or_default().join("\n  "),
                 settings.allow_file.display()
             );
@@ -510,18 +517,32 @@ fn warn_blocked(runner: &dyn Podman, proxy: &str) {
     }
 }
 
-fn save_hosts(loc: &WorkspaceLocation, hosts: &[String], allow_file: &Path) -> Result<()> {
-    let in_project = loc.local_dir.as_deref().is_some_and(|dir| allow_file.starts_with(dir));
+fn allowlist(paths: &AppPaths, loc: &WorkspaceLocation) -> Result<PathBuf> {
+    if let Some(dir) = &loc.local_dir {
+        let file = dir.join("allowlist.txt");
+        ensure!(!dir.is_symlink() && !file.is_symlink(), "expected a regular project allowlist");
+        if file.try_exists()? {
+            ensure!(file.is_file(), "{} must be a file", file.display());
+            return Ok(file);
+        }
+    }
+    Ok(paths.config_dir.join("allowlist.txt"))
+}
+
+fn save_hosts(paths: &AppPaths, loc: &WorkspaceLocation, hosts: &[String], allow_file: &Path) -> Result<()> {
+    let copy = trust::approved(paths, &loc.name).join("allowlist.txt");
+    let in_project = allow_file != paths.config_dir.join("allowlist.txt");
+    ensure!(in_project || !copy.exists(), "project allowlist removed. Review the change before saving hosts");
     let covered = save_allowlist(allow_file, hosts, !in_project)?;
     // Approve just these hosts, not what else the project's file may say by now.
-    if in_project && let Some(copy) = &loc.approved {
-        save_allowlist(&copy.join("allowlist.txt"), hosts, false)?;
+    if in_project && copy.exists() {
+        save_allowlist(&copy, hosts, false)?;
     }
     for note in &covered {
         notice(note);
     }
     if covered.len() < hosts.len() {
-        notice(format_args!("saved to {}", allow_file.display()));
+        notice(format_args!("saved hosts to {}", allow_file.display()));
     }
     Ok(())
 }
@@ -535,7 +556,11 @@ fn owner_label(ws: &Path) -> String {
 // A named stop can find an orphaned sandbox with no remaining workspace
 // label. It can clear that session, but must not touch a checkout.
 fn cleanup_session(runner: &dyn Podman, names: &SessionNames, ws: Option<&Path>) -> Result<()> {
-    ensure!(runner.output(&["container", "exists", &names.agent])?.code == 1, "cannot confirm {} is gone", names.agent);
+    ensure!(
+        runner.output(&["container", "exists", &names.agent])?.code == 1,
+        "cannot confirm removal of container {}",
+        names.agent
+    );
     let contents =
         names.session_dir.try_exists()?.then(|| session_contents(names, ws)).transpose().with_context(|| {
             format!("check ownership and contents of {} before retrying", names.session_dir.display())
@@ -655,7 +680,7 @@ fn add_persistent_volumes(
             let recorded = labels.as_ref().and_then(|l| l.get("podly.owner"));
             ensure!(
                 recorded.map(String::as_str) == Some(owner),
-                "cannot confirm ownership of volume {vol_name} for {owner}. Preserve it and choose a distinct checkout path or volume name"
+                "cannot confirm ownership of volume {vol_name} for {owner}. Keep the existing volume and choose a different checkout path or volume name"
             );
             ""
         };
@@ -809,7 +834,11 @@ fn build_session_run_args<'a>(
 /// is ~/.config. Changing them could give the next sandbox any host folder.
 fn protect_own_files(dir: &Path, loc: &WorkspaceLocation, args: &mut ArgList) -> Result<()> {
     let dir = dir.canonicalize()?;
-    ensure!(!loc.ws.starts_with(&dir), "{} holds Podly's own files. Change them on the host", dir.display());
+    ensure!(
+        !loc.ws.starts_with(&dir),
+        "{} contains Podly's own files. Edit Podly state and configuration on the host",
+        dir.display()
+    );
     let Ok(inside) = dir.strip_prefix(&loc.ws) else { return Ok(()) };
     // Make every folder on the way a mount, so that none can be swapped.
     let steps: Vec<_> = inside.ancestors().filter(|step| !step.as_os_str().is_empty()).collect();
@@ -845,20 +874,33 @@ fn mount_workspace(loc: &WorkspaceLocation, args: &mut ArgList) {
     args.vol(ws, &loc.cws, "rw");
     if ws.join(".git").is_file() {
         notice(
-            "Git does not work in this sandbox, because the repository of this worktree or submodule is elsewhere. \
-             Start podly in the main checkout, and create worktrees inside it",
+            "Git metadata for this worktree or submodule is outside the sandbox. \
+             Run `podly run` in the main checkout and create worktrees inside the sandbox",
         );
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct SavedOptions {
     allow: Vec<String>,
-    podman_opts: Vec<String>,
-    offline: bool,
+    settings: ResolvedSettings,
+    digest: String,
     // The bind can still refer to the old folder after a new one took its
     // place. Podman reports the path only.
     workspace: (u64, u64),
+}
+
+impl SavedOptions {
+    fn changed(&self, paths: &AppPaths, loc: &WorkspaceLocation) -> Result<bool> {
+        if self.digest != trust::settings_digest(paths, loc, self.settings.offline)? {
+            return Ok(true);
+        }
+        if self.settings.offline {
+            return Ok(false);
+        }
+        let file = allowlist(paths, loc)?;
+        Ok(file != self.settings.allow_file || resolve_policy(Some(&file), &self.allow)? != self.settings.policy)
+    }
 }
 
 fn source_identity(path: &Path) -> Result<(u64, u64)> {
@@ -868,8 +910,24 @@ fn source_identity(path: &Path) -> Result<(u64, u64)> {
 }
 
 fn read_saved_options(session_dir: &Path) -> Result<SavedOptions> {
-    read_json(&session_dir.join("options.json"))
-        .context("cannot confirm sandbox startup settings. Run `podly stop` and restart")
+    let path = session_dir.join("options.json");
+    const RESTART: &str = "Save your work, then run `podly stop` in the project folder. Restart with `podly run` or `podly run --cluster`";
+    let bytes =
+        fs::read(&path).with_context(|| format!("cannot read sandbox settings from {}. {RESTART}", path.display()))?;
+    match serde_json::from_slice(&bytes) {
+        Ok(saved) => Ok(saved),
+        Err(error) => {
+            // Podly 0.3 recorded mount sources instead of a workspace identity.
+            // Never infer the original bind mount from the current directory.
+            if let Ok(old) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && (old.get("sources").is_some_and(serde_json::Value::is_object)
+                    || old.get("podman_opts").is_some_and(serde_json::Value::is_array))
+            {
+                bail!("the running sandbox uses settings from an older Podly version. {RESTART}");
+            }
+            Err(error).with_context(|| format!("invalid sandbox settings in {}. {RESTART}", path.display()))
+        }
+    }
 }
 
 fn write_saved_options(session_dir: &Path, mut normalized: SavedOptions) -> Result<()> {
@@ -878,13 +936,16 @@ fn write_saved_options(session_dir: &Path, mut normalized: SavedOptions) -> Resu
     write_json(&session_dir.join("options.json"), &normalized)
 }
 
-fn init_launch(app: App<'_>, trust: bool) -> Result<WorkspaceLocation> {
+fn init_launch(app: App<'_>) -> Result<WorkspaceLocation> {
     let App { runner, paths, cwd, .. } = app;
     paths.setup()?;
-    let mut loc = WorkspaceLocation::locate(cwd);
-    ensure!(!loc.ws.to_string_lossy().contains(':'), "Podman cannot mount {}, because of the colon", loc.ws.display());
+    let loc = WorkspaceLocation::locate(cwd);
+    ensure!(
+        !loc.ws.to_string_lossy().contains(':'),
+        "Podman mount paths cannot contain a colon. Check {}",
+        loc.ws.display()
+    );
     runner.check_available()?;
-    trust::check(paths, app.env, &mut loc, trust)?;
     Ok(loc)
 }
 
@@ -908,8 +969,8 @@ fn reenter_sandbox(
 ) -> Result<()> {
     let podman_opts = req.podman.validated_opts()?;
     let saved = read_saved_options(&names.session_dir)?;
-    if !req.envs.is_empty() || !podman_opts.is_empty() || (req.offline && !saved.offline) {
-        bail!("{} is currently running; use `podly stop` first to start it with these options", names.agent);
+    if !req.envs.is_empty() || !podman_opts.is_empty() || (req.offline && !saved.settings.offline) {
+        bail!("{} is already running. Run `podly stop`, then repeat `podly run` with the new options", names.agent);
     }
     if saved.workspace != source_identity(&loc.ws)? || !agent.has_bind(&loc.ws, &loc.cws, true) {
         bail!("the project folder was replaced. Run `podly stop` then `podly run` to refresh mounts");
@@ -920,79 +981,76 @@ fn reenter_sandbox(
         ensure!(
             agent.has_bind(&directory, "/run/podly-cluster", false)
                 && agent.has_bind(&std::env::current_exe()?, "/usr/local/bin/podly", false),
-            "this sandbox lacks the cluster mounts. Run podly stop and then podly run --cluster"
+            "the running sandbox lacks the current cluster socket or Podly binary. Run `podly stop`, then `podly run --cluster`"
         );
     }
-    let settings = resolve_settings(app.paths, loc, saved.offline, &saved.allow, &saved.podman_opts)?;
     announce(loc, app.paths);
-    settings.print_notices();
-    if recipe_changed(app.runner, &settings) {
-        notice("Containerfile changed. Run `podly stop` then `podly run` to rebuild");
+    if saved.changed(app.paths, loc).unwrap_or(true) {
+        restart_notice(agent, saved.settings.offline);
     } else {
-        freshness::warn(app.runner, &settings.image, settings.recipe_dir.as_deref());
-    }
-    if settings.uses_proxy {
-        freshness::warn(app.runner, PROXY_IMAGE, None);
-    }
-    update_network(app, loc, names, agent, &settings, || Ok(()))
-}
-
-/// Give a running sandbox the network access in these settings. `commit` runs
-/// once it is clear that this can work, and before anything is granted.
-fn update_network(
-    app: App<'_>,
-    loc: &WorkspaceLocation,
-    names: &SessionNames,
-    agent: &Container,
-    settings: &ResolvedSettings,
-    commit: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    if !settings.uses_proxy {
-        return commit();
-    }
-    let ip = agent
-        .label("podly.proxy-ip")
-        .filter(|v| *v != "none")
-        .context("this sandbox started offline. To allow sites, run `podly stop`, then `podly run`")?;
-    let proxy = Container::session_proxy(app.runner, names, Some(&loc.ws))?;
-    commit()?;
-    if !proxy.as_ref().is_some_and(|p| p.state.running) || policy_pending(&names.session_dir, &settings.policy) {
-        if let Some(proxy) = proxy {
-            warn_blocked(app.runner, &proxy.id);
-            proxy.remove(app.runner, "2")?;
+        freshness::warn(app.runner, &saved.settings.image, saved.settings.recipe_dir.as_deref());
+        if saved.settings.uses_proxy {
+            freshness::warn(app.runner, PROXY_IMAGE, None);
         }
-        start_proxy(app, names, &loc.ws, settings, Some(ip))?;
-        notice("updated network access");
     }
     Ok(())
 }
 
-/// Allow sites for this folder's running sandbox, or from now on.
+fn restart_notice(agent: &Container, offline: bool) {
+    let cluster = if agent.has_cluster_access() { " --cluster" } else { "" };
+    let network = if offline { " --offline" } else { "" };
+    notice(format_args!(
+        "Sandbox settings changed. Restart with `podly stop` then `podly run{cluster}{network}` to apply them."
+    ));
+}
+
+/// Only an explicit request can extend the running sandbox's network access.
+/// Start with the live policy, even if someone has edited either allowlist.
 pub fn allow_hosts(app: App<'_>, args: AllowArgs) -> Result<()> {
     let App { runner, paths, .. } = app;
-    let loc = init_launch(app, args.trust)?;
+    let loc = init_launch(app)?;
     let names = SessionNames::new(&paths.state_dir, &loc.name);
     let _lock = SessionLock::acquire(&names)?;
     let Some(agent) = Container::sandbox(runner, &names, Some(&loc.ws))?.filter(|c| c.state.running) else {
         ensure!(
             args.save,
-            "no sandbox runs for this folder. Start it with `podly run`, or add --save to allow this from now on"
+            "no sandbox runs for this folder. Start a sandbox with `podly run` or add --save to allow the hosts in future sessions"
         );
-        let settings = resolve_settings(paths, &loc, false, &[], &[])?;
-        return save_hosts(&loc, &args.hosts, &settings.allow_file);
+        return save_hosts(paths, &loc, &args.hosts, &allowlist(paths, &loc)?);
     };
     let mut saved = read_saved_options(&names.session_dir)?;
-    saved.allow.extend(args.hosts.iter().cloned());
-    let settings = resolve_settings(paths, &loc, saved.offline, &saved.allow, &saved.podman_opts)?;
-    // A failed save must not grant new access to a running sandbox.
-    update_network(app, &loc, &names, &agent, &settings, || {
-        if args.save { save_hosts(&loc, &args.hosts, &settings.allow_file) } else { Ok(()) }
-    })?;
+    let ip = agent
+        .label("podly.proxy-ip")
+        .filter(|v| *v != "none")
+        .context("this sandbox started offline. To allow sites, run `podly stop`, then `podly run`")?;
+    let proxy = Container::session_proxy(runner, &names, Some(&loc.ws))?;
+    let settings = &mut saved.settings;
+    settings.policy.extend(args.hosts.iter().cloned());
+    settings.policy = resolve_policy(None, &settings.policy)?;
     if args.save {
-        // The file now grants these, so a later edit can also revoke them.
-        saved.allow.retain(|host| !args.hosts.contains(host));
+        // A failed save must not grant new access to a running sandbox.
+        ensure!(
+            allowlist(paths, &loc)? == settings.allow_file,
+            "allowlist location changed. Restart before saving hosts"
+        );
+        save_hosts(paths, &loc, &args.hosts, &settings.allow_file)?;
+        saved.allow.retain(|old| !args.hosts.iter().any(|host| host.eq_ignore_ascii_case(old)));
     } else {
-        notice(format_args!("allowed until `podly stop`: {}. Add --save to keep it", args.hosts.join(", ")));
+        saved.allow.extend(args.hosts.iter().cloned());
+    }
+    if !proxy.as_ref().is_some_and(|p| p.state.running) || policy_pending(&names.session_dir, &settings.policy) {
+        if let Some(proxy) = proxy {
+            warn_blocked(runner, &proxy.id);
+            proxy.remove(runner, "2")?;
+        }
+        start_proxy(app, &names, &loc.ws, settings, Some(ip))?;
+        notice("updated the sandbox allowlist");
+    }
+    if !args.save {
+        notice(format_args!(
+            "allowed until `podly stop`: {}. Add --save to keep the hosts on the allowlist",
+            args.hosts.join(", ")
+        ));
     }
     write_saved_options(&names.session_dir, saved)
 }
@@ -1003,16 +1061,18 @@ fn wait_sandbox_ready(runner: &dyn Podman, agent: &str) -> Result<()> {
             return Ok(());
         }
         if !runner.check_running(agent)? {
-            bail!("the sandbox stopped right after it started. Run `podly tmp` to see it start in the foreground");
+            bail!("the sandbox exited during startup. Run `podly tmp` to see startup errors");
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    bail!("sandbox {agent} has not confirmed readiness. Inspect the container before `podly stop`")
+    bail!(
+        "sandbox {agent} did not report ready during startup. Check `podman logs {agent}` before running `podly stop`"
+    )
 }
 
 pub fn run_sandbox(app: App<'_>, req: SandboxLaunchArgs) -> Result<i32> {
     let App { runner, paths, .. } = app;
-    let loc = init_launch(app, req.trust)?;
+    let mut loc = init_launch(app)?;
     let names = SessionNames::new(&paths.state_dir, &loc.name);
     let lock = SessionLock::acquire(&names)?;
     let agent = Container::sandbox(runner, &names, Some(&loc.ws))?;
@@ -1022,6 +1082,7 @@ pub fn run_sandbox(app: App<'_>, req: SandboxLaunchArgs) -> Result<i32> {
             agent.id
         }
         stopped => {
+            trust::check(paths, app.env, &mut loc, req.trust)?;
             if let Some(agent) = stopped {
                 agent.remove(runner, "5")?;
             }
@@ -1035,7 +1096,8 @@ pub fn run_sandbox(app: App<'_>, req: SandboxLaunchArgs) -> Result<i32> {
 
 pub fn run_once(app: App<'_>, TmpArgs { allow, launch: req }: TmpArgs) -> Result<i32> {
     let paths = app.paths;
-    let loc = init_launch(app, req.trust)?;
+    let mut loc = init_launch(app)?;
+    trust::check(paths, app.env, &mut loc, req.trust)?;
     let ts = Timestamp::now().as_second();
     let names = SessionNames::new(&paths.state_dir, &format!("{}-{ts}-{}", loc.name, std::process::id()));
     launch_fresh_session(app, &loc, &names, None, &req, &allow)
@@ -1053,6 +1115,10 @@ fn launch_fresh_session(
     let App { runner, env, paths, .. } = app;
     let podman_opts = req.podman.validated_opts()?;
     let mut settings = resolve_settings(paths, loc, req.offline, allow, &podman_opts)?;
+    let session = match lock {
+        Some(lock) => Some((lock, trust::settings_digest(paths, loc, req.offline)?)),
+        None => None,
+    };
     announce(loc, app.paths);
     announce_options(&settings);
     settings.print_notices();
@@ -1086,7 +1152,7 @@ fn launch_fresh_session(
             .vol(&std::env::current_exe()?, "/usr/local/bin/podly", "ro")
             .env("PODLY_CLUSTER_DIR=/run/podly-cluster");
     }
-    if let Some(lock) = lock {
+    if let Some((lock, digest)) = session {
         args.extend_str(["-d", &settings.image, "sleep", "infinity"]);
         // Losing the launch response may leave the sandbox running. Preserve
         // the proxy and session for explicit inspection and stop.
@@ -1096,8 +1162,17 @@ fn launch_fresh_session(
         let agent = Container::sandbox(runner, names, Some(&loc.ws))?.context("sandbox disappeared during startup")?;
         ensure!(agent.id == launch.stdout.trim(), "sandbox changed during startup");
         wait_sandbox_ready(runner, &agent.id)?;
-        let allow = allow.to_vec();
-        write_saved_options(&names.session_dir, SavedOptions { allow, podman_opts, offline: req.offline, workspace })?;
+        // Show the host files the user can edit.
+        if let (Some(dir), Some(copy)) = (&loc.local_dir, &loc.approved) {
+            if settings.recipe_dir.is_some() {
+                settings.recipe_dir = Some(dir.clone());
+            }
+            if settings.env_file == copy.join("env.txt") {
+                settings.env_file = dir.join("env.txt");
+            }
+        }
+        let saved = SavedOptions { allow: vec![], settings, digest, workspace };
+        write_saved_options(&names.session_dir, saved)?;
 
         drop(lock);
         return podman_exec(app, &agent.id, Some(&loc.workdir), &req.cmd);
@@ -1195,6 +1270,12 @@ pub fn attach_sandbox(app: App<'_>, name: &str, cmd: &[String]) -> Result<i32> {
     let agent = Container::sandbox(runner, &names, None)?
         .filter(|c| c.state.running && c.config.labels.get("podly.kind").is_some_and(|v| v == "sandbox"))
         .with_context(|| format!("no running sandbox named {name}. Use `podly ls`"))?;
+    if let Ok(saved) = read_saved_options(&names.session_dir) {
+        let loc = WorkspaceLocation::locate(agent.workspace()?);
+        if loc.name != names.id || saved.changed(app.paths, &loc).unwrap_or(true) {
+            restart_notice(&agent, saved.settings.offline);
+        }
+    }
     podman_exec(app, &agent.id, None, cmd)
 }
 
@@ -1223,7 +1304,10 @@ pub fn stop_sandbox(runner: &dyn Podman, paths: &AppPaths, cwd: &Path, name_arg:
     {
         let windows = runner.lines(&["exec", &agent.id, "tmux", "list-windows", "-a"]).len();
         if windows > 0
-            && !confirm(&format!("stop {}? It ends everything that runs in it (tmux windows: {windows})", names.agent))
+            && !confirm(&format!(
+                "Stop sandbox {} and end all sandbox processes? (open tmux windows: {windows})",
+                names.agent
+            ))
         {
             notice(format_args!("kept {} running", names.agent));
             return Ok(());
@@ -1295,19 +1379,28 @@ pub fn list_sandboxes(runner: &dyn Podman, json: bool) -> Result<()> {
 
 pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
     let App { runner, env, paths, cwd } = app;
+    if env.env_var("PODLY_SANDBOX").as_deref() == Some("1") {
+        use std::os::unix::fs::FileTypeExt;
+        let cluster_access = env
+            .env_var("PODLY_CLUSTER_DIR")
+            .is_some_and(|dir| fs::metadata(Path::new(&dir).join("socket")).is_ok_and(|m| m.file_type().is_socket()));
+        if json {
+            #[derive(Serialize)]
+            struct Inside {
+                scope: &'static str,
+                inside_sandbox: bool,
+                cluster_access: bool,
+            }
+            return print_json(&Inside { scope: "sandbox", inside_sandbox: true, cluster_access });
+        }
+        println!("{}", heading("Current sandbox"));
+        kv("Cluster access", if cluster_access { "yes" } else { "no" });
+        println!("Run {} on the host for full settings.", hint("podly info"));
+        return Ok(());
+    }
     let loc = WorkspaceLocation::locate(cwd);
     let names = SessionNames::new(&paths.state_dir, &loc.name);
-    let inside = env.env_var("PODLY_SANDBOX").as_deref() == Some("1");
     let available = runner.check_available().is_ok();
-    let project_socket =
-        env.env_var("PODLY_CLUSTER_DIR").is_some_and(|folder| Path::new(&folder).join("socket").exists());
-    if inside && !available && project_socket && json {
-        return print_json(&std::collections::BTreeMap::from([("inside_sandbox", true), ("cluster_access", true)]));
-    }
-    ensure!(
-        available || !inside,
-        "you are inside a sandbox, and its settings are not visible here. Run `podly info` on the host"
-    );
     let (status, running) = if !available {
         ("unknown (Podman unavailable)", None)
     } else {
@@ -1322,8 +1415,13 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
     };
     let unapproved = trust::unapproved(paths, &loc)?;
     let up = running.is_some();
-    let saved = if up { read_saved_options(&names.session_dir)? } else { SavedOptions::default() };
-    let settings = resolve_settings(paths, &loc, saved.offline, &saved.allow, &saved.podman_opts)?;
+    let (settings, temporary_allow, restart_required) = if up {
+        let saved = read_saved_options(&names.session_dir)?;
+        let changed = saved.changed(paths, &loc).unwrap_or(true);
+        (saved.settings, saved.allow, changed)
+    } else {
+        (resolve_settings(paths, &loc, false, &[], &[])?, vec![], false)
+    };
     let mode = if !settings.uses_proxy {
         "offline"
     } else if settings.offline {
@@ -1335,14 +1433,11 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
     let codex_config = paths.codex_dir.join("config.toml");
     let claude_config = paths.claude_dir.join("settings.json");
     let blocked = (up && settings.uses_proxy).then(|| blocked_list(runner, &names.proxy, 10)).filter(|s| !s.is_empty());
-    if inside {
-        notice(
-            "you are inside a sandbox. This describes a nested sandbox that `podly run` would start here. For the sandbox you are in, run `podly info` on the host",
-        );
-    }
     if json {
         #[derive(Serialize)]
         struct Description<'a> {
+            scope: &'static str,
+            restart_required: bool,
             name: &'a str,
             status: &'a str,
             host_path: &'a Path,
@@ -1366,6 +1461,8 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
             cluster_access: bool,
         }
         return print_json(&Description {
+            scope: "project",
+            restart_required,
             name: &loc.name,
             status,
             host_path: &loc.ws,
@@ -1375,7 +1472,7 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
             recipe_dir: settings.recipe_dir.as_deref(),
             network: mode,
             allowlist: &settings.allow_file,
-            temporary_allow: &saved.allow,
+            temporary_allow: &temporary_allow,
             blocked: blocked.as_deref(),
             env_file: &settings.env_file,
             config_dir: &paths.config_dir,
@@ -1385,18 +1482,17 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
             unapproved: &unapproved,
             podman_options: &settings.all_opts,
             volumes: &settings.volumes,
-            inside_sandbox: inside,
-            cluster_access: if inside {
-                project_socket
-            } else {
-                running.as_ref().is_some_and(|c| c.mounts.iter().any(|m| m.destination == "/run/podly-cluster"))
-            },
+            inside_sandbox: false,
+            cluster_access: running.as_ref().is_some_and(Container::has_cluster_access),
         });
     }
 
-    println!("{}", heading("Sandbox"));
+    println!("{}", heading(if up { "Running sandbox" } else { "Project settings" }));
     kv("Name", &loc.name);
     kv("Status", state(io::stdout(), status));
+    if let Some(agent) = &running {
+        kv("Cluster access", if agent.has_cluster_access() { "yes" } else { "no" });
+    }
     kv("Host path", loc.ws.display());
     kv("Sandbox path", &loc.cws);
     if !loc.sub.is_empty() {
@@ -1414,7 +1510,7 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
     if !settings.offline {
         kv("Allowlist", settings.allow_file.display());
     }
-    kv_join("Temporary allow", &saved.allow, " ");
+    kv_join("Temporary allow", &temporary_allow, " ");
     kv_opt("Blocked", blocked);
     kv("Environment", settings.env_file.display());
     kv("Podly config", paths.config_dir.display());
@@ -1425,6 +1521,9 @@ pub fn describe_sandbox(app: App<'_>, json: bool) -> Result<()> {
     kv_join("Podman options", &settings.all_opts, " ");
     let vols: Vec<String> = settings.volumes.iter().map(|v| format!("{}:{}", v.name, v.dest)).collect();
     kv_join("Volumes", &vols, ", ");
+    if restart_required && let Some(agent) = &running {
+        restart_notice(agent, settings.offline);
+    }
     Ok(())
 }
 
@@ -1461,7 +1560,7 @@ pub fn export_images(app: App<'_>, file: &Path, trust: bool) -> Result<()> {
     }
     runner.checked(&args.refs(), "cannot save images")?;
     notice(format_args!(
-        "exported to {}. Copy it and this project's .podly/ to the other host, then run `podly images import FILE` there",
+        "exported images to {}. Copy the archive and this project's .podly/ folder to the destination host. On that host, run `podly images import FILE`",
         file.display()
     ));
     Ok(())
@@ -1487,7 +1586,7 @@ pub fn import_images(app: App<'_>, file: &Path, trust: bool) -> Result<()> {
             "the archive was built from a different Containerfile. Copy the same .podly/ to both hosts"
         );
     }
-    notice(format_args!("imported images from {}. Restart any running sandbox to use them", file.display()));
+    notice(format_args!("imported images from {}. Restart running sandboxes to use the new images", file.display()));
     Ok(())
 }
 
@@ -1501,7 +1600,7 @@ pub fn build_all_images(app: App<'_>, trust: bool) -> Result<()> {
     if let Some(ref recipe_dir) = settings.recipe_dir {
         build_image(runner, &settings.image, recipe_dir, "requested", &[])?;
     }
-    notice("images ready; restart any running sandbox to use them");
+    notice("images ready. Restart running sandboxes to use the new images");
     Ok(())
 }
 
@@ -1516,7 +1615,7 @@ pub fn run_init(runner: &dyn Podman, paths: &AppPaths, cwd: &Path) -> Result<()>
         notice(format_args!("created\n  {}", names.join("\n  ")));
         trust::approve(paths, &loc, created)?;
     }
-    notice("remove .example to enable a template.\n  Inspect the settings with `podly info`.");
+    notice("remove the .example suffix to enable a template.\n  Inspect the settings with `podly info`.");
     if runner.running(&SessionNames::new(&paths.state_dir, &loc.name).agent) {
         notice("a sandbox is already running here. To use the new settings, run `podly stop`, then `podly run`");
     } else {

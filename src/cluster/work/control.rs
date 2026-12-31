@@ -76,6 +76,13 @@ fn lock_file(dir: &Path) -> Result<Lock> {
     Ok(Lock(File::options().create(true).truncate(false).read(true).write(true).open(dir.join("running"))?))
 }
 
+/// Cache maintenance must leave stop and start requests alone.
+pub(super) fn idle(dir: &Path) -> Result<Lock> {
+    let lock = lock_file(dir)?;
+    lock.0.try_lock().context("worker is running. Run podly worker stop --drain --wait before clearing its cache")?;
+    Ok(lock)
+}
+
 /// Keep the lock through the last delivery and closure of the journal.
 pub(crate) fn running(dir: &Path, explicit: bool) -> Result<Option<Lock>> {
     let lock = lock_file(dir)?;
@@ -153,11 +160,11 @@ pub(crate) fn stop(dir: &Path, drain: bool, wait: bool) -> Result<()> {
         }
         if !open.is_empty() || (jobs.try_exists()? && fs::read_dir(jobs)?.next().transpose()?.is_some()) {
             bail!(
-                "the supervisor stopped with unfinished reports or results. Run podly worker start to resume supervision, then repeat the stop"
+                "the worker stopped with pending jobs or results. Run `podly worker start` to resume supervision, then repeat `podly worker stop` with the same options"
             );
         }
         if journal.store().0.table_exists(None, "generation")? {
-            withdraw(dir, &mut journal, requested).context("cannot confirm the stop with the server. Retry the stop after reconnecting or run podly worker start to resume supervision")?;
+            withdraw(dir, &mut journal, requested).context("cannot confirm the stop with the server. After reconnecting, repeat `podly worker stop` with the same options or run `podly worker start` to resume supervision")?;
         }
     }
     confirmed(dir)?;
@@ -188,7 +195,7 @@ fn withdraw(dir: &Path, journal: &mut Journal, mode: Mode) -> Result<()> {
         sync.stats.state = "stopped".into();
         let Reply::Work { idle, jobs, .. } = crate::cluster::serve::call(&mut server, &Request::Sync(sync), &[])?.0
         else {
-            bail!("unexpected answer")
+            bail!("unexpected server response to worker shutdown report")
         };
         if idle {
             return Ok(());
@@ -198,7 +205,10 @@ fn withdraw(dir: &Path, journal: &mut Journal, mode: Mode) -> Result<()> {
             if mode == Mode::Cancel {
                 journal.refuse(&job, Cause::Canceled, "canceled")?;
             }
-            let record = journal.store().get(&job.id)?.context("an assigned job still needs to run for the drain")?;
+            let record = journal
+                .store()
+                .get(&job.id)?
+                .context("the worker must run an assigned job before the drain can finish")?;
             news.push(record);
         }
         anyhow::ensure!(!news.is_empty(), "the server still has outstanding assignments");

@@ -23,10 +23,12 @@ def ready(check):
         except subprocess.CalledProcessError:
             pass
         time.sleep(0.1)
-    raise AssertionError("startup timed out")
+    raise AssertionError("timed out waiting for the cluster")
 
 
 def stored():
+    # Collection can finish before the worker has cached its confirmed outputs.
+    ready(lambda: not any(Path("state/cluster/worker/jobs").iterdir()))
     return tuple(sum(p.stat().st_size for p in d.glob("*/*")) for d in Path("state/cluster").glob("*/files"))
 
 

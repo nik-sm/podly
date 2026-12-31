@@ -92,7 +92,8 @@ RUN curl -fsSL https://chatgpt.com/codex/install.sh -o /tmp/install-codex.sh \
 RUN curl -fsSL https://claude.ai/install.sh -o /tmp/install-claude.sh \
     && bash /tmp/install-claude.sh \
     && /home/dev/.local/bin/claude --version \
-    && rm /tmp/install-claude.sh
+    && rm /tmp/install-claude.sh \
+    && rm -rf /home/dev/.claude.json /home/dev/.claude
 
 # Mount points, and an empty .zshrc so zsh doesn't open its new-user wizard when no
 # dotfiles are set up (a .zshrc in the dotfiles folder replaces it).

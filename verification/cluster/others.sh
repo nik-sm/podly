@@ -27,6 +27,8 @@ depends 3 '{}' scoped Spec 'INVARIANT SameProject' 0
 depends 3 '{}' project Spec 'INVARIANT SameProject' 12
 depends 3 '{}' loop Spec 'INVARIANT NoLoop' 12
 depends 3 '{}' place Spec 'PROPERTY Kept' 13
+depends 3 '{}' none Spec 'PROPERTY NoSkip' 0
+depends 3 '{}' offset Spec 'PROPERTY NoSkip' 13
 depends 3 '{2}' reserve Fair 'PROPERTY Scheduled' 13
 for fault in loop shallow; do
     depends 3 '{}' "$fault" Fair 'PROPERTY Returns' 13
@@ -43,8 +45,9 @@ run_tlc Drain Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
 for fault in late cancel early undelivered unconfirmed restart invalid stale unlocked localOnly; do
     run_tlc Drain Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
-run_tlc Workspace Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
-for fault in overlap reuse failed forgetRecovered partial rejoin journal membership mount removed; do
+run_tlc Workspace Spec 'INVARIANT Safe CanTrim' 0 'CONSTANT Fault = "none"'
+run_tlc Workspace Spec 'INVARIANT CanTrim' 12 'CONSTANT Fault = "scan"'
+for fault in overlap reuse interrupted forgetRecovered partial rejoin journal membership mount removed; do
     run_tlc Workspace Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
 run_tlc Affinity Spec 'INVARIANT Safe
@@ -87,7 +90,8 @@ run_tlc Producers Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
 for fault in forget project lost traverse cycle canceled; do
     run_tlc Producers Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done
-run_tlc Delivery Spec 'INVARIANT Safe' 0 'CONSTANT Fault = "none"'
+run_tlc Delivery Spec 'INVARIANT Safe CanWait' 0 'CONSTANT Fault = "none"'
+run_tlc Delivery Spec 'INVARIANT CanWait' 12 'CONSTANT Fault = "rejoin"'
 for fault in unsynced dedup required log root empty early retry redeliver append prefix deleted; do
     run_tlc Delivery Spec 'INVARIANT Safe' 12 "CONSTANT Fault = \"$fault\""
 done

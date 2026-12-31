@@ -42,7 +42,7 @@ pub fn stage(
     canceled: &AtomicBool,
     progress: &super::metrics::Progress,
 ) -> Result<Prepared> {
-    let spec: Spec = serde_json::from_str(&job.spec).context("cannot understand the job")?;
+    let spec: Spec = serde_json::from_str(&job.spec).context("invalid job specification")?;
     if let Some(id) = &spec.image {
         loop {
             match super::images::prepare(id, server, files, &containers.images(), canceled, progress) {
@@ -65,16 +65,16 @@ pub fn stage(
         let result = fetch(files, server, &job.id, &spec, canceled, progress).and_then(|tree| {
             let prior = if spec.incremental.is_some() {
                 let Reply::Previous(id) = call(server, &Request::Previous { job: job.id.clone() }, &[])?.0 else {
-                    bail!("unexpected answer")
+                    bail!("unexpected server response to previous build lookup")
                 };
                 id
             } else {
-                None
+                super::workspace::Previous::Fresh(super::workspace::Reuse::NoMatchingBuild)
             };
             Ok((tree, prior))
         });
         let error = match result {
-            Ok((tree, prior)) => match containers.prepare_build(job, Some((files, &tree)), prior.as_deref()) {
+            Ok((tree, prior)) => match containers.prepare_build(job, Some((files, &tree)), prior) {
                 Ok(prepared) => return Ok(prepared),
                 Err(error) => error,
             },
@@ -89,7 +89,7 @@ pub fn stage(
         // A damaged copy is deleted now, and comes again.
         tries += 1;
         if tries == 3 {
-            return Err(error.context("cannot prepare the files of the job"));
+            return Err(error.context("cannot prepare job files after three attempts"));
         }
     }
 }
@@ -130,9 +130,9 @@ fn fetch(
         vec![]
     } else {
         let Reply::Sources(lists) = call(server, &Request::Sources { job: id.into() }, &[])?.0 else {
-            bail!("unexpected answer")
+            bail!("unexpected server response to dependency lookup")
         };
-        ensure!(lists.len() == needs.len(), "upstream list mismatch");
+        ensure!(lists.len() == needs.len(), "server returned the wrong number of dependency manifests");
         lists
     };
     let mut get = |wanted| receive(files, server, wanted, canceled, progress, false);
@@ -192,10 +192,10 @@ struct Parcel {
 }
 
 impl Sender {
-    pub fn start(containers: Containers, server: Membership) -> Self {
+    pub fn start(containers: Containers, server: Membership, cache: Option<Arc<Files>>) -> Self {
         let shared = Arc::<Mutex<Shared>>::default();
         let own = shared.clone();
-        thread::spawn(move || deliver(&containers, server, &own));
+        thread::spawn(move || deliver(&containers, server, &own, cache.as_deref()));
         Self { shared }
     }
 
@@ -226,7 +226,7 @@ impl Sender {
 
 /// Runs until the process ends, which can happen at any moment. The folder of
 /// a job is there until the server has everything.
-fn deliver(containers: &Containers, mut server: Membership, shared: &Mutex<Shared>) {
+fn deliver(containers: &Containers, mut server: Membership, shared: &Mutex<Shared>, cache: Option<&Files>) {
     let mut parcels: Vec<Parcel> = Vec::new();
     loop {
         let mut later = Vec::new();
@@ -289,8 +289,9 @@ fn deliver(containers: &Containers, mut server: Membership, shared: &Mutex<Share
                 shared.lock().trouble = None;
                 if done {
                     step("confirmed");
-                    let job = parcels.swap_remove(place).job;
-                    if let Err(error) = retire(containers, &job) {
+                    let parcel = parcels.swap_remove(place);
+                    let job = &parcel.job;
+                    if let Err(error) = retire(containers, &parcel, cache) {
                         eprintln!(
                             "podly worker: cannot remove job {job}: {error:#}. Cleanup resumes at the next worker start."
                         );
@@ -309,11 +310,15 @@ fn deliver(containers: &Containers, mut server: Membership, shared: &Mutex<Share
 
 /// A restart redelivers any finished job whose folder still bears its ID.
 /// Commit the rename before deleting even one file. No job ID contains a dot.
-fn retire(containers: &Containers, job: &str) -> Result<()> {
+fn retire(containers: &Containers, parcel: &Parcel, cache: Option<&Files>) -> Result<()> {
+    let job = &parcel.job;
     let retired = containers.folder.join(format!(".retired-{job}"));
     fs::rename(containers.job(job), &retired)?;
     File::open(&containers.folder)?.sync_all()?;
     step("retired");
+    if let Some(cache) = cache {
+        parcel.upload.retain(cache, &containers.job(job), &retired);
+    }
     remove_all(&retired)
 }
 
@@ -386,7 +391,7 @@ impl Parcel {
                         return Ok(false);
                     }
                 }
-                _ => bail!("unexpected answer"),
+                _ => bail!("unexpected server response to result delivery"),
             }
         }
         self.paused = false;
@@ -398,9 +403,9 @@ impl Parcel {
             }
             Reply::Full => {
                 *paused = true;
-                bail!("the disk of the server is almost full")
+                bail!("server disk is almost full")
             }
-            _ => bail!("unexpected answer"),
+            _ => bail!("unexpected server response to file upload"),
         });
         if self.paused { Ok(false) } else { sent.map(|()| false) }
     }
