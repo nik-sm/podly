@@ -1,7 +1,7 @@
 """Virtual machines on a private network. A test can cut their power and their cables.
 
-Needs rootless Podman, and /dev/kvm for normal speed. Uses the QEMU of this
-machine, or downloads Debian's into target/machines. Nothing needs root.
+Needs rootless Podman, and /dev/kvm for normal speed. Uses the host's QEMU
+or downloads it with APT into target/machines. Nothing needs root.
 """
 import json
 import os
@@ -27,7 +27,8 @@ def run(*command, **options):
 
 def find_qemu():
     """The folder of the programs and the environment they need."""
-    if found := shutil.which("qemu-system-x86_64"):
+    found = shutil.which("qemu-system-x86_64")
+    if found and Path(found).with_name("qemu-img").is_file():
         return Path(found).parent, dict(os.environ), []
     tools = CACHE / "qemu"
     if not tools.exists():

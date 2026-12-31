@@ -9,7 +9,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from lab import Lab, build_disk
+from lab import Lab, build_disk, find_qemu
 
 IMAGE = "docker.io/library/debian:trixie-slim"
 
@@ -483,7 +483,9 @@ if __name__ == "__main__":
     if len(names) == 1:
         TESTS[names[0]](podly)
         sys.exit()
-    build_disk()  # Only once.
+    # Finish shared downloads and disk creation before starting parallel tests.
+    find_qemu()
+    build_disk()
     start = time.monotonic()
     running = {name: subprocess.Popen([sys.executable, __file__, podly, name], stdout=subprocess.PIPE,
                                       stderr=subprocess.STDOUT, text=True) for name in names or TESTS}

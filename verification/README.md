@@ -19,7 +19,7 @@ Run the model from the repository root on Linux x86-64. The script downloads its
 
 `cluster/cluster.sh`, `cluster/supply.sh` and `cluster/others.sh` list all cases. Some cases disable one rule. TLC must find the expected counterexample for each disabled rule.
 
-The virtual machines need x86-64 Linux with rootless Podman. They are slow without `/dev/kvm`. If QEMU is missing, the script downloads Debian's into `target/machines`.
+The virtual machines need x86-64 Linux with rootless Podman. They are slow without `/dev/kvm`. Install `qemu-system-x86` and `qemu-utils` or let the script download them from the host's APT repositories into `target/machines`.
 
 ```sh
 cargo build --locked

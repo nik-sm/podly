@@ -82,5 +82,7 @@ jobs:
       - name: Virtual machines that lose power and network
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-system-x86 qemu-utils
           sudo chmod 666 /dev/kvm
           timeout 600 python3 verification/machines/test.py target/debug/podly
