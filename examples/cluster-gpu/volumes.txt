@@ -1,3 +1,0 @@
-# Persistent caches shared across restarts (isolated per sandbox/worker).
-pip-cache:/home/dev/.cache/pip
-hf-cache:/home/dev/.cache/huggingface

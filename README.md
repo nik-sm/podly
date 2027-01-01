@@ -4,140 +4,89 @@
   <img src="docs/assets/logo.webp" alt="podly" width="288">
 </p>
 
-`podly` is a sandbox for coding agents. Use it to run a single local sandbox (`podly run --help`), or to set up workers on multiple machines (`podly worker --help`) and then schedule jobs to them across a shared filesystem (`podly cluster --help`). The underpinning for the scheduler is a serverless transactional key-value database that lives on the shared filesystem.
-
-The local sandbox runs on Linux and macOS. Workers run only on Linux.
+Podly runs coding agents in rootless Podman sandboxes. A Podly cluster lets several agents submit jobs to a pool of Linux machines. The local sandbox runs on Linux and macOS.
 
 ## Install
 
-Download a [release](https://github.com/nik-sm/podly/releases) and put it on your `PATH`, or install from source:
+Put a [release binary](https://github.com/nik-sm/podly/releases) on your `PATH`. To build from a checkout with Rust 1.89 or later, run the following command in the repository root.
 
 ```sh
-cargo install --locked --git https://github.com/nik-sm/podly --bin podly
+cargo install --path . --locked
 ```
 
-Building from source needs Rust 1.89 or later.
+Install [Podman](https://podman.io/docs/installation) 4.3 or later for the current user. On macOS, initialize and start the Podman machine. Run `podly` for an overview. Add `--help` to any command for details.
 
-The sandbox and workers also need [Podman](https://podman.io/docs/installation) 4.3 or later, without root.
+## Start a sandbox
+
+Run the following command in the project folder.
 
 ```sh
-sudo apt install podman     # Debian, Ubuntu
-sudo dnf install podman     # Fedora and relatives
-brew install podman         # macOS, then: podman machine init && podman machine start
+podly run
 ```
 
-Run `podly` for an overview and add `--help` to any command.
+The first start builds the images. Run your coding agent inside the sandbox. Type `exit` to leave the shell. The sandbox keeps running until the host reboots or the operator stops the sandbox.
 
-## Sandbox
+From another host terminal in the project folder, inspect the settings, allow a site until the sandbox stops and run a disposable offline command.
 
 ```sh
-cd ~/src/my-app
-podly run                      # start this folder's sandbox, or return to it
-podly tmp --offline -- whoami  # run one command in a disposable sandbox
+podly info
+podly allow docs.rs
+podly tmp --offline -- whoami
 podly stop
 ```
 
-The first sandbox start builds the images, which takes a few minutes. Then run `claude` or `codex` inside.
-Leave with `exit`. The sandbox keeps running until `podly stop` or a reboot.
+A Squid proxy limits network access to allowed hosts. The default list supports Claude Code and Codex. Run `podly init` for project settings. The [sandbox guide](docs/sandbox.md) covers sign-in, packages, volumes, local models and offline use.
 
-It can reach only the sites on an allowlist, enforced by a squid proxy. This defaults to the minimum needed for claude and codex.
+## Start a cluster
 
-```sh
-podly allow docs.rs                # allow a site until podly stop
-podly allow docs.rs --save         # allow it from now on
-podly info                         # show settings, mounts and blocked sites
-```
+For a server and two workers that keep running after logout, follow the [cluster setup runbook](docs/cluster-setup.md). It includes a connection test and shows how to join remote workers over SSH. Upgrading from v0.3.0? Read the [migration notes](CHANGELOG.md#v040) first.
 
-Run `podly init` to give a project its own allowlist, packages and volumes.
-The [sandbox guide](docs/sandbox.md) covers settings, sign-in, local models, offline use and nested containers.
-
-## Jobs
-
-To run jobs across multiple machines, every machine needs the same folder mounted, for example [over NFS](docs/nfs.md).
-Start a podly worker on each machine that should run jobs.
+On the server, build the default image and start the server in the foreground.
 
 ```sh
-mkdir -p /mnt/cluster/mailbox      # once, in the shared folder
-podly worker start --mailbox /mnt/cluster/mailbox --scratch /scratch/podly --gpus auto --save
+podly build
+podly cluster init
 ```
 
-Run `sudo loginctl enable-linger $USER` once on each worker machine, or logging out can stop the worker.
+Run `podly cluster invite` in another server terminal. On each worker, run `podly cluster join HOST` with the server name or IP address and enter the private ten-minute code. Workers fetch images from the server. Only the server needs an incoming TCP port, normally 7312. Podly uses TLS. The [operator guide](docs/cluster-operations.md) includes an SSH tunnel example, a single-machine setup and optional boot services.
 
-Then submit from any machine that has the folder.
+Submit from the server or from an agent sandbox that the operator started with `podly run --cluster`.
 
 ```sh
-export PODLY_MAILBOX=/mnt/cluster/mailbox
-podly cluster submit --cmd 'echo hello > output/hello.txt' --wait  # block until the job finishes
-podly cluster submit --gpus 1 --input data.csv train.py            # schedule a job and provide data and a launch script
-podly cluster status           # see jobs and outcomes
-podly cluster dashboard        # watch machines and jobs in realtime
+podly cluster workers
+job_id=$(podly cluster submit --cmd 'echo started; echo hello >output/message')
+podly cluster collect "$job_id" results
+cat results/message
 ```
 
-Jobs run in the image of the project where you start the worker. Add packages in its `.podly/Containerfile`.
-A script needs a shebang line such as `#!/usr/bin/env python3`, unless it is a Bash script.
-A script works in a folder of its own on a fast local disk. Data written back to `output/` is returned to the shared folder after the job.
-**A job starts at most once.** If a machine dies, its jobs are marked as crashed, and you can decide whether to run them again.
+Each job runs in a private offline container. **The default request is 1 CPU, 4 GB of RAM, 1 GB of scratch space and no GPU.** Increase `--cpus` and `--ram-gb` for large builds. Jobs have no default time limit.
 
-To try it on one Linux machine without Podman, run `cargo build --locked && bash examples/demo.sh` in the repo.
-The guides to [jobs](docs/jobs.md) and [workers](docs/workers.md) cover setup, daily use, GPUs and what to do when something fails.
+The worker streams logs and sends results when the job ends. The server keeps files until explicit cleanup. Preview bulk cleanup carefully because host commands cover all projects. Each job starts at most once. Podly never retries automatically.
 
-## Database
+Use `podly ls` on the server to find a sandbox started with `podly run --cluster`. From any directory, `podly attach NAME -- podly cluster status` shows a summary of the project’s jobs. The [sandbox guide](docs/sandbox.md#2-leave-and-return) shows how to resume a tmux session over SSH.
 
-```sh
-podly db init ./database
-podly db put ./database greeting hello
-podly db get ./database greeting
-```
-
-Several processes and machines can use the same database at once. A reader sees one consistent version, which may be slightly old.
-The database is new and keeps its whole history, so it suits small amounts of important data rather than frequent updates.
-Check [whether your filesystem is suitable](docs/database.md#is-the-filesystem-suitable) before you share it.
-Use it from the [command line](docs/database.md) or as a [Rust library](crates/podly-db/README.md).
-
-## For coding agents
-
-Add this to your project's `AGENTS.md` or `CLAUDE.md`.
-
-> `podly commands --json` lists all commands and flags. `podly cluster spec` explains job scripts.
-> Check `podly cluster nodes --json` and preview with `podly cluster submit --dry-run --json ./run.sh` before submitting.
+- [Run jobs](docs/jobs.md) covers scripts, files, build images, dependencies, incremental builds and cleanup. Read it offline with `podly cluster guide`.
+- [Operate a cluster](docs/cluster-operations.md) covers worker settings, limits, monitoring, shared storage and recovery.
+- [Cluster design](docs/cluster-design.md) explains scheduling, isolation and failure guarantees.
 
 ## Safety and known limits
 
-The sandbox limits what an agent can read and reach. It does not make it safe to run files written by an untrusted agent.
-Treat a repo an agent has worked on as you would treat code from a stranger.
+- **Project files.** Podly mounts the project folder writable. An agent can change source files, Git settings, editor settings and secrets. Host commands, including Git and editors, can run code an agent wrote. Review changes from an untrusted agent before using the project on the host.
+- **Network access.** An agent can send readable files to any allowed site. Provider-side web search runs outside the sandbox proxy.
+- **Sandbox images.** Host builds of the sandbox image have direct internet access, even with `--offline`. Review changes to `.podly/` on the host, including removed files. Podly applies changes only after approval. Avoid linking host settings to project files.
+- **Job images.** The agent builds job images inside the sandbox under the sandbox network policy. Cluster access grants a project socket and the additional container permissions needed for rootless Podman. The agent cannot use the host Podman socket through Podly.
+- **Shared state.** Sandboxes on one account share agent logins, transcripts and settings. Cluster workers are trusted. Joined machines can inspect every job and result. The optional shared volume exposes datasets and live output across projects.
+- **Additional permissions.** Host mounts, devices, capabilities and custom security options can weaken isolation.
+- **Cluster records.** Never copy, restore or share a live or old cluster state directory. Restoring a VM snapshot can let a job start twice. Save important results separately.
 
-**What the sandbox protects**
+## Development
 
-- Only the current podly project folder is mounted (if a parent directory has a `.podly` dir, that is considered as the project root)
-- Network access goes through a second container running a proxy that allows only listed hosts.
-- New or changed `.podly/` settings need your approval on the host. An agent can edit them, but Podly keeps using what you last approved. Podly's own settings cannot be changed from inside, unless they are links to files in the project.
-
-**What it does not protect**
-
-- **The project folder.** It is mounted writable. An agent can read and change everything in it, including `.git`, editor settings and any passwords there.
-  After an untrusted agent has worked in it, commands you run there on the host can execute code the agent wrote. This includes builds, tests, `git status` and opening the folder in an editor.
-- **Data sent to allowed hosts.** An agent can send any file it can read, including `.env`, to a host on the allowlist.
-  Web search in Claude and Codex runs on the provider's servers, outside this proxy.
-- **Image builds.** Building an image has direct internet access, even with `--offline`. This is why `.podly/` changes need approval.
-- **Shared agent state per machine.** Sandboxes share Claude and Codex logins, settings and transcripts across the machine.
-  An agent in one project can read conversations from others, and change settings that run commands in their sandboxes.
-- **Wider access you grant.** You can add podman options such as `--volume`, `--device`, `--cap-add` and `--security-opt` as needed, but these also weaken isolation.
-- **Cluster jobs.** Jobs on a worker can affect each other and the shared folder. Submit only code you trust, and [keep secrets out](docs/jobs.md#what-jobs-share).
-- **Failing hardware.** If a GPU drops out without a reboot, the remaining ones can be renumbered, and jobs can fail or share a GPU until you restart the worker.
-- **Cloned machines.** Workers on machines with the same `/etc/machine-id` can be mistaken for each other. Give each clone its own.
-
-## Guides
-
-| Topic | Guide | How it works |
-|---|---|---|
-| Sandbox | [Guide](docs/sandbox.md) · [Example settings](examples/README.md) | [Safety](#safety-and-known-limits) |
-| Jobs | [Jobs](docs/jobs.md) · [Workers](docs/workers.md) · [Job scripts](docs/task-spec.md) | [Internals](docs/internals.md) · [What jobs share](docs/jobs.md#what-jobs-share) |
-| Database | [Guide](docs/database.md) | [Library](crates/podly-db/README.md) |
-| This project | [Development](AGENTS.md) | [Models and tests](verification/README.md) |
+See [example settings](examples/README.md), [development instructions](AGENTS.md) and [models and tests](verification/README.md).
 
 ## Uninstall
 
-1. Run `podly ls` then `podly stop NAME` for each sandbox, and `podly worker stop` on each worker machine.
-2. Delete the `podly` binary, or run `cargo uninstall podly`.
-3. Look through `podman ps -a`, `podman volume ls` and `podman images`, and remove anything that starts with `podly-` or `localhost/podly-`.
-4. Delete `~/.config/podly` and `~/.local/state/podly` (holds agent logins and transcripts).
+1. Drain each worker with `podly worker stop --drain --wait`. Stop foreground servers with Ctrl+C. Run `podly cluster uninstall-services` on machines with installed services.
+2. Use `podly ls` to find running sandboxes. Run `podly stop` in each project.
+3. Remove the binary or run `cargo uninstall podly` for a Cargo installation.
+4. Inspect `podman ps -a`, `podman volume ls` and `podman images`. Remove only Podly resources that you no longer need. Preserve volumes with project data.
+5. Review `~/.config/podly` and `~/.local/state/podly` before deletion. These directories can contain settings, agent logins, transcripts and cluster results.

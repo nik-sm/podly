@@ -1,10 +1,24 @@
-Examples:
-  podly worker doctor --mailbox /mnt/mailbox --scratch /scratch/podly
-  podly worker start --mailbox /mnt/mailbox --scratch /scratch/podly --save
-  podly worker stop --drain             Finish running jobs, take no new ones
-  podly worker stop                     Stop now and cancel running jobs
-  podly worker stop --name oak --gone   The machine oak will never come back
+Run podly cluster join HOST once on this worker. Enter the code printed by
+podly cluster invite on the server. The worker starts in the foreground
+unless you use --no-start or --install-services. Use --save to keep settings.
 
-The mailbox is a folder that all machines share. Scratch is a fast local folder.
-Add --gpus auto to offer NVIDIA GPUs.
-After a crash or reboot, run start again. Start and stop are safe to repeat.
+  podly worker start                   Start the service or a foreground worker
+  podly worker start --cpus 2 --save   Offer two CPUs and save the settings
+  podly worker start --runtime runc    Use runc for one foreground run
+  podly worker cache                   Show cached files and idle workspaces
+  podly worker cache --clear           Clear the cache on a stopped worker
+  podly worker doctor --json           Check saved settings and connectivity
+  podly worker stop --drain --wait     Finish assigned jobs and stop
+  podly worker stop                    Cancel assigned jobs and stop
+
+With --wait, podly worker stop waits for result delivery, server confirmation
+and worker exit. The worker needs a server connection to confirm the stop.
+The stop command never starts a worker.
+
+Ctrl-C stops the foreground worker. Running jobs continue.
+Run podly worker start to resume supervision.
+
+If the host cannot enforce CPU and memory limits, --no-enforce-resource-limits
+allows jobs to exceed their reservations. Use --enforce-resource-limits to
+restore enforcement. Use --reset to start from defaults. Add --save to keep
+the new settings.

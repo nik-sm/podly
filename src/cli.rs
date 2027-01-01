@@ -5,32 +5,18 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use clap::{
-    Command, CommandFactory, Parser, Subcommand,
+    Arg, ArgAction, Command, CommandFactory, Id, Parser, Subcommand,
     builder::styling::{AnsiColor, Style, Styles},
 };
 use serde::Serialize;
 
 #[cfg(target_os = "linux")]
-use crate::{
-    assets::TASK_SPEC_MD,
-    cluster_cmd::{
-        Age, SubmitArgs, WaitOptions, cluster_cancel, cluster_cleanup, cluster_cleanup_older, cluster_dashboard,
-        cluster_logs, cluster_nodes, cluster_resubmit, cluster_status, cluster_submit, cluster_wait, parse_age,
-        parse_seconds,
-    },
-    config::resolve_mailbox_dir,
-    mailbox::Mailbox,
-    worker::run_worker,
-    worker_cmd::{
-        RegisterArgs, WorkerNodeArgs, WorkerPathGpuArgs, resolve_worker_config, run_worker_doctor, start_worker,
-        stop_worker, worker_logs, worker_shell,
-    },
-};
+use crate::cluster::cli::{ClusterCommand, WorkerCommand};
 use crate::{
     config::AppPaths,
-    output::{hint, print_json, print_table},
+    output::{hint, notice, print_json, print_table},
     runner::{HostEnv, Podman},
     sandbox::{
         AllowArgs, SandboxLaunchArgs, TmpArgs, allow_hosts, attach_sandbox, build_all_images, describe_sandbox,
@@ -62,8 +48,8 @@ fn styled(help: &str) -> String {
 #[command(
     styles = HELP_STYLES,
     name = "podly",
-    version,
-    about = "Podly: sandboxes for coding agents, a job queue for your machines and a small database",
+    version = env!("PODLY_VERSION"),
+    about = "Podly: sandboxes for coding agents, and a job queue for your machines",
     help_template = "{about}{after-help}\n",
     after_help = styled(include_str!("../docs/cli/podly.txt"))
 )]
@@ -74,26 +60,33 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum TopCommand {
-    /// List all commands and subcommands
+    /// List all commands or the subcommands of a specific command
     Commands {
-        /// Include flag names in a machine-readable command index
+        /// Show only this command, such as `cluster submit`
+        #[arg(value_name = "COMMAND")]
+        command: Vec<String>,
+        /// Describe all arguments and options as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Start or re-enter this folder's Podly Sandbox
+    /// Start or re-enter the sandbox for the current folder
+    ///
+    /// Re-entry keeps the running settings. Run podly stop then podly run to apply edits.
+    /// Use podly allow HOST to grant access immediately.
     Run(SandboxLaunchArgs),
     /// Run a disposable sandbox until the command exits
     Tmp(TmpArgs),
-    /// Let this folder's running sandbox reach another site
+    /// Allow the running sandbox to reach additional hosts
     Allow(AllowArgs),
     /// Enter a running sandbox by name from `podly ls`
     Attach {
+        /// Name of the sandbox in `podly ls`
         name: String,
         /// Command to run after -- (default: zsh)
         #[arg(last = true, value_name = "CMD")]
         cmd: Vec<String>,
     },
-    /// Stop this folder's sandbox, or the one named NAME
+    /// Stop the sandbox for the current folder or a named sandbox
     Stop {
         /// Optional sandbox name (from `podly ls`)
         name: Option<String>,
@@ -106,15 +99,17 @@ pub enum TopCommand {
     },
     /// Create .podly/ templates in the current directory
     Init,
-    /// Show this folder's settings, mounts and blocked hosts
+    /// Show running settings or, when stopped, this project's configuration
+    ///
+    /// Inside a sandbox, show its cluster access. Run podly info on the host for full settings.
     Info {
-        /// Emit resolved settings and sandbox status as JSON
+        /// Print JSON
         #[arg(long)]
         json: bool,
     },
     /// Rebuild base, proxy, and project container images
     Build {
-        /// Use new or changed .podly/ settings without asking
+        /// Approve changes to .podly/, including removals, without asking
         #[arg(long)]
         trust: bool,
     },
@@ -124,29 +119,29 @@ pub enum TopCommand {
         #[command(subcommand)]
         cmd: ImageCommand,
     },
-    /// Keep keys and values in a shared folder, without a server
-    #[command(after_help = styled(include_str!("../docs/cli/db.txt")))]
-    Db(crate::db::DbArgs),
-    /// Let this machine run jobs
+    /// Start, stop or check the worker on this machine
     #[cfg(target_os = "linux")]
     #[command(after_help = styled(include_str!("../docs/cli/worker.txt")))]
     Worker {
-        /// Config (default: ~/.config/podly/worker_config.toml)
-        #[arg(long, global = true, value_name = "FILE")]
-        config: Option<PathBuf>,
         #[command(subcommand)]
-        cmd: WorkerSubcommand,
+        cmd: WorkerCommand,
     },
-    /// Submit jobs and follow them
+    /// Set up a cluster, submit jobs and monitor progress
     #[cfg(target_os = "linux")]
     #[command(after_help = styled(include_str!("../docs/cli/cluster.txt")))]
     Cluster {
-        /// Mailbox path (overrides PODLY_MAILBOX and config)
-        #[arg(long, global = true, value_name = "PATH")]
-        mailbox: Option<PathBuf>,
         #[command(subcommand)]
-        cmd: ClusterSubcommand,
+        cmd: Cluster,
     },
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Subcommand)]
+pub enum Cluster {
+    /// Print the offline job guide and examples in Markdown
+    Guide,
+    #[command(flatten)]
+    Command(ClusterCommand),
 }
 
 impl TopCommand {
@@ -154,11 +149,10 @@ impl TopCommand {
     pub fn only_prints(&self) -> bool {
         match self {
             Self::Commands { .. } | Self::Ls { .. } | Self::Info { .. } => true,
-            Self::Db(args) => args.only_prints(),
             #[cfg(target_os = "linux")]
-            Self::Cluster { .. } => true,
+            Self::Cluster { cmd: Cluster::Guide } => true,
             #[cfg(target_os = "linux")]
-            Self::Worker { cmd, .. } => matches!(cmd, WorkerSubcommand::Doctor { .. } | WorkerSubcommand::Logs { .. }),
+            Self::Cluster { cmd: Cluster::Command(cmd) } => cmd.only_prints(),
             _ => false,
         }
     }
@@ -168,198 +162,20 @@ impl TopCommand {
 pub enum ImageCommand {
     /// Save this project's base, proxy and project images to one file
     Export {
+        /// File to create
         file: PathBuf,
-        /// Use new or changed .podly/ settings without asking
+        /// Approve changes to .podly/, including removals, without asking
         #[arg(long)]
         trust: bool,
     },
     /// Load images saved by `podly images export` for the same project
     Import {
+        /// File from `podly images export`
         file: PathBuf,
-        /// Use new or changed .podly/ settings without asking
+        /// Approve changes to .podly/, including removals, without asking
         #[arg(long)]
         trust: bool,
     },
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Debug, Subcommand)]
-pub enum WorkerSubcommand {
-    #[command(hide = true)]
-    Supervise { stdout: PathBuf },
-    /// Check Podman, host settings, storage and GPUs
-    Doctor {
-        #[command(flatten)]
-        args: WorkerPathGpuArgs,
-        /// Emit checks and fixes as JSON (exit 1 on failure)
-        #[arg(long)]
-        json: bool,
-    },
-    /// Start a sandboxed worker on this host
-    Start(Box<RegisterArgs>),
-    /// Stop this host's worker
-    ///
-    /// Running jobs are canceled unless you add --drain. Safe to repeat.
-    Stop(crate::worker_cmd::StopArgs),
-    /// Show logs of this machine's worker container
-    Logs {
-        /// Worker node name (default: config or hostname)
-        #[arg(long, value_name = "NAME")]
-        name: Option<String>,
-        /// Follow live container log output
-        #[arg(short = 'f', long)]
-        follow: bool,
-        /// Show only the last N lines
-        #[arg(long, value_name = "N")]
-        tail: Option<usize>,
-    },
-    /// Open a shell or run a command in the worker
-    Shell {
-        /// Worker node name (default: config or hostname)
-        #[arg(long, value_name = "NAME")]
-        name: Option<String>,
-        /// Command to run after -- (default: zsh)
-        #[arg(last = true, value_name = "CMD")]
-        cmd: Vec<String>,
-    },
-    /// Worker container entry point and private test harness
-    ///
-    /// Use worker start for cluster work. A private test bypasses the
-    /// sandbox and runs every submitted script as the current user.
-    #[command(hide = true)]
-    Run {
-        /// Execute scripts here as your user. Only for isolated tests with a private mailbox
-        #[arg(long, conflicts_with = "binding")]
-        unsandboxed_test: bool,
-        #[command(flatten)]
-        node: Box<WorkerNodeArgs>,
-        /// GPU model string reported in node status (e.g. "NVIDIA GPU")
-        #[arg(long, value_name = "MODEL", hide = true)]
-        gpu_model: Option<String>,
-        /// Set by `podly worker start`
-        #[arg(long, hide = true)]
-        binding: Option<String>,
-    },
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Debug, Subcommand)]
-pub enum ClusterSubcommand {
-    /// List workers, free resources and health
-    Nodes {
-        /// Emit node list as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Queue a script or a command
-    #[command(after_help = styled(include_str!("../docs/cli/submit.txt")))]
-    Submit(Box<SubmitArgs>),
-    /// Show recent and active jobs, or one job in detail
-    Status {
-        /// Job to show in full detail
-        #[arg(value_name = "ID")]
-        task_id: Option<String>,
-        /// Show every job, not just the next 20 queued and the latest 10 finished
-        #[arg(long)]
-        all: bool,
-        /// Emit job status as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Wait for one or more jobs to finish
-    ///
-    /// Exit codes: 0 success, 1 failure, 2 worker lost or canceled, 3 job or mailbox not visible,
-    /// 4 no live worker could run it for a minute (it stays queued), 124 wait timeout.
-    Wait {
-        /// One or more job IDs to wait for
-        #[arg(required = true, value_name = "ID")]
-        task_ids: Vec<String>,
-        /// Return as soon as any single listed job finishes
-        #[arg(long)]
-        any: bool,
-        /// Give up after this long, such as 10m, and exit 124
-        #[arg(long, value_name = "TIME", value_parser = parse_seconds)]
-        timeout: Option<u64>,
-        /// Emit the results as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Cancel one or more queued or running jobs
-    ///
-    /// Try each ID independently. Exit 1 if any request fails.
-    Cancel {
-        /// One or more job IDs to cancel
-        #[arg(required = true, value_name = "ID")]
-        task_ids: Vec<String>,
-        /// Emit one outcome per job as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Submit a copy of an earlier job, for example after its worker crashed
-    Resubmit {
-        /// Job to copy, with its script, settings and inputs
-        #[arg(value_name = "ID")]
-        task_id: String,
-        /// Print only the new job ID
-        #[arg(short = 'q', long, conflicts_with = "json")]
-        quiet: bool,
-        /// Emit structured JSON output
-        #[arg(long)]
-        json: bool,
-    },
-    /// Delete inputs and outputs of finished jobs, here and on the workers
-    ///
-    /// Copy any outputs you want to keep first. Scripts, results and job IDs
-    /// stay in the mailbox, and so do logs unless you add --logs. Nothing is
-    /// ever deleted automatically. Jobs that have not finished are left alone.
-    /// Workers that are away delete their files when they are back.
-    /// Each job is handled independently. Exit 1 if any fails.
-    Cleanup {
-        /// One or more finished job IDs
-        #[arg(required_unless_present = "older_than", value_name = "ID")]
-        task_ids: Vec<String>,
-        /// Every job that finished at least this long ago, such as 30d or 12h
-        #[arg(long, value_name = "AGE", conflicts_with = "task_ids", value_parser = parse_age)]
-        older_than: Option<Age>,
-        /// Also delete the logs. Results keep the last lines
-        #[arg(long)]
-        logs: bool,
-        /// List what would be removed
-        #[arg(long)]
-        dry_run: bool,
-        /// Do not ask before deleting with --older-than
-        #[arg(long, requires = "older_than")]
-        yes: bool,
-        /// Emit one outcome per job as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Print or follow stdout (or --stderr) logs for a job
-    Logs {
-        /// Job ID whose logs to view
-        #[arg(value_name = "ID")]
-        task_id: String,
-        /// Show stderr.log instead of stdout.log
-        #[arg(long)]
-        stderr: bool,
-        /// Follow log output until the job finishes
-        #[arg(short = 'f', long)]
-        follow: bool,
-        /// Show only the last N lines
-        #[arg(long, value_name = "N")]
-        tail: Option<usize>,
-    },
-    /// Watch machines and jobs, and open one for its load and output
-    ///
-    /// Move with the arrow keys, open with Enter, go back with Esc and quit
-    /// with q. It only shows things and never changes anything.
-    Dashboard {
-        /// Seconds between screen updates
-        #[arg(short = 'n', long, default_value_t = 2, value_name = "SEC")]
-        interval: u64,
-    },
-    /// Read the full guide for job scripts and task.json
-    Spec,
 }
 
 #[derive(Serialize)]
@@ -367,24 +183,89 @@ struct CommandInfo {
     command: String,
     about: String,
     usage: String,
-    flags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    arguments: Vec<ArgumentInfo>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    options: Vec<ArgumentInfo>,
+    /// Exactly one of each group is needed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    one_of: Vec<Vec<String>>,
+    /// At least one of each group is needed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    any_of: Vec<Vec<String>>,
+}
+
+/// Whatever is not said is left out, to keep this short.
+#[derive(Serialize)]
+struct ArgumentInfo {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    short: Option<String>,
+    /// What to pass. An option without it is a switch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<String>,
+    help: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    required: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    repeatable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    choices: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    conflicts_with: Vec<String>,
+}
+
+fn argument_name(arg: &Arg) -> String {
+    let value = || arg.get_value_names().and_then(|names| names.first()).map_or("", |name| name.as_str());
+    arg.get_long().map_or_else(|| value().into(), |long| format!("--{long}"))
+}
+
+fn describe_argument(cmd: &Command, arg: &Arg) -> ArgumentInfo {
+    let clash = |a: &Arg, b: &Arg| cmd.get_arg_conflicts_with(a).iter().any(|other| other.get_id() == b.get_id());
+    let others = cmd.get_arguments().filter(|other| !other.is_hide_set() && other.get_id() != arg.get_id());
+    let takes_value = arg.get_action().takes_values();
+    let text = |values: &[clap::builder::OsStr]| {
+        values.iter().map(|value| value.to_string_lossy()).collect::<Vec<_>>().join(" ")
+    };
+    ArgumentInfo {
+        name: argument_name(arg),
+        short: arg.get_short().map(|short| format!("-{short}")),
+        value: arg.get_value_names().filter(|_| takes_value && !arg.is_positional()).map(|names| names.join(" ")),
+        help: arg.get_help().map(ToString::to_string).unwrap_or_default(),
+        required: arg.is_required_set(),
+        repeatable: takes_value && matches!(arg.get_action(), ArgAction::Append)
+            || arg.get_num_args().is_some_and(|n| n.max_values() > 1),
+        default: (takes_value && !arg.get_default_values().is_empty()).then(|| text(arg.get_default_values())),
+        choices: if takes_value {
+            arg.get_possible_values().iter().map(|choice| choice.get_name().into()).collect()
+        } else {
+            Vec::new()
+        },
+        conflicts_with: others.filter(|other| clash(arg, other) || clash(other, arg)).map(argument_name).collect(),
+    }
 }
 
 fn collect_commands(cmd: &mut Command, entries: &mut Vec<CommandInfo>) {
-    let mut flags = Vec::new();
-    for arg in cmd.get_arguments().filter(|a| !a.is_hide_set()) {
-        if let Some(short) = arg.get_short() {
-            flags.push(format!("-{short}"));
-        }
-        if let Some(long) = arg.get_long() {
-            flags.push(format!("--{long}"));
-        }
+    let usage = cmd.render_usage().to_string();
+    let shown = |arg: &&Arg| !arg.is_hide_set() && !matches!(arg.get_action(), ArgAction::Help | ArgAction::HelpShort);
+    let (arguments, options): (Vec<_>, Vec<_>) = cmd.get_arguments().filter(shown).partition(|arg| arg.is_positional());
+    let describe = |args: Vec<&Arg>| args.into_iter().map(|arg| describe_argument(cmd, arg)).collect();
+    let member = |id: &Id| cmd.get_arguments().find(|arg| arg.get_id() == id).map(argument_name);
+    let (mut one_of, mut any_of) = (Vec::new(), Vec::new());
+    for group in cmd.get_groups().filter(|group| group.is_required_set()) {
+        let choices = if group.clone().is_multiple() { &mut any_of } else { &mut one_of };
+        choices.push(group.get_args().filter_map(member).collect());
     }
     entries.push(CommandInfo {
         command: cmd.get_bin_name().unwrap_or(cmd.get_name()).into(),
-        usage: cmd.render_usage().to_string(),
         about: cmd.get_about().map(ToString::to_string).unwrap_or_default(),
-        flags,
+        usage: usage.trim_start_matches("Usage: ").into(),
+        arguments: describe(arguments),
+        options: describe(options),
+        one_of,
+        any_of,
     });
     for sub in cmd.get_subcommands_mut() {
         if !sub.is_hide_set() && sub.get_name() != "help" {
@@ -393,24 +274,30 @@ fn collect_commands(cmd: &mut Command, entries: &mut Vec<CommandInfo>) {
     }
 }
 
-fn list_commands(json: bool) -> Result<()> {
+fn list_commands(only: &[String], json: bool) -> Result<()> {
     let mut cmd = Cli::command();
-    cmd.build(); // Propagate inherited flags such as --mailbox to each subcommand.
+    cmd.build();
     let mut entries = Vec::new();
     collect_commands(&mut cmd, &mut entries);
+    let only = only.join(" ");
+    if !only.is_empty() {
+        let name = format!("podly {}", only.trim_start_matches("podly "));
+        entries.retain(|e| e.command.strip_prefix(&name).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')));
+        ensure!(!entries.is_empty(), "unknown command `{name}`. List commands with `podly commands`");
+    }
     if json {
         return print_json(&entries);
     }
     let mut rows = Vec::new();
     for entry in entries {
         // Separate the command groups.
-        if matches!(entry.command.as_str(), "podly db" | "podly worker" | "podly cluster") {
+        if matches!(entry.command.as_str(), "podly worker" | "podly cluster") {
             rows.push(Default::default());
         }
         rows.push([entry.command, entry.about]);
     }
     print_table(["COMMAND", "DESCRIPTION"], &rows);
-    println!("\nAppend {} to any command for usage and options.", hint("--help"));
+    println!("\nAdd {} to a command to see usage and options.", hint("--help"));
     Ok(())
 }
 
@@ -423,12 +310,16 @@ pub struct App<'a> {
 }
 
 pub fn dispatch(cli: Cli, runner: Arc<dyn Podman>, env: &dyn HostEnv, cwd: &Path) -> Result<i32> {
+    if matches!(cli.command, Some(TopCommand::Run(_) | TopCommand::Tmp(_)))
+        && env.env_var("PODLY_SANDBOX").as_deref() == Some("1")
+    {
+        notice("Already inside a Podly sandbox. This command targets a nested sandbox.");
+    }
     let r = runner.as_ref();
     let paths = || AppPaths::resolve(env);
     let app = |paths| App { runner: r, env, paths, cwd };
     match cli.command {
-        Some(TopCommand::Db(args)) => return crate::db::run(args),
-        Some(TopCommand::Commands { json }) => list_commands(json)?,
+        Some(TopCommand::Commands { command, json }) => list_commands(&command, json)?,
         None => Cli::command().print_help()?,
         Some(TopCommand::Run(a)) => return run_sandbox(app(&paths()?), a),
         Some(TopCommand::Tmp(a)) => return run_once(app(&paths()?), a),
@@ -446,44 +337,13 @@ pub fn dispatch(cli: Cli, runner: Arc<dyn Podman>, env: &dyn HostEnv, cwd: &Path
             import_images(app(&paths()?), &file, trust)?
         }
         #[cfg(target_os = "linux")]
-        Some(TopCommand::Worker { config, cmd }) => {
-            let mut paths = paths()?;
-            if let Some(config) = config {
-                paths.worker_config_path = config;
-            }
-            let app = app(&paths);
-            match cmd {
-                WorkerSubcommand::Supervise { stdout } => crate::worker::supervisor::run(&stdout)?,
-                WorkerSubcommand::Doctor { args, json } => return run_worker_doctor(app, args, json),
-                WorkerSubcommand::Start(args) => start_worker(app, *args)?,
-                WorkerSubcommand::Stop(args) => stop_worker(app, args)?,
-                WorkerSubcommand::Logs { name, follow, tail } => {
-                    return worker_logs(app, name.as_deref(), follow, tail);
-                }
-                WorkerSubcommand::Shell { name, cmd } => return worker_shell(app, name.as_deref(), &cmd),
-                WorkerSubcommand::Run { node, gpu_model, unsandboxed_test, binding } => {
-                    let registered = binding.is_some()
-                        && Path::new("/run/.containerenv").is_file()
-                        && env.env_var("PODLY_SANDBOX").as_deref() == Some("1");
-                    anyhow::ensure!(
-                        registered || unsandboxed_test,
-                        "use `podly worker start` to run jobs in a sandbox. Direct execution requires --unsandboxed-test and a private test mailbox"
-                    );
-                    if unsandboxed_test {
-                        eprintln!("podly: unsandboxed test worker. Every job runs as your current user");
-                    }
-                    let mut cfg = resolve_worker_config(app, *node, gpu_model, true)?.0;
-                    cfg.instance_prefix = binding.as_ref().and_then(|b| b.rsplit('/').next()).map(str::to_owned);
-                    cfg.binding = binding;
-                    // A direct worker must never clean a host Podman store.
-                    let nested = (registered && env.env_var("XDG_RUNTIME_DIR").is_some()).then_some(runner);
-                    let _ = signal_hook::flag::register(signal_hook::consts::SIGUSR1, cfg.drain.clone());
-                    run_worker(cfg, nested, install_stop_flag())?
-                }
-            }
-        }
+        Some(TopCommand::Worker { cmd }) => crate::cluster::cli::worker(cmd, &paths()?.state_dir)?,
         #[cfg(target_os = "linux")]
-        Some(TopCommand::Cluster { mailbox, cmd }) => return dispatch_cluster(cmd, mailbox.as_deref(), env, cwd),
+        Some(TopCommand::Cluster { cmd: Cluster::Guide }) => print!("{}", include_str!("../docs/jobs.md")),
+        #[cfg(target_os = "linux")]
+        Some(TopCommand::Cluster { cmd: Cluster::Command(cmd) }) => {
+            return crate::cluster::cli::cluster(cmd, &paths()?.state_dir, env);
+        }
     }
     Ok(0)
 }
@@ -495,41 +355,4 @@ pub(crate) fn install_stop_flag() -> Arc<AtomicBool> {
         let _ = signal_hook::flag::register(sig, Arc::clone(&stop));
     }
     stop
-}
-
-#[cfg(target_os = "linux")]
-fn dispatch_cluster(cmd: ClusterSubcommand, mailbox: Option<&Path>, env: &dyn HostEnv, cwd: &Path) -> Result<i32> {
-    let mb = || {
-        let path = resolve_mailbox_dir(mailbox, env)?;
-        // A typo must not look like an empty cluster or start a new one.
-        anyhow::ensure!(
-            path.is_dir(),
-            "there is no mailbox folder at {}. Check the path and the mount",
-            path.display()
-        );
-        anyhow::Ok(Mailbox::new(path))
-    };
-    match cmd {
-        ClusterSubcommand::Spec => print!("{TASK_SPEC_MD}"),
-        ClusterSubcommand::Nodes { json } => cluster_nodes(&mb()?, json)?,
-        ClusterSubcommand::Submit(sub) => return cluster_submit(&mb()?, cwd, *sub),
-        ClusterSubcommand::Status { task_id, all, json } => cluster_status(&mb()?, task_id.as_deref(), all, json)?,
-        ClusterSubcommand::Wait { task_ids, any, timeout, json } => {
-            let opts = WaitOptions { any, timeout_sec: timeout, json, ..WaitOptions::default() };
-            return cluster_wait(&mb()?, &task_ids, opts);
-        }
-        ClusterSubcommand::Resubmit { task_id, quiet, json } => cluster_resubmit(&mb()?, &task_id, quiet, json)?,
-        ClusterSubcommand::Cancel { task_ids, json } => return cluster_cancel(&mb()?, &task_ids, json),
-        ClusterSubcommand::Cleanup { task_ids, older_than, logs, dry_run, yes, json } => {
-            return match older_than {
-                Some(age) => cluster_cleanup_older(&mb()?, &age, logs, dry_run, yes, json),
-                None => cluster_cleanup(&mb()?, &task_ids, logs, dry_run, json),
-            };
-        }
-        ClusterSubcommand::Logs { task_id, stderr, follow, tail } => {
-            cluster_logs(&mb()?, &task_id, stderr, tail, follow)?
-        }
-        ClusterSubcommand::Dashboard { interval } => cluster_dashboard(mb()?, interval, &install_stop_flag())?,
-    }
-    Ok(0)
 }

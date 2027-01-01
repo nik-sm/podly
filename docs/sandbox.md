@@ -35,9 +35,15 @@ podly info                   # the folder, settings and blocked sites
 
 No other host folders are mounted, apart from the [agent state](#7-settings-for-all-projects) and volumes you add. Inside the sandbox, the project path is `/workspaces` plus the host path, such as `/workspaces/home/me/src/my-app`.
 
+**Cluster access on Linux.** On the server, start the sandbox with `podly run --cluster` to let agents build images and manage [project jobs](jobs.md). Stop an existing sandbox first. Podly mounts the CLI and a project socket and grants SETUID, SETGID and SYS_CHROOT for rootless Podman. The sandbox allowlist applies to job image builds. Jobs run offline. The operator still approves changes to the sandbox image.
+
 ## 2. Leave and return
 
 The sandbox keeps running after `exit`. To keep a program running too, start it in `tmux` and detach with Ctrl-b d.
+
+`podly run` re-enters the running sandbox unchanged. It warns about changed settings. To apply edits, run `podly stop` then `podly run` with your usual options. Re-entry never approves edits, even with `--trust`.
+
+`podly info` on the host shows the running settings. When stopped, it shows the project configuration. In JSON, `restart_required` indicates pending changes and `unapproved` lists project files that still need review. Inside a sandbox, `podly info` reports its cluster access.
 
 ```sh
 podly run -- tmux            # start a program, then press Ctrl-b d
@@ -52,7 +58,9 @@ podly attach NAME
 ssh -t MACHINE podly attach NAME -- tmux attach
 ```
 
-On Linux, run `loginctl enable-linger` once. Without it, sandboxes can stop when you log out.
+For a sandbox started with `podly run --cluster`, run `podly attach NAME -- podly cluster status` from any directory on the server. Podly uses the sandbox’s project. The agent can keep working in the existing tmux session.
+
+On Linux, run `loginctl enable-linger` once. If Linux denies permission, ask your administrator to enable linger for your account. Without linger, sandboxes can stop when you log out.
 
 ## 3. Stop
 
@@ -87,21 +95,21 @@ podman volume ls             # podly-my-app-…-cache-…
 podman volume rm NAME        # delete one
 ```
 
-**To share a cache between projects,** mount a host folder instead. This line in `~/.config/podly/podman-options.txt` mounts it in every sandbox and worker:
+**To share a cache between projects,** mount a host folder instead. This line in `~/.config/podly/podman-options.txt` mounts it in every sandbox:
 
 ```text
 -v /home/me/podly-cache:/home/dev/cache
 ```
 
-The folder must exist. Every sandbox, and every job on this machine, can then change its contents. Append `:ro` to mount it read-only.
+The folder must exist. Every sandbox can then change its contents. Append `:ro` to mount it read-only.
 
 ## 4. Disposable sandboxes
 
 `podly tmp` runs one command in a new sandbox, then deletes the sandbox. It uses the same project folder, settings and volumes as `podly run`. Both can run at the same time.
 
 ```sh
-podly tmp -- cargo test
-podly tmp --offline -- ./untrusted-script.sh
+podly tmp -- python3 --version
+podly tmp --offline -- git status --short    # in a Git repository
 ```
 
 ## 5. Network
@@ -124,7 +132,7 @@ docs.rs                      # one host
 
 The default allowlist is `~/.config/podly/allowlist.txt`. It initially contains the hosts that Claude and Codex need. An empty list blocks everything.
 If a project has a `.podly/allowlist.txt`, podly uses that file instead of the default.
-Manual edits to either file apply at the next `podly run`.
+Manual edits to either file take effect after a restart. To revoke access immediately, stop the sandbox. `podly allow` adds only the requested hosts to the running sandbox.
 
 **To disable the network,** use `--offline`. `podly tmp` also accepts exceptions.
 
@@ -143,11 +151,25 @@ Project settings are optional. `podly init` creates `.podly/` with example files
 | `Containerfile` | Extra packages. Must start with `ARG BASE` and `FROM $BASE` |
 | `volumes.txt` | Volumes, as `NAME:/path` |
 | `env.txt` | Environment variables, as `KEY=value`. Replaces the default file. Do not commit secrets |
-| `cluster_config.toml` | Defaults for `podly cluster submit` |
-| `name` | A fixed image name for [moving images between machines](workers.md#workers-without-internet-access) |
+| `name` | A fixed image name for [moving images between machines](#machines-without-internet-access) |
 
-**New or changed settings need your approval,** because an agent can edit these files. Podly stores a copy of the approved settings in `~/.local/state/podly/approved/` and uses only that copy.
-In scripts, review the files first, then pass `--trust`.
+**Compilers, Node.js and other packages.** The base image has Git, Python with pip and venv, `make`, `curl`, `jq`, SQLite and archive tools. The base image has no compilers and no Node.js. Add packages for a project in `.podly/Containerfile`:
+
+```dockerfile
+ARG BASE=localhost/podly-base
+FROM $BASE
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential nodejs npm \
+    && rm -rf /var/lib/apt/lists/*
+USER dev
+```
+
+Then run `podly stop` and `podly run` to use the new image. An agent can edit `.podly/Containerfile`, but only you can approve the change and restart the sandbox.
+
+**Project settings need your approval** whenever files are added, edited or removed. An agent can make these changes. Podly stores a copy of the approved settings in `~/.local/state/podly/approved/` and uses only that copy.
+If approved settings disappear, for example on a branch without `.podly/`, Podly asks before using other settings. The same applies in every subfolder of the project.
+In scripts, review the files before passing `--trust` to start a sandbox or build an image without a prompt.
 
 ```sh
 podly info                   # list unapproved changes
@@ -169,8 +191,7 @@ These files are in `~/.config/podly/`. Podly creates them once and never overwri
 |---|---|
 | `allowlist.txt`, `env.txt` | Defaults for projects without their own file |
 | `dotfiles/` | Files such as `.zshrc`, copied to the sandbox's home folder at start |
-| `podman-options.txt` | Podman options for every sandbox and worker, one per line |
-| `worker_config.toml` | This machine's [worker](workers.md) |
+| `podman-options.txt` | Podman options for every sandbox, one per line |
 
 To set a variable for one sandbox, use `podly run -e NAME` or `-e NAME=value`.
 
@@ -235,6 +256,17 @@ podly tmp --offline --allow host.containers.internal:11434 \
 
 The token is a placeholder. For another server with an Anthropic-compatible API, change the host, port and model.
 [This example](../examples/local-llm) connects to a LiteLLM server on the local network.
+
+### Machines without internet access
+
+Build the images on a machine with internet access, then copy them.
+
+```sh
+podly images export images.tar      # in the project folder, with internet access
+podly images import images.tar      # in the same project on the other machine
+```
+
+A project with its own Containerfile needs a fixed name in `.podly/name`, and the same `.podly/` on both machines.
 
 ### GPUs
 

@@ -9,22 +9,43 @@ RUN groupadd --system apt-download && usermod -g apt-download _apt
 # Packages come over HTTPS, for hosts that allow nothing else. apt checks the signature of every
 # package list and the hash of every package against it, so the certificate bundle can be fetched
 # before HTTPS certificates can be checked; every later download checks them too.
-RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|' /etc/apt/sources.list.d/debian.sources \
+# Backports are only for tmux. apt installs nothing else from there unless asked.
+RUN sed -i -e 's|http://deb.debian.org|https://deb.debian.org|' \
+        -e 's/^Suites: trixie trixie-updates$/& trixie-backports/' /etc/apt/sources.list.d/debian.sources \
  && apt-get -o Acquire::https::Verify-Peer=false update \
  && apt-get -o Acquire::https::Verify-Peer=false install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
 # uid/gid 1000. podly maps the host user onto it (--userns keep-id), so files the
 # agent writes in the workspace are owned by the host user, on Linux and macOS alike.
+# Debian 13's tmux 3.5a breaks pasted newlines for programs that use extended keys.
+# Agents expect the small tools and cannot install them later. Compilers and other large
+# toolchains belong in a project's .podly/Containerfile.
 RUN groupadd --gid 1000 dev \
     && useradd --uid 1000 --gid 1000 -m -s /bin/zsh dev \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates curl git less locales procps psmisc file jq tree ncurses-term \
-        bat eza fd-find fzf nano ripgrep tmux python3 \
+        bat eza fd-find fzf nano ripgrep tmux/trixie-backports \
+        bc bsdextrautils bzip2 lsof make patch rsync sqlite3 unzip wget xxd xz-utils zip zstd \
+        podman crun uidmap passt catatonit python3 python3-pip python3-venv python3-yaml \
         zsh zsh-autosuggestions zsh-syntax-highlighting \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+
+# Rootless image builds inside agent sandboxes launched with --cluster.
+RUN chmod u-s /usr/bin/newuidmap /usr/bin/newgidmap \
+    && echo 'dev:1001:64536' > /etc/subuid \
+    && echo 'dev:1001:64536' > /etc/subgid \
+    && mkdir -p /home/dev/.local/share/containers && chown -R dev:dev /home/dev/.local
+# Builds use the outer sandbox's network and proxy. Podly passes --network
+# explicitly when it launches an offline sandbox.
+RUN printf '%s\n' '[storage]' 'driver="overlay"' > /etc/containers/storage.conf \
+    && printf '%s\n' '[engine]' 'cgroup_manager="cgroupfs"' 'events_logger="file"' \
+        '[containers]' 'cgroups="disabled"' 'netns="host"' 'utsns="host"' \
+        'volumes=["/proc:/proc"]' 'default_sysctls=[]' 'keyring=false' \
+        > /etc/containers/containers.conf
+ENV BUILDAH_ISOLATION=chroot
 
 RUN echo "en_US.UTF-8 UTF-8" > /etc/locale.gen && locale-gen
 ENV LANG="en_US.UTF-8" LC_ALL="en_US.UTF-8"
@@ -71,7 +92,8 @@ RUN curl -fsSL https://chatgpt.com/codex/install.sh -o /tmp/install-codex.sh \
 RUN curl -fsSL https://claude.ai/install.sh -o /tmp/install-claude.sh \
     && bash /tmp/install-claude.sh \
     && /home/dev/.local/bin/claude --version \
-    && rm /tmp/install-claude.sh
+    && rm /tmp/install-claude.sh \
+    && rm -rf /home/dev/.claude.json /home/dev/.claude
 
 # Mount points, and an empty .zshrc so zsh doesn't open its new-user wizard when no
 # dotfiles are set up (a .zshrc in the dotfiles folder replaces it).

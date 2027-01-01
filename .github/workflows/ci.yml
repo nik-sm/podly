@@ -29,7 +29,7 @@ jobs:
       - name: Check formatting
         run: cargo +nightly fmt --all --check
       - name: Run Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
   test:
     name: Test (${{ matrix.os }})
@@ -41,34 +41,24 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Run tests
-        run: cargo test --locked --workspace --no-fail-fast
-      - name: Check share probe failure cases
-        if: ${{ !cancelled() }}
-        run: cargo test --locked -p podly-db --example share_probe
-      - name: Run Podly Tasks example
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: cargo run --locked --example podly_tasks
-      - name: Verify standalone Cargo packages
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: |
-          cargo package --locked --workspace
-      - name: Check Linux descendant cleanup
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: timeout 60 ./verification/check-descendants.sh
-      - name: Build the static binary and watch the demo with it
+        run: cargo test --locked --no-fail-fast
+      - name: Verify the Cargo package
+        if: ${{ !cancelled() && runner.os == 'Linux' && runner.arch == 'X64' }}
+        run: cargo package --locked
+      - name: Build the static binary
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: |
           target="$(uname -m)-unknown-linux-musl"
           rustup target add "$target"
+          # SQLite is written in C.
+          sudo apt-get update && sudo apt-get install --yes musl-tools
           cargo build --locked --target "$target"
-          export PODLY_BIN="$PWD/target/$target/debug/podly"
-          (sleep 12; printf q) | timeout 60 script -qec 'stty cols 120 rows 40; bash examples/demo.sh' demo.txt
-          grep -q 'train-seed-7 .*running' <(sed 's/\x1b\[[0-9;]*m//g' demo.txt)
+          "target/$target/debug/podly" commands
 
   podman:
     name: Real Podman
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - name: Check rootless Podman
@@ -79,31 +69,24 @@ jobs:
           cargo build --locked
           podly="$PWD/target/debug/podly"
           cd "$(mktemp -d)" && "$podly" tmp --offline -- true
-      # After this, every check runs even if another one failed.
       - name: Sandbox isolation and network rules
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         run: cargo test --locked --test podman sandbox_isolation -- --ignored
-      - name: Mailbox identity across sandbox re-entry
+      - name: Crash tests of the cluster
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
-        run: cargo test --locked --test podman retargeted_mailbox_requires_restart -- --ignored
-      - name: Job isolation
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
-        run: cargo test --locked --test task_isolation -- --include-ignored
-      - name: Worker launch, cancellation and slow cleanup
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
-        run: timeout 240 python3 verification/check-registration.py
-      - name: Worker storage
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
-        run: timeout 210 ./verification/check-worker-storage.sh
-      - name: Draining a worker
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
-        run: timeout 210 ./verification/check-drain.sh
-      - name: Batch of 500 jobs
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
-        run: timeout 210 python3 verification/check-batch.py
-      - name: Image volumes
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
-        run: timeout 210 ./verification/check-image-volume.sh
-      - name: Recovery after a worker is lost
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
-        run: PODLY_PROBE_ROOT="$RUNNER_TEMP" timeout 240 ./verification/check-recovery.sh
+        run: timeout 900 cargo test --locked --test cluster -- --ignored
+
+  machines:
+    name: Virtual machines
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build podly
+        run: cargo build --locked
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-system-x86 qemu-utils
+          sudo chmod 666 /dev/kvm
+      - name: Test power and network failures
+        run: python3 verification/machines/test.py target/debug/podly

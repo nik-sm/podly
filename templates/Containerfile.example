@@ -3,9 +3,10 @@
 ARG BASE=localhost/podly-base
 FROM $BASE
 
-# Install system packages as root, then switch back to the sandbox's user:
+# The base image has no compilers and no Node.js. To install them, remove the # below. You can
+# add any other Debian package. Install packages as root, then switch back to the user `dev`.
 # USER root
 # RUN apt-get update \
-#     && apt-get install -y --no-install-recommends postgresql-client \
+#     && apt-get install -y --no-install-recommends build-essential nodejs npm \
 #     && rm -rf /var/lib/apt/lists/*
 # USER dev

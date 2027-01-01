@@ -6,8 +6,6 @@ use std::{
 
 use anyhow::{Context, Result};
 
-pub const TASK_SPEC_MD: &str = include_str!("../docs/task-spec.md");
-
 pub const GLOBAL_DEFAULTS: &[(&str, &str)] = &[
     ("allowlist.txt", include_str!("../allowlist.default")),
     ("env.txt", include_str!("../env.default")),
@@ -18,7 +16,6 @@ pub const PROJECT_TEMPLATES: &[(&str, &str)] = &[
     ("env.txt.example", include_str!("../templates/env.txt.example")),
     ("volumes.txt", include_str!("../templates/volumes.txt")),
     ("Containerfile.example", include_str!("../templates/Containerfile.example")),
-    ("cluster_config.toml.example", include_str!("../templates/cluster_config.toml.example")),
 ];
 
 const BUNDLED_FILES: &[(&str, &str, bool)] = &[
@@ -81,7 +78,7 @@ pub fn materialize(state_dir: &Path) -> Result<PathBuf> {
             let _ = staging.keep();
         }
         Err(_) if dir.exists() => {} // Another process published the same assets.
-        Err(e) => return Err(e).with_context(|| format!("materialize assets to {}", dir.display())),
+        Err(e) => return Err(e).with_context(|| format!("write bundled files to {}", dir.display())),
     }
     Ok(dir)
 }

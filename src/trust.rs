@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 use crate::{
-    config::{AppPaths, WorkspaceLocation, Written},
+    config::{AppPaths, WorkspaceLocation, Written, folder_name},
     output::{notice, plain},
     runner::HostEnv,
 };
@@ -30,8 +30,8 @@ enum Item {
 type Files = BTreeMap<String, Item>;
 
 /// One folder per project, replaced at each approval.
-fn copy_of(paths: &AppPaths, loc: &WorkspaceLocation) -> PathBuf {
-    paths.state_dir.join("approved").join(&loc.name)
+pub(crate) fn approved(paths: &AppPaths, name: &str) -> PathBuf {
+    paths.state_dir.join("approved").join(name)
 }
 
 // Include every file, since a Containerfile can copy any of them.
@@ -60,8 +60,34 @@ fn read(dir: &Path) -> Result<Files> {
 
 /// Stable across checkouts, including executable bits and symlink targets.
 pub(crate) fn context_digest(dir: &Path) -> Result<String> {
+    Ok(digest(read(dir)?))
+}
+
+/// Compare with the launch, even if another command has since approved new
+/// settings. The allowlist is compared separately because `allow` can change it.
+pub(crate) fn settings_digest(paths: &AppPaths, loc: &WorkspaceLocation, offline: bool) -> Result<String> {
+    let mut files = match loc.approved.as_ref().or(loc.local_dir.as_ref()) {
+        Some(dir) => {
+            ensure!(!dir.is_symlink(), "{} must be a real directory", dir.display());
+            read(dir)?
+        }
+        None => Files::new(),
+    };
+    if !offline {
+        files.remove("allowlist.txt");
+    }
+    for name in ["podman-options.txt", "env.txt"] {
+        let path = paths.config_dir.join(name);
+        if path.is_file() && !(name == "env.txt" && files.contains_key(name)) {
+            files.insert(format!("/{name}"), Item::File { bytes: fs::read(path)?, executable: false });
+        }
+    }
+    Ok(digest(files))
+}
+
+fn digest(files: Files) -> String {
     let mut hash = Sha256::new();
-    for (name, item) in read(dir)? {
+    for (name, item) in files {
         hash.update(name.as_bytes());
         hash.update([0]);
         match item {
@@ -75,7 +101,7 @@ pub(crate) fn context_digest(dir: &Path) -> Result<String> {
             }
         }
     }
-    Ok(format!("{:x}", hash.finalize()))
+    format!("{:x}", hash.finalize())
 }
 
 /// Replace the approved copy. Interrupted halfway, Podly asks again.
@@ -102,47 +128,93 @@ fn write(dir: &Path, files: &Files) -> Result<()> {
     fs::rename(new, dir).with_context(|| format!("save approved settings in {}", dir.display()))
 }
 
-fn changes(old: &Files, new: &Files) -> Vec<String> {
-    let added = new.iter().filter_map(|(name, item)| match old.get(name) {
-        None => Some(format!("{name} (new)")),
-        Some(previous) if previous != item => Some(format!("{name} (changed)")),
-        Some(_) => None,
-    });
-    added.chain(old.keys().filter(|name| !new.contains_key(*name)).map(|name| format!("{name} (removed)"))).collect()
+/// The settings of one folder that differ from its approved copy.
+struct Change {
+    dir: PathBuf,
+    copy: PathBuf,
+    files: Files,
+    names: Vec<String>,
 }
 
-/// Files in `.podly/` that differ from what was approved on this host.
-pub(crate) fn unapproved(paths: &AppPaths, loc: &WorkspaceLocation) -> Result<Vec<String>> {
-    let Some(dir) = &loc.local_dir else { return Ok(Vec::new()) };
-    Ok(changes(&read(&copy_of(paths, loc))?, &read(dir)?))
+/// Compare the project's settings with the approved copy. Settings that have
+/// disappeared from a folder on the way to the project would leave different
+/// ones in force, so that counts as removing each approved file.
+fn changes(paths: &AppPaths, loc: &WorkspaceLocation) -> Result<Vec<Change>> {
+    let mut found = Vec::new();
+    // Without a subfolder, `join` would add a slash.
+    let here: PathBuf = loc.ws.join(&loc.sub).components().collect();
+    for dir in here.ancestors() {
+        let settings = loc.local_dir.as_ref().filter(|_| dir == loc.ws);
+        let files = match settings {
+            Some(dir) => {
+                ensure!(!dir.is_symlink(), "{} must be a real directory", dir.display());
+                read(dir)?
+            }
+            None => Files::new(),
+        };
+        let copy = approved(paths, &folder_name(dir));
+        let old = read(&copy)?;
+        let added = files.iter().filter_map(|(name, item)| match old.get(name) {
+            None => Some(format!("{name} (new)")),
+            Some(previous) if previous != item => Some(format!("{name} (changed)")),
+            Some(_) => None,
+        });
+        let removed = old.keys().filter(|name| !files.contains_key(*name)).map(|name| format!("{name} (removed)"));
+        let names: Vec<_> = added.chain(removed).collect();
+        if !names.is_empty() {
+            found.push(Change { dir: dir.join(".podly"), copy, files, names });
+        }
+        if settings.is_some() || dir.join(".git").exists() {
+            break;
+        }
+    }
+    Ok(found)
 }
 
-/// Ask before using new or changed project settings. Afterwards settings are
+/// Settings that differ from what was approved on this host.
+pub fn unapproved(paths: &AppPaths, loc: &WorkspaceLocation) -> Result<Vec<String>> {
+    let own = loc.ws.join(".podly");
+    let label = |dir: &Path, name| if dir == own { name } else { format!("{}/{name}", dir.display()) };
+    let changes = changes(paths, loc)?;
+    Ok(changes.into_iter().flat_map(|c| c.names.into_iter().map(move |name| label(&c.dir, name))).collect())
+}
+
+/// Ask before applying changes to project settings. Afterwards settings are
 /// read from the approved copy, whatever happens to the project meanwhile.
 pub fn check(paths: &AppPaths, env: &dyn HostEnv, loc: &mut WorkspaceLocation, trust: bool) -> Result<()> {
-    let Some(dir) = &loc.local_dir else { return Ok(()) };
-    ensure!(!dir.is_symlink(), "{} must be a real directory", dir.display());
-    let copy = copy_of(paths, loc);
-    let files = read(dir)?;
-    let changes = changes(&read(&copy)?, &files);
+    let changes = changes(paths, loc)?;
     if !changes.is_empty() && !trust {
-        notice(format_args!(
-            "{} has project settings you have not approved on this host:\n  {}\nThey can change the image, network access and environment. A coding agent may have written them.",
-            dir.display(),
-            changes.iter().map(plain).collect::<Vec<_>>().join("\n  ")
-        ));
-        ensure!(env.confirm("Use these settings?"), "review {}, then repeat with --trust to use it", dir.display());
+        for change in &changes {
+            notice(format_args!(
+                "unapproved changes to {} on this host:\n  {}",
+                change.dir.display(),
+                change.names.iter().map(plain).collect::<Vec<_>>().join("\n  ")
+            ));
+        }
+        notice(
+            "An agent can edit .podly/ files. Check the image definition, network access, mounts and environment before approving",
+        );
+        ensure!(
+            env.confirm("Apply the listed .podly/ changes?"),
+            "review the .podly/ changes, then repeat with --trust to approve"
+        );
     }
-    if !changes.is_empty() || !copy.try_exists()? {
-        write(&copy, &files)?;
+    for change in &changes {
+        write(&change.copy, &change.files)?;
     }
-    loc.approved = Some(copy);
+    if loc.local_dir.is_some() {
+        let copy = approved(paths, &loc.name);
+        if !copy.try_exists()? {
+            write(&copy, &Files::new())?; // The folder is empty.
+        }
+        loc.approved = Some(copy);
+    }
     Ok(())
 }
 
 /// Approve files that podly itself just wrote at the user's request.
 pub(crate) fn approve(paths: &AppPaths, loc: &WorkspaceLocation, written: Written) -> Result<()> {
-    let copy = copy_of(paths, loc);
+    let copy = approved(paths, &loc.name);
     let mut files = read(&copy)?;
     files.extend(written.into_iter().map(|(name, bytes)| (name, Item::File { bytes, executable: false })));
     write(&copy, &files)

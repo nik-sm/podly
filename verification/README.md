@@ -1,127 +1,52 @@
 # Models and tests
 
-The models and tests check two properties: a transaction is committed at most once, and a job starts at most once.
-They cover small configurations exhaustively. **They do not prove the properties for every size.**
+The cluster models check that a job starts at most once and that the reported outcome agrees with the worker’s evidence. TLC explores small clusters exhaustively. **The results do not prove the properties for every cluster size.**
 
 | Check | Coverage |
 |---|---|
-| Models in TLA+, checked with TLC | Every order of crashes, delays and lost replies, for a few workers and jobs |
-| [One test of the real scheduling rules](../tests/scheduler_rules.rs) | Every order of every request for two jobs and three workers, in the Rust code that podly runs |
-| Other tests | The rest of the Rust code, traces replayed against the models, real processes and real Podman |
+| [Models of the cluster](cluster/README.md) in TLA+, checked with TLC | Every order of crashes, delays and lost replies for one job, and every order of requests for up to four jobs that depend on each other |
+| Rust tests of [one job](../src/cluster/tests.rs) and of [several jobs](../src/cluster/serve/supply.rs) | The real server with SQLite takes the same steps. For one job the numbers of states and transitions must agree. For several jobs every transition must be the same |
+| [Crash tests](../tests/cluster.rs) | Real processes and containers, killed at each step and at random moments |
+| `cargo mutants` | The tool changes one expression at a time and reports changes that the tests miss |
+| [Virtual machines](machines/test.py) | Three complete Linux systems. Real network file systems, cut cables and power failures at random moments |
+| [Self-test](../selftest.sh) | Isolation and network rules of a real sandbox |
 
-The models describe the rules, not the Rust code. We compare the two by review and with replayed traces.
-They assume that the filesystem meets the [storage requirements](../crates/podly-db/README.md#operating-contract), that the kernel and Podman report correct information, and that everyone with write access to the mailbox is trusted.
-
-## The models
-
-Run this from the repository root on Linux x86-64. The script downloads its tools to a temporary directory and verifies their checksums.
+Run the model from the repository root on Linux x86-64. The script downloads its tools to a temporary directory and verifies their checksums.
 
 ```sh
-./verification/check.sh                       # everything, about five minutes
-./verification/check.sh scheduler             # or database, runtime, foundations
+./verification/check.sh
 ```
 
-The `.sh` file in each folder lists all cases. Some cases are expected to fail: they remove one rule, or claim that a rare event cannot happen, and TLC must find a counterexample.
+`cluster/cluster.sh`, `cluster/supply.sh` and `cluster/others.sh` list all cases. Some cases disable one rule. TLC must find the expected counterexample for each disabled rule.
 
-**Database.** Compare with [lib.rs](../crates/podly-db/src/lib.rs) and [storage.rs](../crates/podly-db/src/storage.rs).
-
-| Model | Question |
-|---|---|
-| [AtomicMap](database/AtomicMap.tla) | Specification of a correct database. The other models are checked against it |
-| [Publication](database/Publication.tla), [Copies](database/Copies.tla), [FilesToMap](database/FilesToMap.tla) | Does one hard link per revision implement the specification? |
-| [Transfer](database/Transfer.tla) | Do two attempts with equal changes get separate outcomes? |
-| [Recovery](database/Recovery.tla) | Can another process safely use a saved attempt? |
-| [Progress](database/Progress.tla) | When does an attempt get a definite outcome? |
-| [Bookmark](database/Bookmark.tla) | Can a reader start from a saved state, even after a power failure? |
-| [Binding](database/Binding.tla) | Is a replaced or twice-created database detected? |
-
-**Scheduler.** Compare with [mod.rs](../src/scheduler/mod.rs) and [client.rs](../src/scheduler/client.rs).
-
-| Model | Question |
-|---|---|
-| [Rules](scheduler/Rules.tla), [Scheduler](scheduler/Scheduler.tla) | Can two workers own one name? Can a job be claimed or authorized twice? Do reservations fit? |
-| [Client](scheduler/Client.tla) | Can a late or repeated request take effect twice, or bypass a newer decision? |
-| [Replay](scheduler/Replay.tla) | Prints a trace that the Rust tests must reproduce |
-
-**Workers and jobs.** Compare with [worker.rs](../src/worker.rs), [supervisor.rs](../src/worker/supervisor.rs) and [place.rs](../src/worker_cmd/place.rs).
-
-| Model | Question |
-|---|---|
-| [Runtime](runtime/Runtime.tla), [RuntimeTrace](runtime/RuntimeTrace.tla) | Can delays cause a job to start twice, or a worker to be replaced too early? |
-| [Replace](runtime/Replace.tla) | When may a new worker take over a name? |
-| [Descendants](runtime/Descendants.tla), [NestedCleanup](runtime/NestedCleanup.tla) | Are all processes and containers gone before a job is reported as finished? |
-| [Selection](runtime/Selection.tla), [Cleanup](runtime/Cleanup.tla) | Can a late write or a cleanup change a result? |
-
-`foundations/` contains modules that these models share.
-
-## Tests with real Podman
-
-These need rootless Podman on Linux. Each script creates its own workers. Do not run two scripts at once in the same Podman store.
+The virtual machines need x86-64 Linux with rootless Podman. They are slow without `/dev/kvm`. Install `qemu-system-x86` and `qemu-utils` or let the script download them from the host's APT repositories into `target/machines`.
 
 ```sh
 cargo build --locked
-export PODLY_BIN="$PWD/target/debug/podly"
-./selftest.sh                                  # sandbox isolation and network rules
-python3 verification/check-registration.py     # launch, cancellation and slow cleanup
-./verification/check-image-volume.sh           # an image volume inside the mailbox
-./verification/check-recovery.sh               # recovery after a worker is lost
-./verification/check-drain.sh                  # worker stop --drain
-./verification/check-worker-storage.sh         # scratch and process limits
-python3 verification/check-batch.py            # 500 jobs, no Podman needed
-python3 verification/check-nested.py           # nested Podman, inside the development sandbox
+python3 verification/machines/test.py target/debug/podly           # all cases, two at a time
+python3 verification/machines/test.py target/debug/podly power     # or network_file_systems, cables, full_disk
 ```
 
-If a script fails, it prints a directory to inspect. Check that no worker is still running before you delete it.
-GPUs are not covered by any script. [Test them](../docs/jobs.md#gpu-jobs) on your own machine.
+To test on four CPUs, prefix the command with `taskset -c 0-3`. The guests and the test harness share those CPUs.
 
-## Physical mailbox checks on one or two hosts
+A power failure ends a machine at once, and everything that it has not written to its disk is lost. The disk itself loses nothing that it has received. A real disk with a volatile cache can do worse.
 
-[This test](../tests/share.rs) checks whether a shared filesystem works for a mailbox. Both hosts compete to submit and claim jobs, resend requests and read each other's files. It starts no worker and runs no script.
-To test only the database, use the [database test](database/shares/README.md#test-an-actual-share).
-
-On one host, set `PODLY_SHARE_ROOT` to an empty folder on the share:
+The self-test needs rootless Podman on Linux or macOS, and internet access.
 
 ```sh
-PODLY_SHARE_ROOT=/mnt/share/test cargo test --locked --test share -- --ignored --nocapture
+cargo build --locked
+PODLY_BIN="$PWD/target/debug/podly" ./selftest.sh
 ```
 
-For two hosts, build the same revision on both, as the user that will run podly.
+## NVIDIA GPU
+
+Run [the GPU check](gpu.py) on a Linux host with rootless Podman, Python 3, `nvidia-smi` and [NVIDIA CDI](../docs/cluster-operations.md#choose-a-container-runtime-and-gpus). Reserve one whole GPU at index 0, two CPUs and 2 GB of RAM. The script uses the local `localhost/podly-base` image from `podly build`. To use another local image, set `PODLY_TEST_IMAGE` to its name. The image must include Bash and Python 3.
 
 ```sh
-cargo test --locked --test share --no-run
+cargo build --locked
+./verification/gpu.py target/debug/podly
 ```
 
-Start the first host. It prints the path of a new folder, `podly-share-…`.
+Add `--runtime runc` or `--runtime crun` to select a runtime. On a host without CPU and RAM enforcement, add `--no-enforce-resource-limits` only if the jobs may exceed their reservations.
 
-```sh
-PODLY_SHARE_ROLE=head PODLY_SHARE_ROOT=/mnt/share/test \
-  cargo test --locked --test share -- --ignored --nocapture
-```
-
-Within 90 seconds, start the second host with its path to that folder.
-
-```sh
-PODLY_SHARE_ROLE=peer PODLY_SHARE_DIR=/mnt/share/test/podly-share-Abc123 \
-  cargo test --locked --test share -- --ignored --nocapture
-```
-
-The test must pass on both hosts. Then swap the hosts and repeat. The folder is deleted on success and kept on failure.
-
-## Two workers on NFS in virtual machines
-
-`check-cluster-vms.py` runs two workers and an NFSv4.2 server in three virtual machines. The workers run each other's jobs. The script cancels jobs, kills a worker, cuts the power of a machine during a job, and checks that recovery works.
-
-```sh
-python3 -Bu verification/check-cluster-vms.py
-```
-
-It needs Debian 13 amd64, the [VM lab requirements](database/shares/README.md#run-the-vm-lab), and the Debian packages for Podman, crun, conmon, catatonit, netavark, passt, uidmap and Bash. Set `PODLY_VM_KVM=1` to use KVM.
-
-To test the worker with runc and cgroups v1 on an older distribution, install runc and pass that distribution's root filesystem. This needs 9 GiB of RAM. The kernel and Podman are still Debian's.
-
-```sh
-cid=$(podman create IMAGE true)
-podman export -o "$PWD/rootfs.tar" "$cid"
-podman rm "$cid"
-PODLY_VM_ROOTFS_TAR="$PWD/rootfs.tar" python3 -Bu verification/check-cluster-vms.py
-```
+The script starts a temporary server and worker on loopback and checks that a preview rejects a request for two GPUs. While one job holds GPU 0, a second GPU job must stay queued and a CPU job must finish without any NVIDIA devices. Both GPU jobs fill and read back CUDA memory and return the GPU UUID for comparison with the host. The script stops the worker and server and removes the temporary files.

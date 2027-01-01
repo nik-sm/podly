@@ -1,7 +1,29 @@
 # Changelog
 
-<!-- At release time, rename Unreleased to `vA.B.C - YYYY-MM-DD`
-     The release workflow copies that section into GitHub Releases. -->
+<!-- The release workflow copies the section headed by the version tag. -->
+
+## v0.4.0
+
+**Upgrading from v0.3.0.** Podly cannot import mailbox jobs or reopen old sandboxes. Let jobs finish and save outputs. With v0.3.0, run `podly worker stop --drain --wait` on each worker and `podly stop` in each sandbox project. Upgrade all machines together, [set up the cluster](docs/cluster-setup.md) and restart agent sandboxes on the server with `podly run --cluster`.
+
+**Upgrading from a development build.** Finish jobs and collect results with the old build. Stop the cluster and upgrade all machines together. If Podly reports an incompatible database version, use a fresh `PODLY_STATE_DIR` on each machine. Never copy the old cluster state.
+
+- **Cluster setup.** A central server stores the queue in a local SQLite database. Workers connect over TLS on port 7312. Enter the code from `podly cluster invite` at `podly cluster join HOST`. Piped invitations include the server address. `podly cluster init` and `podly cluster join` run in the foreground by default. Add `--install-services` to start at boot. See the [operator guide](docs/cluster-operations.md).
+- **Jobs.** Each job runs offline in a private container. The default request is 1 CPU, 4 GB RAM, 1 GB scratch space and no GPU. Set `--cpus` and `--ram-gb` for larger builds. Workers enforce `--time-limit` locally. Jobs have no default time limit.
+- **Commands.** Run an executable script with `podly cluster submit ./run.py -- ARG`. Only `--cmd` and standard input (`-`) require Bash. Use `--entrypoint default` in place of the development flag `--image-entrypoint`.
+- **Builds.** Agents in `podly run --cluster` can build project images, submit jobs and pass results to other jobs with `--after`. Host and sandbox builds can share a named workspace for the same checkout. `--incremental` keeps one build per worker and can reuse files after a failed build. Read the [job guide](docs/jobs.md) offline with `podly cluster guide`.
+- **Worker settings.** Use `podly worker start --reset` for defaults and `--save` to keep changes. Workers require CPU and RAM limits unless the operator supplies `--no-enforce-resource-limits`. Use `--runtime` to select `runc`, `crun` or Podman’s default for jobs and startup checks. The worker tests each GPU the operator offers.
+- **Cache.** Workers cache local results and trim cached files and idle workspaces to 10% of the filesystem or 50 GB, whichever is smaller. Use `podly worker cache` to inspect usage and `--cache-gb` at startup to change the target.
+- **Monitoring.** `status` includes the whole queue. `status ID` shows queue position or time spent waiting. The read-only dashboard shows workers, queue reasons, logs, file sizes, transfer rates and estimated time remaining. Completed jobs show phase times and input cache reuse. `podly cluster doctor` checks the local server. `podly worker doctor` checks the worker’s saved settings and accepts a worker service that you stopped on purpose.
+- **Waiting.** `podly cluster wait` and `--wait` include final logs and results. Incomplete delivery after success returns 1. Use `collect` to download files. Use `podly worker stop --drain --wait` to finish assigned jobs, confirm delivery with the server and wait for worker exit.
+- **Recovery.** Podly never retries jobs automatically. If a submission loses its reply, the client prints a retry option for the original server. `podly cluster resubmit ID` takes a complete new job. Waiting consumers follow the new ID. A disconnected worker can keep running the original job until the worker receives the cancellation.
+- **Worker removal.** Stop the worker before removal. The server refuses removal for ten seconds after each worker report and protects existing registrations for ten seconds after restart. Removal blocks new and waiting jobs that depend on any of the worker’s earlier assignments, including successes. Rejoining can recover files. Only explicit replacement can unblock those dependencies. Already assigned jobs keep their inputs.
+- **Files and cleanup.** Workers stream logs and return results after success or failure. The optional shared volume exposes datasets and live output across projects. Cleanup skips pending uploads from registered workers. After removal, cleanup of a finished job permanently ends any incomplete delivery. Cleanup keeps logs and shared output unless you request deletion.
+- **Images.** `podly cluster images` lists the default and this project's images. `submit --dry-run` shows the image ID and extra mounts. Submission pins the ID. `podly cluster cleanup --older-than 7d --images` also removes published images that nobody needs. Workers remove unused images that Podly fetched when disk space is low.
+- **JSON.** Job status has a `cause`, such as `exited`, `canceled` or `timed_out`, and `results.delivery`. The texts in `reason` and `problem` are only for people. `podly commands --json` describes every argument and option. The field `flags` is now `options`. A rejected submission with `--json` reports the error on both streams and exits with a nonzero code. `wait --any --json` always prints an array, even for one job.
+- **Removed interfaces.** Podly no longer supports the shared mailbox, `podly db`, `podly-db`, `--spec`, `.podly/cluster_config.toml` and `worker_config.toml`. Use submission flags and save worker settings with `--save`.
+- **Base image.** New tools include `make`, `patch`, `rsync`, `sqlite3`, `unzip`, `xz`, `zstd` and Python’s pip, venv and YAML. tmux from Debian backports fixes multiline pastes in Claude Code. Run `podly build` to update the image.
+- **Sandboxes.** Re-entry keeps the running settings and warns about edits. Restart to apply changes, including manual allowlist edits. Use `podly allow HOST` for immediate access. Fresh starts require approval for removed settings even when the entire `.podly/` folder disappears. Inside a sandbox, `podly info` shows cluster access. `podly stop` finishes even if Podman reports an error after removing a container.
 
 ## v0.3.0 - 2026-12-25
 

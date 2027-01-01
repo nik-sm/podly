@@ -1,0 +1,18 @@
+# The system of a virtual machine in the lab. See lab.py.
+FROM docker.io/library/debian:trixie-slim
+# Nested rootless builds lack the ID 65534, so nobody gets another one.
+RUN sed -i 's/65534/64000/g' /etc/passwd /etc/group
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        linux-image-cloud-amd64 initramfs-tools systemd systemd-sysv systemd-resolved dbus dbus-user-session libpam-systemd \
+        python3-minimal e2fsprogs iproute2 procps kmod \
+        podman catatonit crun runc uidmap passt netavark aardvark-dns nftables \
+        nfs-kernel-server nfs-common sshfs openssh-server openssh-client \
+    && rm -rf /var/lib/apt/lists/*
+COPY agent.py /usr/local/lib/agent.py
+COPY agent.service /etc/systemd/system/agent.service
+RUN useradd --create-home --shell /bin/bash dev \
+    && printf '%s\n' '/dev/vda / ext4 defaults 0 1' '/dev/vdb /lab ext4 ro 0 0' >/etc/fstab \
+    && mkdir -p /lab && : >/etc/machine-id \
+    && systemctl enable agent systemd-networkd systemd-network-generator \
+    && systemctl disable nfs-server ssh && systemctl mask systemd-networkd-wait-online systemd-firstboot

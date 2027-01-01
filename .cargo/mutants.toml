@@ -1,0 +1,9 @@
+# `cargo mutants` makes small mistakes in the rules for starting jobs.
+# A test must notice each one. See verification/cluster/README.md.
+examine_globs = ["src/cluster/{mod,store,server,journal,link,files,after,placement,workspace}.rs"]
+additional_cargo_test_args = ["--package", "podly", "--lib", "cluster::"]
+# `step` is for the crash tests. Nothing calls or needs the other two.
+# An age is never exactly a day.
+exclude_re = [
+    "replace > with >= in Files::sweep",
+    "in step", "replace step", "Timed>::flush", "Timed>::write ->"]

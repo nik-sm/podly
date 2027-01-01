@@ -1,0 +1,7 @@
+1 worker, 2 keys: 19683 states, 71618 transitions
+2 workers, 3 keys: 446609 states, 1731104 transitions
+small: 1786 states, 3961 transitions, 116127e851f94798b7e6d7675d5ceb1a
+plain: 39471 states, 90946 transitions, 095fcab2a48c4ea2aab120ec64ac3954
+workers: 46476 states, 161582 transitions, 0a893f8f13b2ebe067354216dc9099d1
+files: 14593 states, 43273 transitions, 41fbab69587bae97345f01a054ea856c
+lost: 51417 states, 129072 transitions, e663db1a30fe13d8ef9f9cc9efdeaf71

@@ -1,11 +1,37 @@
-Examples:
-  podly cluster submit --cmd 'make test' --wait  Run a command and wait for it
-  podly cluster submit --gpus 1 train.py         Queue a script
-  podly cluster status ID                        See what happened to a job
-  podly cluster logs -f ID                       Follow its output
-  podly cluster nodes                            See which machines have room
+Start a cluster
+  podly build                               Build the default image on the server
+  podly cluster init                        Run the server in the foreground
+  podly cluster invite                      Print a private ten-minute code
+  podly cluster join HOST                   Enter the code on each worker
 
-ID is the name that submit prints, such as brisk-fern-482.
-Jobs travel through a shared folder, the mailbox. It comes from --mailbox,
-PODLY_MAILBOX, /mailbox in a sandbox or worker_config.toml, in that order.
-Read `podly cluster spec` for everything a job script can use.
+Start a local worker in a second terminal on the server
+  podly cluster invite | podly cluster join --name oak
+
+Workers connect to one TCP port over TLS (default 7312).
+For SSH forwarding, start the server with --listen 127.0.0.1:7312.
+Use --install-services with init or join for startup at boot.
+
+Run jobs
+  podly cluster guide                       Read the job guide and examples offline
+  podly cluster workers                     Show capacity and resource limits
+  podly cluster images                      List the default and this project's images
+  podly cluster submit --cmd 'echo hi'      Queue a job and print the job ID
+  podly cluster wait ID --timeout 30s       Wait for execution and delivery
+  podly cluster resubmit ID --cmd true      Replace a job using the supplied command and options
+  podly cluster status                      Show active jobs, the queue and recent finishes
+  podly cluster logs ID                     Print stdout
+  podly cluster collect ID                  Copy results to a new directory
+  podly cluster cleanup ID --dry-run        Preview removal of inputs and results
+  podly cluster dashboard                   Open the read-only dashboard
+
+Submit jobs on the server or in a sandbox started with podly run --cluster.
+A sandbox can manage jobs only for the mounted project. Registered workers
+can inspect all jobs. Jobs run offline. Each job reserves 1 CPU, 4 GB RAM,
+1 GB of scratch space and no GPU by default. See podly cluster submit --help.
+
+Check the server with podly cluster doctor and each worker with podly worker doctor.
+Use podly cluster config to view the shared output limit. Only the server
+operator can change the limit.
+
+The server keeps files until you run podly cluster cleanup. On the server,
+cleanup covers all projects. In a sandbox, cleanup covers only the mounted project.

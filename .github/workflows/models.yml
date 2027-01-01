@@ -1,24 +1,22 @@
 name: Models
 
-# Only when the models or the traces they check change, and before each release.
+# Only when the model or the rules change, and before each release.
 on:
   push:
     branches: [main]
     paths:
       - .github/workflows/models.yml
       - verification/check.sh
-      - verification/*/*.sh
-      - verification/*/*.tla
-      - tests/runtime/trace.jsonl
-      - tests/scheduler/trace.jsonl
+      - verification/cluster/*
+      - src/cluster/**
+      - tests/cluster.rs
   pull_request:
     paths:
       - .github/workflows/models.yml
       - verification/check.sh
-      - verification/*/*.sh
-      - verification/*/*.tla
-      - tests/runtime/trace.jsonl
-      - tests/scheduler/trace.jsonl
+      - verification/cluster/*
+      - src/cluster/**
+      - tests/cluster.rs
   workflow_call:
 
 permissions:
@@ -32,15 +30,24 @@ jobs:
   tlc:
     name: TLC model checks
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: Check all models
+      - name: Check the model
         shell: bash
-        run: timeout 780 ./verification/check.sh 2>&1 | tee tlc.log
+        run: timeout 480 ./verification/check.sh 2>&1 | tee tlc.log
       - name: Keep the log with any counterexample
         if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: tlc-traces
           path: tlc.log
+
+  rules:
+    name: The server makes the transitions of the model
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Take the real server through every step
+        run: cargo test --release --locked --lib serve::supply -- --ignored --test-threads=1

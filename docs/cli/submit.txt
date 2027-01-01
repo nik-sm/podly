@@ -1,8 +1,0 @@
-Examples:
-  podly cluster submit --cmd 'make test' --wait
-  podly cluster submit --cpus 16 --ram-gb 64 --input data.csv ./run.sh
-  podly cluster submit --gpus 1 --time-limit 12h train.py
-  podly cluster submit --dry-run ./run.sh   Check which machines could run it
-
-A script gets copies of its inputs in ./input/. Files it writes to ./output/ are
-copied back. Read `podly cluster spec` for the rest, including task.json and exit codes.
