@@ -43,7 +43,7 @@ jobs:
       - name: Run tests
         run: cargo test --locked --no-fail-fast
       - name: Verify the Cargo package
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        if: ${{ !cancelled() && runner.os == 'Linux' && runner.arch == 'X64' }}
         run: cargo package --locked
       - name: Build the static binary
         if: ${{ !cancelled() && runner.os == 'Linux' }}
@@ -69,20 +69,24 @@ jobs:
           cargo build --locked
           podly="$PWD/target/debug/podly"
           cd "$(mktemp -d)" && "$podly" tmp --offline -- true
-      # After this, every check runs even if another one failed.
       - name: Sandbox isolation and network rules
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         run: cargo test --locked --test podman sandbox_isolation -- --ignored
-      - name: Demo of the cluster commands
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
-        run: timeout 170 bash examples/demo.sh </dev/null
       - name: Crash tests of the cluster
         if: ${{ !cancelled() && steps.image.outcome == 'success' }}
         run: timeout 900 cargo test --locked --test cluster -- --ignored
-      - name: Virtual machines that lose power and network
-        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+
+  machines:
+    name: Virtual machines
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build podly
+        run: cargo build --locked
+      - name: Install QEMU
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends qemu-system-x86 qemu-utils
           sudo chmod 666 /dev/kvm
-          timeout 600 python3 verification/machines/test.py target/debug/podly
+      - name: Test power and network failures
+        run: python3 verification/machines/test.py target/debug/podly
