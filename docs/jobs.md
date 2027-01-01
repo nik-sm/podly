@@ -22,7 +22,7 @@ cat first-result/message
 - `podly cluster status` lists active jobs, the whole queue and ten recent finishes. Add `--all` for older jobs. Use `status ID` for details or `podly cluster dashboard` for continuous updates.
 - `podly cluster wait "$job" --timeout 60s` waits for execution, final logs and results to reach the server. A timeout leaves the job unchanged. Use `podly cluster cancel "$job"` to stop it.
 - `submit --wait` and `resubmit --wait` wait for the same delivery and print final status. Use `logs` for stdout and `logs --stderr` for stderr.
-- `collect` waits for delivery and creates a new directory. It never overwrites one. The directory defaults to the job ID.
+- `collect` waits for delivery and creates a new directory. It never overwrites one. The directory defaults to the job ID. On timeout, `collect` reports the last known queue position if available.
 
 Select individual paths with `--only`. For a new job, `submit --collect DIR` waits and copies the results. Omit `--wait`.
 
@@ -171,10 +171,12 @@ The first run prints `fresh`. The next prints `reused` if it kept the previous b
 
 - The previous build on this worker changed a submitted source, was canceled, timed out or had a worker error.
 - Its exit code was 125 or higher (`workspace_previous_exit_code` in JSON). Podly keeps builds after exit codes 0 through 124 and missing required output.
-- This worker has no saved build, rebooted or evicted the workspace.
+- The saved directory is missing (`missing`) or the worker host rebooted (`host_rebooted`). Restarting the worker service alone preserves saved builds.
 - The image ID, uploaded script, `--input` files or files copied with `--after` changed. An ordering dependency (`--after ID`) adds no files.
 
-To reuse the build cache, Podly waits up to 30 seconds for the previous worker once dependencies and the workspace are ready. The worker must be online, match the request and have run the same image.
+Saved builds have no fixed expiry. The worker can evict them to meet its cache limit or free disk space.
+
+Once dependencies and the workspace are ready, Podly waits up to 30 seconds for the previous worker if it is online, matches the request and ran the same image. The worker checks for the saved build only after assignment.
 
 Builds with the same project, worktree path and name run in sequence. A sandbox and its host share the workspace for the same checkout. Use a different name if you replace a checkout at the same path.
 

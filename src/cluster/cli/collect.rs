@@ -43,6 +43,11 @@ impl Client {
             print_lines(&[line], true, true)?;
         } else if let Some(message) = line.error {
             eprintln!("podly: {message}");
+            if code == 124
+                && let (Some(position), Some(total)) = (line.queue_position, line.queue_size)
+            {
+                eprintln!("podly: Last known queue position was {position} of {total}.");
+            }
         } else if line.collected.is_none() {
             eprintln!("podly: job {id} {} ({})", line.state, line.compact_reason());
         }

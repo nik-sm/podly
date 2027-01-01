@@ -48,7 +48,7 @@ fn styled(help: &str) -> String {
 #[command(
     styles = HELP_STYLES,
     name = "podly",
-    version,
+    version = env!("PODLY_VERSION"),
     about = "Podly: sandboxes for coding agents, and a job queue for your machines",
     help_template = "{about}{after-help}\n",
     after_help = styled(include_str!("../docs/cli/podly.txt"))

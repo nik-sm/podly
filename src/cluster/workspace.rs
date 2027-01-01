@@ -43,6 +43,8 @@ pub enum Reuse {
     PreviousTimedOut,
     PreviousExit(i32),
     PreviousInterrupted,
+    Missing,
+    HostRebooted,
     Unavailable,
     ImageChanged,
     InputsChanged,
@@ -322,7 +324,7 @@ pub fn restore(
     let root = folder.join("files");
     let mut reuse = match prior {
         Previous::Fresh(reason) => reason,
-        Previous::Build(_) => Reuse::Unavailable,
+        Previous::Build(_) => Reuse::Missing,
     };
     let previous = folder.join("previous");
     if let Previous::Build(expected) = prior
@@ -330,8 +332,11 @@ pub fn restore(
     {
         let merge = || -> Result<Reuse> {
             let old: Snapshot = serde_json::from_slice(&fs::read(previous.join("snapshot"))?)?;
-            if old.job != expected || old.server != current.server || old.boot != current.boot {
+            if old.job != expected || old.server != current.server {
                 return Ok(Reuse::Unavailable);
+            }
+            if old.boot != current.boot {
+                return Ok(Reuse::HostRebooted);
             }
             if old.image != current.image {
                 return Ok(Reuse::ImageChanged);
@@ -636,7 +641,7 @@ fn a_snapshot_has_one_owner_and_cannot_alias_returned_files() -> Result<()> {
     fs::create_dir_all(&dir)?;
     files.unpack(&tree, &dir)?;
     assert_eq!(restore(&folder, &job, &Spec::default(), &tree, &files, Previous::Fresh(Reuse::NoMatchingBuild))?, None);
-    assert_eq!(restore(&folder, &job, &spec, &tree, &files, Previous::Build("id".into()))?, Some(Reuse::Unavailable));
+    assert_eq!(restore(&folder, &job, &spec, &tree, &files, Previous::Build("id".into()))?, Some(Reuse::Missing));
     for case in ["success", "image", "server", "job", "boot", "missing"] {
         let file = dir.join("worktree/file");
         fs::write(&file, case)?;
@@ -669,6 +674,7 @@ fn a_snapshot_has_one_owner_and_cannot_alias_returned_files() -> Result<()> {
         let reason = match case {
             "success" => Reuse::Reused,
             "image" => Reuse::ImageChanged,
+            "boot" => Reuse::HostRebooted,
             "missing" => Reuse::NoMatchingBuild,
             _ => Reuse::Unavailable,
         };

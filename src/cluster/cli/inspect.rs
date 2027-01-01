@@ -261,6 +261,8 @@ impl Line {
                     }
                     Reuse::Reused => "reused",
                     Reuse::NoMatchingBuild => "fresh (no previous build recorded on this worker)",
+                    Reuse::Missing => "fresh (saved workspace missing)",
+                    Reuse::HostRebooted => "fresh (worker host rebooted)",
                     Reuse::Unavailable => "fresh (saved workspace unavailable)",
                     Reuse::ImageChanged => "fresh (image changed)",
                     Reuse::InputsChanged => "fresh (inputs outside the worktree changed)",
@@ -299,7 +301,8 @@ impl Line {
         match pending {
             Some(Pending::Preferred(worker)) => {
                 let seconds = crate::cluster::placement::GRACE.as_secs();
-                self.reason = format!("waiting up to {seconds} seconds for {worker} to reuse its build cache").into();
+                self.reason =
+                    format!("waiting up to {seconds} seconds for {worker}, which may have a saved build").into();
             }
             Some(Pending::Waiting(by)) => {
                 self.state = "waiting";
@@ -707,7 +710,7 @@ fn wait_any_polls_again_if_a_worker_rejoins_during_selection() -> Result<()> {
 fn preferred_worker_explains_the_wait_for_a_warm_build() {
     let mut line = Line { state: "queued", ..Default::default() };
     line.explain(Some(Pending::Preferred("oak".into())), &[]);
-    assert_eq!(line.reason.to_string(), "waiting up to 30 seconds for oak to reuse its build cache");
+    assert_eq!(line.reason.to_string(), "waiting up to 30 seconds for oak, which may have a saved build");
 }
 
 #[test]

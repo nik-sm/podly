@@ -20,6 +20,7 @@ Jobs (Linux):
   podly cluster dashboard  Inspect workers and jobs
 
 More information:
+  podly --version          Show the version and Git revision when available
   podly COMMAND --help     Show options and examples for COMMAND
   podly commands           List every command
   podly commands --json    List commands, arguments and options as JSON

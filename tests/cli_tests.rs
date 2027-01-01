@@ -44,6 +44,23 @@ fn json(out: Output, code: i32) -> Value {
 }
 
 #[test]
+fn version_identifies_the_build_even_without_git_at_runtime() {
+    let root = tempfile::tempdir().unwrap();
+    let out = host_cli(root.path()).arg("--version").output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    let mut expected = format!("podly {}", env!("CARGO_PKG_VERSION"));
+    if Path::new(".git").exists()
+        && let Ok(head) = Command::new("git").args(["rev-parse", "--short=10", "HEAD"]).output()
+        && head.status.success()
+    {
+        let diff = Command::new("git").args(["diff", "--quiet", "HEAD"]).status().unwrap();
+        let suffix = if diff.success() { "" } else { "-dirty" };
+        expected.push_str(&format!(" ({}{suffix})", String::from_utf8(head.stdout).unwrap().trim()));
+    }
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), expected);
+}
+
+#[test]
 fn bare_podly_prints_help_without_opening_a_sandbox() {
     let project = tempfile::tempdir().unwrap();
     let run = |args: &[&str]| cli().env_clear().current_dir(project.path()).args(args).output().unwrap();

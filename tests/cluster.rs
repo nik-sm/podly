@@ -2792,6 +2792,7 @@ fn collection_timeout_keeps_the_last_known_job_status() {
     lab.fake_default_image();
     lab.serve("s1", "");
     let id = lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true"]);
+    lab.run("s1", &["cluster", "submit", "--force", "--cmd", "true"]);
     let out = lab
         .command("s1", &["cluster", "collect", &id, "--json", "--timeout", "1s"])
         .current_dir(lab.dir.path())
@@ -2801,9 +2802,19 @@ fn collection_timeout_keeps_the_last_known_job_status() {
     let row: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(row["id"], id);
     assert_eq!(row["state"], "queued");
+    assert_eq!(row["queue_position"], 1);
+    assert_eq!(row["queue_size"], 2);
     assert!(!row["reason"].as_str().unwrap().is_empty());
     assert!(row["error"].is_string());
     assert!(row.get("collected").is_none());
+    let out = lab
+        .command("s1", &["cluster", "collect", &id, "--timeout", "1s"])
+        .current_dir(lab.dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Last known queue position was 1 of 2."), "{out:?}");
     assert!(!lab.path(&id).exists());
 }
 
@@ -5448,13 +5459,14 @@ fn zero_cache_keeps_only_active_inputs_and_wait_includes_raw_logs() {
     let repo = lab.path("repo");
     assert!(Command::new("git").args(["init", "-q"]).arg(&repo).status().unwrap().success());
     fs::write(repo.join("src"), "source").unwrap();
-    for _ in 0..2 {
+    for reason in ["no_matching_build", "missing"] {
         let row:serde_json::Value=serde_json::from_str(&lab.run("s1",&[
             "cluster","submit","--force","--worktree",repo.to_str().unwrap(),"--incremental","game",
             "--wait","--timeout","30s","--json","--cmd",
             r#"test "$PODLY_INCREMENTAL" = fresh && test ! -e worktree/product && cp worktree/src worktree/product && cp worktree/product output/product && head -c 2097152 /dev/zero && printf '\377end'"#
         ])).unwrap();
         let id = row["id"].as_str().unwrap();
+        assert_eq!(row["workspace_reuse"], reason, "{row}");
         assert_eq!(row["results"]["delivery"], "complete", "{row}");
         assert_eq!(row["stats"]["inputs"]["downloaded_bytes"], 6);
         let logs = lab.ask("s1", &["cluster", "logs", id]);

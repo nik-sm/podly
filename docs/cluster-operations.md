@@ -4,6 +4,8 @@ For a first installation or to switch from foreground processes to services, fol
 
 A trusted operator controls the server and workers. Use the same Podly build and rootless Podman on each Linux machine. Each machine needs a local `PODLY_STATE_DIR`. The default is `~/.local/state/podly`. Podly refuses network filesystems for the databases and worker locks.
 
+Run `podly --version` on each host to compare installed binaries. With Git available at build time, a checkout build includes the short commit ID. A `-dirty` suffix means tracked files had uncommitted changes.
+
 Before upgrading a development build, finish jobs, collect results and stop the cluster. If Podly reports an incompatible database version, choose a fresh local `PODLY_STATE_DIR` on each machine, initialize a new server and join each worker again. Never copy old state into the new directories.
 
 ## Start in the foreground
