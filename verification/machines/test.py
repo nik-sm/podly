@@ -53,14 +53,29 @@ END
         self.start(f"podly cluster init --image {IMAGE}", "server.log")
         wait("the server answers", lambda: self.machine.ask("podly cluster status", user="dev")[0] == 0)
 
-    def work(self, slots=2):
-        ready = lambda: self.machine.ask("cat worker.log", user="dev")[1].count("ready for")
-        before = ready()
-        self.start(f"podly worker start --cpus {slots} --ram-gb 8 --image {IMAGE}", "worker.log")
+    def work(self, image=IMAGE):
+        option = f" --image {image}" if image else ""
+        self.start(f"podly worker start --cpus 2 --ram-gb 8{option}", "worker.log")
+        started = time.monotonic()
+
+        def ready():
+            # A reboot can leave the previous worker online on the server.
+            # Require a capacity report newer than this start, in whole seconds.
+            elapsed = int(time.monotonic() - started)
+            code, text = self.machine.ask("podly cluster workers --json", user="dev")
+            return code == 0 and any(
+                w["name"] == self.machine.name and w["online"] and w["capacity"] and w["last_seen_secs"] < elapsed
+                for w in json.loads(text)
+            )
+
         try:
-            wait("the worker is ready", lambda: ready() > before)
+            # The worker can import an image before its 60-second container check.
+            wait(f"{self.machine.name} offers capacity", ready, seconds=90)
         except AssertionError as late:
-            raise AssertionError(f"{late}\n{self.do('tail -20 worker.log')}")
+            _, details = self.machine.ask(
+                "tail -20 /home/dev/worker.log; uptime; free -m; ps -U dev -o pid,stat,etime,wchan,comm")
+            raise AssertionError(f"{late}\n{details}") from late
+        print(f"{self.machine.name} offers capacity after {time.monotonic() - started:.1f} s", flush=True)
 
     def join(self, server):
         self.do("podly cluster join --no-start", text=server.do("podly cluster invite") + "\n")
@@ -319,11 +334,7 @@ def image_transfer(podly):
         oak.serve()
         elm.join(oak)
         assert not elm.do("podman images -q")
-        elm.start("podly worker start --cpus 2 --ram-gb 8", "worker.log")
-        try:
-            wait("ready after image import", lambda: "ready for" in elm.do("cat worker.log"))
-        except AssertionError as error:
-            raise AssertionError(elm.do("cat worker.log")) from error
+        elm.work(image=None)
         job = oak.submit("received", 0)
         assert oak.results(job) == [job, job]
         image = oak.do(f"podman image inspect -f '{{{{.Id}}}}' {IMAGE}")
@@ -483,16 +494,21 @@ if __name__ == "__main__":
     if len(names) == 1:
         TESTS[names[0]](podly)
         sys.exit()
+
+    def run_case(name):
+        result = subprocess.run([sys.executable, __file__, podly, name], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        print(f"=== {name}: {'FAILED' if result.returncode else 'passed'}\n{result.stdout}", flush=True)
+        return result.returncode != 0
+
     # Finish shared downloads and disk creation before starting parallel tests.
     find_qemu()
     build_disk()
     start = time.monotonic()
-    running = {name: subprocess.Popen([sys.executable, __file__, podly, name], stdout=subprocess.PIPE,
-                                      stderr=subprocess.STDOUT, text=True) for name in names or TESTS}
-    failed = []
-    for name, process in running.items():
-        text = process.communicate()[0]
-        failed += [name] if process.returncode else []
-        print(f"=== {name}: {'FAILED' if process.returncode else 'passed'}\n{text}", flush=True)
-    print(f"{len(running) - len(failed)} passed, {len(failed)} failed, {time.monotonic() - start:.0f} s")
+    # Each case boots two or three guests. Keep enough CPU and memory
+    # free for the workers' startup checks on small CI runners.
+    names = names or list(TESTS)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        failed = sum(pool.map(run_case, names))
+    print(f"{len(names) - failed} passed, {failed} failed, {time.monotonic() - start:.0f} s")
     sys.exit(bool(failed))

@@ -45,7 +45,7 @@ python3 verification/machines/test.py target/debug/podly    # virtual machines t
 - Use a new temporary folder for each test.
 - Never retry a job automatically.
 - For job completion the cluster may use only the exit code of `podman run`, `podman rm --force` and `podman container exists`.
-- Before a release, run `cargo package --locked` in a clean checkout.
+- Before a release push, run the available Linux checks in [CI](.github/workflows/ci.yml) and [Models](.github/workflows/models.yml), including the virtual machines. Run `cargo package --locked` in a clean checkout. Report which checks still need a host or a GitHub runner.
 
 ## Inside a sandbox
 

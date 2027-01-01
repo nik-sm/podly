@@ -23,9 +23,11 @@ The virtual machines need x86-64 Linux with rootless Podman. They are slow witho
 
 ```sh
 cargo build --locked
-python3 verification/machines/test.py target/debug/podly           # everything, about a minute
+python3 verification/machines/test.py target/debug/podly           # all cases, two at a time
 python3 verification/machines/test.py target/debug/podly power     # or network_file_systems, cables, full_disk
 ```
+
+To test on four CPUs, prefix the command with `taskset -c 0-3`. The guests and the test harness share those CPUs.
 
 A power failure ends a machine at once, and everything that it has not written to its disk is lost. The disk itself loses nothing that it has received. A real disk with a volatile cache can do worse.
 

@@ -84,18 +84,23 @@ class Switch:
         self.ports, self.out = {}, set()
 
     def plug_in(self, name):
-        ours, theirs = socket.socketpair()
+        # QEMU sends one Ethernet frame per datagram. Concurrent senders and
+        # power cuts cannot splice a partial frame into another guest's traffic.
+        ours, theirs = socket.socketpair(type=socket.SOCK_DGRAM)
         self.ports[name] = ours
         threading.Thread(target=self.forward, args=(name, ours), daemon=True).start()
         return theirs
 
+    def unplug(self, name):
+        # A datagram receiver gets no EOF when QEMU exits.
+        self.ports.pop(name).shutdown(socket.SHUT_RDWR)
+
     def forward(self, name, port):
-        stream = port.makefile("rb")
-        while head := attempt(stream.read, 4):
-            frame = head + (attempt(stream.read, int.from_bytes(head, "big")) or b"")
-            for other, target in list(self.ports.items()):
-                if other != name and not self.out & {name, other}:
-                    attempt(target.sendall, frame)
+        with port:
+            while frame := attempt(port.recv, 128 * 1024):
+                for other, target in list(self.ports.items()):
+                    if other != name and not self.out & {name, other}:
+                        attempt(target.send, frame)
 
 
 class Machine:
@@ -162,6 +167,7 @@ class Machine:
         """Nothing that the machine did not write to its disk survives this."""
         self.process.kill()
         self.process.wait()
+        self.lab.switch.unplug(self.name)
         self.port.close()
 
     def cut_cable(self):
@@ -203,6 +209,8 @@ class Lab:
         for process in self.processes:
             process.kill()
             process.wait()
+        for name in list(self.switch.ports):
+            self.switch.unplug(name)
         if problem[0] and not issubclass(problem[0], KeyboardInterrupt):
             print(f"disks and consoles are in {self.folder}", file=sys.stderr)
         else:
