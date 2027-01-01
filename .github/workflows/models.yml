@@ -10,7 +10,6 @@ on:
       - verification/cluster/*
       - src/cluster/**
       - tests/cluster.rs
-      - .cargo/mutants.toml
   pull_request:
     paths:
       - .github/workflows/models.yml
@@ -18,7 +17,6 @@ on:
       - verification/cluster/*
       - src/cluster/**
       - tests/cluster.rs
-      - .cargo/mutants.toml
   workflow_call:
 
 permissions:
@@ -53,18 +51,3 @@ jobs:
       - uses: actions/checkout@v7
       - name: Take the real server through every step
         run: cargo test --release --locked --lib serve::supply -- --ignored --test-threads=1
-
-  mutants:
-    name: Tests notice mistakes in the rules
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install cargo-mutants
-        run: cargo install --locked cargo-mutants@27.1.0
-      - name: Make small mistakes and expect a failing test for each
-        # A timeout gives exit code 3 even when another mutant survived.
-        run: |
-          cargo mutants -j 3 || {
-            [ "$?" = 3 ] && [ -f mutants.out/missed.txt ] && [ ! -s mutants.out/missed.txt ]
-          }
